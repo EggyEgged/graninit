@@ -49,6 +49,18 @@ impl MmapBuf {
         Ok(MmapBuf { ptr: addr as *mut u8, len, mapped })
     }
 
+    /// Non-owning sub-region view into this mapping (`off + len <= self.len`).
+    #[inline]
+    pub fn region(&self, off: usize, len: usize) -> MmapRegion {
+        debug_assert!(off + len <= self.len);
+        MmapRegion { ptr: unsafe { self.ptr.add(off) }, len }
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
@@ -85,6 +97,40 @@ impl Drop for MmapBuf {
         if self.mapped != 0 {
             let _ = sys::munmap(self.ptr as usize, self.mapped);
         }
+    }
+}
+
+/// Non-owning byte-slice view into a parent [`MmapBuf`] arena, allowing
+/// multiple scratch buffers to share a single kernel VMA while remaining
+/// independently borrowable via `core::mem::replace`.
+pub struct MmapRegion {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl MmapRegion {
+    pub fn empty() -> Self {
+        MmapRegion { ptr: core::ptr::NonNull::dangling().as_ptr(), len: 0 }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl core::ops::Deref for MmapRegion {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl core::ops::DerefMut for MmapRegion {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 

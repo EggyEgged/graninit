@@ -67,6 +67,7 @@ pub mod nr {
     pub const SWAPON: usize = 167;
     pub const REBOOT: usize = 169;
     pub const SETHOSTNAME: usize = 170;
+    pub const FUTEX: usize = 202;
     pub const CLOCK_GETTIME: usize = 228;
     pub const CLOCK_NANOSLEEP: usize = 230;
     pub const EPOLL_WAIT: usize = 232;
@@ -340,6 +341,8 @@ pub const SO_RCVTIMEO: i32 = 20;
 
 pub const CLONE_VM: usize = 0x100;
 pub const CLONE_VFORK: usize = 0x4000;
+pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+pub const FUTEX_WAIT: usize = 0;
 
 pub const MS_RDONLY: usize = 1;
 pub const MS_NOSUID: usize = 2;
@@ -1112,6 +1115,55 @@ pub unsafe fn clone_vfork(
         lateout("r11") _,
     );
     ck(r).map(|p| p as i32)
+}
+
+/// Spawns a child sharing VM (`CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD`) on
+/// `stack_top` WITHOUT `CLONE_VFORK`, so the parent returns immediately (~5 us)
+/// with zero page-table duplication and zero COW faults.
+///
+/// The kernel atomically writes `0` to `*ctid` and wakes a non-private `FUTEX_WAIT`
+/// waiter as soon as the child enters `execve` (`mm_release`) or exits.
+///
+/// # Safety
+/// `stack_top`, `ctx`, and `ctid` must remain valid until `*ctid` becomes `0`.
+#[inline(never)]
+pub unsafe fn clone_vm_async(
+    stack_top: *mut u8,
+    child: unsafe extern "C" fn(*mut core::ffi::c_void) -> !,
+    ctx: *mut core::ffi::c_void,
+    ctid: *mut u32,
+) -> Res<i32> {
+    let flags = CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD as usize;
+    let sp = (stack_top as usize & !15) - 16;
+    *(sp as *mut usize) = ctx as usize;
+    *((sp + 8) as *mut usize) = child as usize;
+    let r: isize;
+    asm!(
+        "syscall",
+        "test rax, rax",
+        "jnz 2f",
+        "pop rdi",
+        "pop rsi",
+        "call rsi",
+        "ud2",
+        "2:",
+        inlateout("rax") nr::CLONE as isize => r,
+        in("rdi") flags,
+        in("rsi") sp,
+        in("rdx") 0usize,
+        in("r10") ctid as usize,
+        in("r8") 0usize,
+        lateout("rcx") _,
+        lateout("r11") _,
+    );
+    ck(r).map(|p| p as i32)
+}
+
+/// Sleeps until `*addr != expected` (woken by kernel `CLONE_CHILD_CLEARTID`).
+#[inline]
+pub fn futex_wait(addr: *const u32, expected: u32) {
+    // Must use non-private FUTEX_WAIT to match kernel `mm_release`'s FUTEX_WAKE.
+    let _ = unsafe { sc6(nr::FUTEX, addr as usize, FUTEX_WAIT, expected as usize, 0, 0, 0) };
 }
 
 // --------------------------------------------------------------------- epoll

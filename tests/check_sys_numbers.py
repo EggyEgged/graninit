@@ -78,6 +78,7 @@ C_HEADERS = r"""
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/fs.h>
+#include <linux/futex.h>
 #include <sys/statfs.h>
 #include <sys/vfs.h>
 #include <linux/if.h>

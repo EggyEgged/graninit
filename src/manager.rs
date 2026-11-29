@@ -4,15 +4,16 @@
 //! The event loop that drives it (child exits, service output, readiness
 //! notifications, timers, control requests) lives in `supervise.rs`.
 
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::config::{Builtin, GlobalCfg, Kind, Output, Ready, UnitCfg};
 use crate::ctl::Ctl;
-use crate::exec::{ExecSetup, SpawnError, Stage};
+use crate::exec::{EnvBlock, ExecSetup, SpawnError, SpawnPool, Stage};
 use crate::fmt::Out;
-use crate::heap::MmapBuf;
-use crate::loader;
+use crate::heap::{MmapBuf, MmapRegion};
+use crate::loader::{self, NameIndex};
 use crate::shutdown::Shutdown;
 use crate::sys::{self, EpollEvent, RawFd};
 use crate::time;
@@ -90,6 +91,17 @@ impl FdKind {
     }
 }
 
+/// Single combined arena layout (all regions page-aligned, demand-paged).
+const ARENA_FDS_OFF: usize = 0;
+const ARENA_FDS_LEN: usize = MAX_FDS * 4; // 32 KiB
+const ARENA_INBUF_OFF: usize = ARENA_FDS_OFF + ARENA_FDS_LEN;
+const ARENA_INBUF_LEN: usize = 64 << 10; // 64 KiB
+const ARENA_OUTBUF_OFF: usize = ARENA_INBUF_OFF + ARENA_INBUF_LEN;
+const ARENA_OUTBUF_LEN: usize = (160 << 10) + 4096; // 164 KiB
+const ARENA_REPLY_OFF: usize = ARENA_OUTBUF_OFF + ARENA_OUTBUF_LEN;
+const ARENA_REPLY_LEN: usize = 256 << 10; // 256 KiB
+const ARENA_TOTAL: usize = ARENA_REPLY_OFF + ARENA_REPLY_LEN; // 516 KiB
+
 pub struct Manager {
     pub(crate) cfg: GlobalCfg,
     pub units: Vec<Unit>,
@@ -97,8 +109,12 @@ pub struct Manager {
     pub(crate) order: Vec<u32>,
     pub(crate) cyclic: Vec<u32>,
     pub pids: PidMap,
+    /// Single demand-paged arena backing `fds`, `inbuf`, `outbuf`, and `reply`
+    /// (1 mmap syscall and 1 VMA instead of 4).
+    #[allow(dead_code)]
+    arena: MmapBuf,
     /// Packed `u32` per fd (demand-paged: only page 0 faults for <= 1024 fds).
-    pub(crate) fds: MmapBuf,
+    pub(crate) fds: MmapRegion,
     pub epfd: RawFd,
     pub sigfd: RawFd,
     pub devnull: RawFd,
@@ -107,11 +123,11 @@ pub struct Manager {
     pub ctl: Option<Ctl>,
     pub events: Vec<EpollEvent>,
     /// Demand-paged scratch for reading service output (0 RSS until used).
-    pub inbuf: MmapBuf,
+    pub inbuf: MmapRegion,
     /// Demand-paged scratch for assembling timestamped log lines (0 RSS until used).
-    pub outbuf: MmapBuf,
+    pub outbuf: MmapRegion,
     /// Demand-paged scratch for control-socket replies (4 KiB RSS for small replies).
-    pub reply: MmapBuf,
+    pub reply: MmapRegion,
     /// Demand-paged slab of `PARTIAL_CAP` bytes per logged unit (0 RSS for quiet services).
     pub partial_slab: MmapBuf,
     /// Units whose start can proceed now.
@@ -133,6 +149,11 @@ pub struct Manager {
     pub silent: bool,
 }
 
+struct BootPool {
+    pool: SpawnPool,
+    fails: Vec<(u32, i32, SpawnError)>,
+}
+
 fn find_sulogin() -> Option<&'static str> {
     ["/usr/bin/sulogin", "/usr/sbin/sulogin", "/sbin/sulogin", "/bin/sulogin"]
         .into_iter()
@@ -141,7 +162,6 @@ fn find_sulogin() -> Option<&'static str> {
 
 impl Manager {
     pub fn new(cfg: GlobalCfg, t0: u64) -> sys::Res<Manager> {
-        crate::boot::ensure_stdio()?;
         let devnull = sys::open(b"/dev/null", sys::o::RDWR, 0)?;
         // Non-blocking so a stalled console can never stall PID 1.
         let console = sys::open(b"/dev/console", sys::o::WRONLY | sys::o::NOCTTY | sys::o::NONBLOCK, 0).unwrap_or(1);
@@ -150,13 +170,20 @@ impl Manager {
         sys::sigprocmask(sys::SIG_BLOCK, mask)?;
         let sigfd = sys::signalfd(mask)?;
 
+        let arena = MmapBuf::new(ARENA_TOTAL)?;
+        let fds = arena.region(ARENA_FDS_OFF, ARENA_FDS_LEN);
+        let inbuf = arena.region(ARENA_INBUF_OFF, ARENA_INBUF_LEN);
+        let outbuf = arena.region(ARENA_OUTBUF_OFF, ARENA_OUTBUF_LEN);
+        let reply = arena.region(ARENA_REPLY_OFF, ARENA_REPLY_LEN);
+
         let mut m = Manager {
             cfg,
             units: Vec::new(),
             order: Vec::new(),
             cyclic: Vec::new(),
             pids: PidMap::with_capacity(16),
-            fds: MmapBuf::new(MAX_FDS * 4)?,
+            arena,
+            fds,
             epfd,
             sigfd,
             devnull,
@@ -164,9 +191,9 @@ impl Manager {
             selflog: None,
             ctl: None,
             events: alloc::vec![EpollEvent { events: 0, data: 0 }; 64],
-            inbuf: MmapBuf::new(64 << 10)?,
-            outbuf: MmapBuf::new((160 << 10) + 4096)?,
-            reply: MmapBuf::new(256 << 10)?,
+            inbuf,
+            outbuf,
+            reply,
             partial_slab: MmapBuf::empty(),
             pending: Vec::new(),
             live: 0,
@@ -262,32 +289,39 @@ impl Manager {
 
     /// Something the operator must see; always printed.
     pub(crate) fn error(&mut self, bytes: &[u8]) {
+        if self.silent {
+            return;
+        }
         let mut line = [0u8; 700];
         let mut out = Out::new(&mut line);
         out.push_str("graninit: ");
         out.push_bytes(bytes);
         out.push_str("\n");
-        if self.silent {
-            return;
-        }
         let text = out.as_bytes();
         let _ = sys::write_all(self.console, text);
+        if self.selflog.is_none() {
+            self.open_selflog();
+        }
         if let Some(fd) = self.selflog {
             let _ = sys::write_all(fd, text);
         }
     }
 
     pub(crate) fn open_selflog(&mut self) {
-        if self.selflog.is_some() {
+        if self.selflog.is_some() || self.silent {
             return;
         }
-        let path = format!("{}/graninit.log", self.cfg.log_dir.trim_end_matches('/'));
+        let mut path_buf = [0u8; 512];
+        let mut out = Out::new(&mut path_buf);
+        out.push_str(self.cfg.log_dir.trim_end_matches('/'));
+        out.push_str("/graninit.log");
+        let path = out.as_bytes();
         let flags = sys::o::WRONLY | sys::o::CREAT | sys::o::APPEND;
-        match sys::open(path.as_bytes(), flags, 0o640) {
+        match sys::open(path, flags, 0o640) {
             Ok(fd) => self.selflog = Some(fd),
             Err(sys::Errno::NOENT) => {
                 let _ = sys::mkdirs(self.cfg.log_dir.as_bytes(), 0o755);
-                self.selflog = sys::open(path.as_bytes(), flags, 0o640).ok();
+                self.selflog = sys::open(path, flags, 0o640).ok();
             }
             Err(_) => {}
         }
@@ -295,11 +329,20 @@ impl Manager {
 
     // ------------------------------------------------------------------ load
 
+    /// Builds the shared default `EnvBlock` (global `[env]` + default `PATH`).
+    fn default_env_block(&self) -> Result<Rc<EnvBlock>, String> {
+        let mut env = self.cfg.env.clone();
+        if !env.iter().any(|(k, _)| k == "PATH") {
+            env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
+        }
+        EnvBlock::new(&env)
+    }
+
     /// Reads the configuration and prepares every unit. Broken units are
     /// reported and left failed; the rest still boots. Returns the problems.
     pub fn load(&mut self, rescue: bool) -> Vec<String> {
         self.rescue = rescue;
-        if !self.silent {
+        if !self.silent && (!self.cfg.quiet || self.cfg.debug) {
             self.open_selflog();
         }
 
@@ -345,11 +388,19 @@ impl Manager {
         let mut order = loaded.order;
         order.extend(n_user as u32..cfgs.len() as u32);
 
+        let shared_env = match self.default_env_block() {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(e);
+                EnvBlock::new(&[("PATH".to_string(), DEFAULT_PATH.to_string())]).unwrap()
+            }
+        };
+
         let mut units = Vec::with_capacity(cfgs.len());
         let mut logged_slots: u32 = 0;
         for cfg in cfgs {
             let name = cfg.name.clone();
-            match self.build_unit(cfg) {
+            match self.build_unit(cfg, &shared_env) {
                 Ok(mut unit) => {
                     if unit.cfg.output == Output::Log && unit.cfg.tty.is_none() && unit.cfg.builtin.is_none() {
                         unit.partial_slot = logged_slots;
@@ -371,28 +422,42 @@ impl Manager {
         }
         self.partial_slab = MmapBuf::new(logged_slots as usize * PARTIAL_CAP).unwrap_or_else(|_| MmapBuf::empty());
 
-        // Dependency indices and reverse edges.
-        let mut links: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(units.len());
-        let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); units.len()];
-        for i in 0..units.len() {
-            let find = |n: &str| units.iter().position(|u| u.cfg.name == n).map(|d| d as u32);
-            let needs: Vec<u32> = units[i].cfg.needs.iter().filter_map(|n| find(n)).collect();
-            let after: Vec<u32> = units[i].cfg.after.iter().filter_map(|n| find(n)).collect();
-            for &d in needs.iter().chain(after.iter()) {
-                if !dependents[d as usize].contains(&(i as u32)) {
-                    dependents[d as usize].push(i as u32);
+        // Dependency indices and reverse edges in O(N + E) via NameIndex.
+        let any_edges = units.iter().any(|u| !u.cfg.needs.is_empty() || !u.cfg.after.is_empty());
+        let mut edges = 0usize;
+        if any_edges {
+            let name_idx = NameIndex::build(units.len(), |i| units[i].cfg.name.as_str());
+            let mut links: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(units.len());
+            let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); units.len()];
+            for i in 0..units.len() {
+                let needs: Vec<u32> = units[i]
+                    .cfg
+                    .needs
+                    .iter()
+                    .filter_map(|n| name_idx.get(n, |k| units[k].cfg.name.as_str()).map(|d| d as u32))
+                    .collect();
+                let after: Vec<u32> = units[i]
+                    .cfg
+                    .after
+                    .iter()
+                    .filter_map(|n| name_idx.get(n, |k| units[k].cfg.name.as_str()).map(|d| d as u32))
+                    .collect();
+                for &d in needs.iter().chain(after.iter()) {
+                    if !dependents[d as usize].contains(&(i as u32)) {
+                        dependents[d as usize].push(i as u32);
+                    }
                 }
+                links.push((needs, after));
             }
-            links.push((needs, after));
-        }
-        let edges: usize = dependents.iter().map(Vec::len).sum();
-        for ((unit, (needs, after)), deps) in units.iter_mut().zip(links).zip(dependents) {
-            unit.needs = needs;
-            unit.after = after;
-            unit.dependents = deps;
+            edges = dependents.iter().map(Vec::len).sum();
+            for ((unit, (needs, after)), deps) in units.iter_mut().zip(links).zip(dependents) {
+                unit.needs = needs;
+                unit.after = after;
+                unit.dependents = deps;
+            }
         }
 
-        self.pending = Vec::with_capacity(edges + 64);
+        self.pending = Vec::with_capacity(edges + units.len().max(64));
         self.pids = PidMap::with_capacity(units.len() + 16);
         self.cyclic = loaded.cyclic;
         for &idx in &self.cyclic {
@@ -409,28 +474,35 @@ impl Manager {
         errors
     }
 
-    fn build_unit(&mut self, cfg: UnitCfg) -> Result<Unit, String> {
+    fn build_unit(&mut self, cfg: UnitCfg, shared_env: &Rc<EnvBlock>) -> Result<Unit, String> {
         let name = cfg.name.clone();
         let mut u = Unit::new(cfg);
         if let Some(tty) = u.cfg.tty.clone() {
             u.tty_path = Some(if tty.starts_with('/') { tty.into_bytes() } else { format!("/dev/{tty}").into_bytes() });
         }
 
-        let mut env = self.cfg.env.clone();
-        env.extend(u.cfg.env.iter().cloned());
-        if !env.iter().any(|(k, _)| k == "PATH") {
-            env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
-        }
-        if u.cfg.ready == Ready::Notify {
-            let path = format!("/run/graninit/notify/{name}");
-            env.push(("NOTIFY_SOCKET".to_string(), path.clone()));
-            u.notify_path = Some(path.into_bytes());
-        }
+        let needs_custom_env = !u.cfg.env.is_empty() || u.cfg.ready == Ready::Notify;
+        let env_block = if needs_custom_env {
+            let mut env = self.cfg.env.clone();
+            env.extend(u.cfg.env.iter().cloned());
+            if !env.iter().any(|(k, _)| k == "PATH") {
+                env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
+            }
+            if u.cfg.ready == Ready::Notify {
+                let path = format!("/run/graninit/notify/{name}");
+                env.push(("NOTIFY_SOCKET".to_string(), path.clone()));
+                u.notify_path = Some(path.into_bytes());
+            }
+            EnvBlock::new(&env).map_err(|e| format!("{name}: {e}"))?
+        } else {
+            Rc::clone(shared_env)
+        };
+
         if !u.cfg.exec.is_empty() {
-            u.setup = Some(ExecSetup::new(&u.cfg.exec, &env).map_err(|e| format!("{name}: {e}"))?);
+            u.setup = Some(ExecSetup::with_env(&u.cfg.exec, Rc::clone(&env_block)).map_err(|e| format!("{name}: {e}"))?);
         }
         if let Some(stop) = u.cfg.exec_stop.clone() {
-            u.setup_stop = Some(ExecSetup::new(&stop, &env).map_err(|e| format!("{name}: exec_stop: {e}"))?);
+            u.setup_stop = Some(ExecSetup::with_env(&stop, env_block).map_err(|e| format!("{name}: exec_stop: {e}"))?);
         }
         if let Some(user) = u.cfg.user.clone() {
             let ids = crate::builtins::resolve_user(&user, u.cfg.group.as_deref()).map_err(|e| format!("{name}: {e}"))?;
@@ -446,9 +518,18 @@ impl Manager {
             setup.set_chdir(u.cfg.chdir.as_deref()).map_err(|e| format!("{name}: {e}"))?;
         }
         if u.cfg.output == Output::Log {
-            let base = format!("{}/{}", self.cfg.log_dir.trim_end_matches('/'), name);
-            u.log_path = Some(format!("{base}.log").into_bytes());
-            u.log_rotated = Some(format!("{base}.log.1").into_bytes());
+            let dir = self.cfg.log_dir.trim_end_matches('/').as_bytes();
+            let nb = name.as_bytes();
+            let mut p = Vec::with_capacity(dir.len() + 1 + nb.len() + 4);
+            p.extend_from_slice(dir);
+            p.push(b'/');
+            p.extend_from_slice(nb);
+            p.extend_from_slice(b".log");
+            let mut r = Vec::with_capacity(p.len() + 2);
+            r.extend_from_slice(&p);
+            r.extend_from_slice(b".1");
+            u.log_path = Some(p);
+            u.log_rotated = Some(r);
         }
         Ok(u)
     }
@@ -459,12 +540,26 @@ impl Manager {
     pub fn start_boot_set(&mut self) {
         let order = core::mem::take(&mut self.order);
         let cyclic = core::mem::take(&mut self.cyclic);
+        let has_cyclic = !cyclic.is_empty();
+        let mut is_cyclic = if has_cyclic {
+            let mut v = alloc::vec![false; self.units.len()];
+            for &c in &cyclic {
+                if let Some(slot) = v.get_mut(c as usize) {
+                    *slot = true;
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let _ = &mut is_cyclic;
         let mut any = false;
-        for &idx in &order {
-            let u = &self.units[idx as usize];
-            if cyclic.contains(&idx) {
+        // Push in reverse topological order so `pending.pop()` starts roots first.
+        for &idx in order.iter().rev() {
+            if has_cyclic && is_cyclic[idx as usize] {
                 continue;
             }
+            let u = &self.units[idx as usize];
             let wanted = if self.rescue { u.cfg.rescue } else { u.cfg.boot };
             if wanted {
                 any = true;
@@ -477,7 +572,22 @@ impl Manager {
                 self.request_start(i as u32);
             }
         }
-        self.flush_pending();
+        // Launch boot services in parallel across all CPU cores using a
+        // temporary zero-COW CLONE_VM stack pool (munmapped immediately after
+        // drain so it costs 0 KiB steady-state RSS).
+        let mut bp = SpawnPool::new().ok().map(|pool| BootPool { pool, fails: Vec::new() });
+        self.flush_pending_pool(bp.as_mut());
+        if let Some(mut bp) = bp {
+            bp.pool.drain(&mut |u, pid, e| bp.fails.push((u, pid, e)));
+            let fails = bp.fails;
+            drop(bp.pool);
+            if !fails.is_empty() {
+                for (u, pid, e) in fails {
+                    self.handle_async_spawn_fail(u, pid, e);
+                }
+                self.flush_pending();
+            }
+        }
         self.order = order;
         self.cyclic = cyclic;
     }
@@ -598,12 +708,16 @@ impl Manager {
     }
 
     pub(crate) fn flush_pending(&mut self) {
+        self.flush_pending_pool(None);
+    }
+
+    fn flush_pending_pool(&mut self, mut pool: Option<&mut BootPool>) {
         while let Some(idx) = self.pending.pop() {
-            self.try_start(idx);
+            self.try_start(idx, pool.as_deref_mut());
         }
     }
 
-    fn try_start(&mut self, idx: u32) {
+    fn try_start(&mut self, idx: u32, pool: Option<&mut BootPool>) {
         if self.units[idx as usize].state != State::Waiting || !self.units[idx as usize].want {
             return;
         }
@@ -628,7 +742,9 @@ impl Manager {
         if self.units[idx as usize].cfg.builtin.is_some() {
             self.run_builtin(idx);
         } else {
-            self.spawn_unit(idx);
+            let u = &self.units[idx as usize];
+            let can_pool = u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || u.cfg.ready == Ready::Notify;
+            self.spawn_unit(idx, if can_pool { pool } else { None });
         }
     }
 
@@ -678,9 +794,23 @@ impl Manager {
         }
     }
 
+    /// Cleans up and marks failed a unit whose `SpawnPool` child failed before
+    /// or at `execve` (already reaped by `SpawnPool::drain`).
+    fn handle_async_spawn_fail(&mut self, idx: u32, pid: i32, err: SpawnError) {
+        if self.pids.remove(pid).is_some() {
+            self.live = self.live.saturating_sub(1);
+        }
+        if self.units[idx as usize].pid == pid {
+            self.units[idx as usize].pid = 0;
+        }
+        self.close_output(idx);
+        self.close_notify(idx);
+        self.fail(idx, Last::Spawn(err));
+    }
+
     /// Starts the unit's process. Everything it needs is set up first; the
     /// clone itself then only has to dup descriptors and exec.
-    fn spawn_unit(&mut self, idx: u32) {
+    fn spawn_unit(&mut self, idx: u32, pool: Option<&mut BootPool>) {
         let now = time::now_ns();
         // A previous incarnation may have left its output pipe behind (a
         // grandchild still holding the write end); it must not accumulate.
@@ -784,13 +914,28 @@ impl Manager {
 
         let spawned = if failure.is_none() {
             match self.units[idx as usize].setup.as_ref() {
-                Some(setup) => match setup.spawn(&fds[..nfds], ctty, true) {
-                    Ok(pid) => Some(pid),
-                    Err(e) => {
-                        failure = Some(Last::Spawn(e));
-                        None
+                Some(setup) => {
+                    let r = if let Some(bp) = pool {
+                        let setup_ptr = setup as *const ExecSetup;
+                        // SAFETY: `self.units` is fixed for the duration of
+                        // `start_boot_set` and `bp.pool.drain()` completes
+                        // before returning or mutating any `ExecSetup`.
+                        unsafe {
+                            bp.pool.spawn(idx, setup_ptr, &fds[..nfds], ctty, true, &mut |u, pid, e| {
+                                bp.fails.push((u, pid, e));
+                            })
+                        }
+                    } else {
+                        setup.spawn(&fds[..nfds], ctty, true)
+                    };
+                    match r {
+                        Ok(pid) => Some(pid),
+                        Err(e) => {
+                            failure = Some(Last::Spawn(e));
+                            None
+                        }
                     }
-                },
+                }
                 None => {
                     failure = Some(Last::Spawn(SpawnError { stage: Stage::Internal, errno: sys::Errno::INVAL }));
                     None
@@ -897,6 +1042,8 @@ impl Manager {
     /// Re-reads `graninit.conf` and `services.d/*.gran` on disk without
     /// disturbing running services. Temporarily unseals the heap for the
     /// reload and re-seals it immediately afterwards.
+    #[cold]
+    #[inline(never)]
     pub fn reload_config(&mut self) -> (usize, usize, usize, Vec<String>) {
         crate::heap::unseal_heap();
         let res = self.reload_config_inner();
@@ -942,10 +1089,18 @@ impl Manager {
         let mut order = loaded.order;
         order.extend(n_user as u32..cfgs.len() as u32);
 
+        let shared_env = match self.default_env_block() {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(e);
+                EnvBlock::new(&[("PATH".to_string(), DEFAULT_PATH.to_string())]).unwrap()
+            }
+        };
+
         let mut new_units = Vec::with_capacity(cfgs.len());
         for cfg in cfgs {
             let name = cfg.name.clone();
-            match self.build_unit(cfg) {
+            match self.build_unit(cfg, &shared_env) {
                 Ok(unit) => new_units.push(unit),
                 Err(e) => {
                     errors.push(e);

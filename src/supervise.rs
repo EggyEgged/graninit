@@ -3,7 +3,7 @@
 
 use crate::config::{CtrlAltDel, Kind, Output, Restart};
 use crate::fmt::Out;
-use crate::heap::MmapBuf;
+use crate::heap::{MmapBuf, MmapRegion};
 use crate::manager::{
     dbg,
     say,
@@ -343,7 +343,7 @@ impl Manager {
     /// Reads everything currently in the pipe. At EOF the pipe is closed,
     /// which is also how a stopped service's last words get logged.
     fn drain_output(&mut self, idx: u32, fd: RawFd) {
-        let mut buf = core::mem::replace(&mut self.inbuf, MmapBuf::empty());
+        let mut buf = core::mem::replace(&mut self.inbuf, MmapRegion::empty());
         let mut eof = false;
         loop {
             match sys::read(fd, &mut buf) {
@@ -460,7 +460,7 @@ impl Manager {
         let mut plen = self.units[idx as usize].partial_len as usize;
         let mut slab = core::mem::replace(&mut self.partial_slab, MmapBuf::empty());
         let has_slot = slot != u32::MAX as usize && (slot + 1) * PARTIAL_CAP <= slab.len();
-        let mut outbuf = core::mem::replace(&mut self.outbuf, MmapBuf::empty());
+        let mut outbuf = core::mem::replace(&mut self.outbuf, MmapRegion::empty());
         let mut total = 0usize;
         {
             let mut out = Out::new(&mut outbuf);

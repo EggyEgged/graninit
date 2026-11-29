@@ -60,10 +60,26 @@ pub fn protect_pid1() {
     let _ = sys::prctl(sys::PR_SET_CHILD_SUBREAPER, 1);
 }
 
-pub fn read_cmdline() -> String {
-    sys::read_file(b"/proc/cmdline", 4096)
-        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
-        .unwrap_or_default()
+/// Reads `/proc/cmdline` directly into a stack buffer and parses flags with
+/// zero heap allocation.
+pub fn read_cmdline_opts() -> Cmdline {
+    let Ok(fd) = sys::open(b"/proc/cmdline", sys::o::RDONLY, 0) else {
+        return Cmdline::default();
+    };
+    let mut raw = core::mem::MaybeUninit::<[u8; 2048]>::uninit();
+    let buf = unsafe { core::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, 2048) };
+    let n = sys::read(fd, buf).unwrap_or(0);
+    sys::close_quiet(fd);
+    let slice = &mut buf[..n];
+    for b in slice.iter_mut() {
+        if *b == 0 {
+            *b = b' ';
+        }
+    }
+    match core::str::from_utf8(slice) {
+        Ok(s) => parse_cmdline(s),
+        Err(_) => Cmdline::default(),
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,9 +126,9 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
     let nosuid_nodev_noexec = sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
 
     let present = |target: &[u8], magics: &[u64]| matches!(sys::fs_type(target), Ok(t) if magics.contains(&t));
-    let mut mount_if_needed = |what: &str, src: &[u8], target: &[u8], fstype: &[u8], flags: usize, data: Option<&[u8]>, magics: &[u64]| {
+    let mut mount_if_needed = |what: &str, src: &[u8], target: &[u8], fstype: &[u8], flags: usize, data: Option<&[u8]>, magics: &[u64]| -> bool {
         if present(target, magics) {
-            return;
+            return true;
         }
         if !matches!(sys::stat(target), Ok(s) if s.is_dir()) {
             let _ = sys::mkdirs(target, 0o755);
@@ -127,18 +143,20 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
                 } else {
                     report.warnings.push(detail);
                 }
+                return false;
             }
         }
+        true
     };
 
     mount_if_needed("proc", b"proc", b"/proc", b"proc", nosuid_nodev_noexec, None, &[sys::PROC_SUPER_MAGIC]);
-    mount_if_needed("sysfs", b"sysfs", b"/sys", b"sysfs", nosuid_nodev_noexec, None, &[sys::SYSFS_MAGIC]);
+    let sys_ok = mount_if_needed("sysfs", b"sysfs", b"/sys", b"sysfs", nosuid_nodev_noexec, None, &[sys::SYSFS_MAGIC]);
     // devtmpfs reports TMPFS_MAGIC through statfs().
     let devtmpfs = [sys::DEVTMPFS_MAGIC, sys::TMPFS_MAGIC];
-    mount_if_needed("devtmpfs", b"devtmpfs", b"/dev", b"devtmpfs", sys::MS_NOSUID, Some(b"mode=0755"), &devtmpfs);
+    let dev_ok = mount_if_needed("devtmpfs", b"devtmpfs", b"/dev", b"devtmpfs", sys::MS_NOSUID, Some(b"mode=0755"), &devtmpfs);
 
     // pts and shm only live on a tmpfs-style /dev.
-    if present(b"/dev", &devtmpfs) {
+    if dev_ok {
         mount_if_needed("devpts", b"devpts", b"/dev/pts", b"devpts", sys::MS_NOSUID | sys::MS_NOEXEC, Some(b"mode=0620,gid=5,newinstance,ptmxmode=000"), &[sys::DEVPTS_SUPER_MAGIC]);
         mount_if_needed("shm", b"shm", b"/dev/shm", b"tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(b"mode=1777"), &[sys::TMPFS_MAGIC]);
     }
@@ -153,7 +171,7 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
     }
 
     if cgroup2
-        && present(b"/sys", &[sys::SYSFS_MAGIC])
+        && sys_ok
         && !matches!(sys::fs_type(b"/sys/fs/cgroup"), Ok(sys::CGROUP2_SUPER_MAGIC) | Ok(sys::TMPFS_MAGIC) | Ok(sys::CGROUP_SUPER_MAGIC))
     {
         // Already unified, or a v1 hierarchy is managed elsewhere.

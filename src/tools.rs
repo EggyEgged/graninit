@@ -20,6 +20,8 @@ fn print(fd: RawFd, bytes: &[u8]) {
 }
 
 /// Validates the configuration exactly as boot would, without PID 1.
+#[cold]
+#[inline(never)]
 pub fn check() -> i32 {
     let mut errors = Vec::new();
     let cfg = crate::init::load_config(&mut errors).unwrap_or_default();
@@ -57,6 +59,8 @@ pub fn check() -> i32 {
 }
 
 /// Prints the last `N` lines of a unit's log file (default 50; 0 = all).
+#[cold]
+#[inline(never)]
 pub fn logs(args: &[&str]) -> i32 {
     let mut unit: Option<&str> = None;
     let mut lines: usize = 50;
@@ -139,6 +143,8 @@ fn ok<T: ToString>(what: T) -> Check {
 /// Exercises every kernel interface graninit depends on. Exit status is the
 /// number of failed checks, so `graninit selftest` doubles as a smoke test
 /// on an unfamiliar kernel or container.
+#[cold]
+#[inline(never)]
 pub fn selftest() -> i32 {
     let mut failed = 0;
     let mut check = |name: &str, f: &dyn Fn() -> Check| match f() {

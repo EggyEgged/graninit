@@ -50,10 +50,82 @@ pub fn read_unit_files(dirs: &[String], errors: &mut Vec<String>) -> Vec<(String
     out
 }
 
+/// Small open-addressed hash table mapping unit names to their index in a
+/// slice, eliminating O(N^2) scans during unit loading and dependency wiring.
+pub struct NameIndex {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl NameIndex {
+    const EMPTY: u32 = u32::MAX;
+
+    pub fn with_capacity(n: usize) -> Self {
+        let cap = (n * 2).max(16).next_power_of_two();
+        NameIndex { slots: alloc::vec![Self::EMPTY; cap], mask: cap - 1 }
+    }
+
+    #[inline]
+    fn hash(s: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in s.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    pub fn build<'a>(len: usize, name_at: impl Fn(usize) -> &'a str) -> Self {
+        let mut idx = Self::with_capacity(len);
+        for i in 0..len {
+            let name = name_at(i);
+            let mut p = Self::hash(name) & idx.mask;
+            while idx.slots[p] != Self::EMPTY {
+                p = (p + 1) & idx.mask;
+            }
+            idx.slots[p] = i as u32;
+        }
+        idx
+    }
+
+    #[inline]
+    pub fn get<'a>(&self, name: &str, name_at: impl Fn(usize) -> &'a str) -> Option<usize> {
+        let mut p = Self::hash(name) & self.mask;
+        loop {
+            let s = self.slots[p];
+            if s == Self::EMPTY {
+                return None;
+            }
+            if name_at(s as usize) == name {
+                return Some(s as usize);
+            }
+            p = (p + 1) & self.mask;
+        }
+    }
+
+    pub fn insert_unique<'a>(&mut self, idx: usize, name_at: impl Fn(usize) -> &'a str) -> bool {
+        let name = name_at(idx);
+        let mut p = Self::hash(name) & self.mask;
+        loop {
+            let s = self.slots[p];
+            if s == Self::EMPTY {
+                self.slots[p] = idx as u32;
+                return true;
+            }
+            if name_at(s as usize) == name {
+                return false;
+            }
+            p = (p + 1) & self.mask;
+        }
+    }
+}
+
 /// Turns parsed tables into validated units. Invalid units are reported and
 /// dropped; the rest of the configuration still boots.
 pub fn build_units(files: Vec<(String, config::Table)>, errors: &mut Vec<String>) -> Vec<UnitCfg> {
-    let mut units: Vec<UnitCfg> = Vec::new();
+    let cap: usize = files.iter().map(|(_, t)| t.entries.len()).sum();
+    let mut units: Vec<UnitCfg> = Vec::with_capacity(cap);
+    let mut seen = NameIndex::with_capacity(cap);
     for (file, root) in files {
         for (name, value) in root.entries {
             let config::Value::Table(table) = value else {
@@ -62,10 +134,11 @@ pub fn build_units(files: Vec<(String, config::Table)>, errors: &mut Vec<String>
             };
             match UnitCfg::from_table(&name, table, &file) {
                 Ok(unit) => {
-                    if units.iter().any(|u| u.name == unit.name) {
-                        errors.push(format!("{file}: unit '{}' is defined more than once", unit.name));
-                    } else {
-                        units.push(unit);
+                    let idx = units.len();
+                    units.push(unit);
+                    if !seen.insert_unique(idx, |i| units[i].name.as_str()) {
+                        let dup = units.pop().unwrap();
+                        errors.push(format!("{file}: unit '{}' is defined more than once", dup.name));
                     }
                 }
                 Err(e) => errors.push(e),
@@ -77,32 +150,42 @@ pub fn build_units(files: Vec<(String, config::Table)>, errors: &mut Vec<String>
 
 /// Resolves `before` into the target's `after`, so ordering is one edge type.
 pub fn link_before(units: &mut [UnitCfg]) {
+    let any_before = units.iter().any(|u| !u.before.is_empty());
+    if !any_before {
+        return;
+    }
+    let idx = NameIndex::build(units.len(), |i| units[i].name.as_str());
     for i in 0..units.len() {
-        let befores = units[i].before.clone();
+        if units[i].before.is_empty() {
+            continue;
+        }
+        let befores = core::mem::take(&mut units[i].before);
         let name = units[i].name.clone();
-        for target in befores {
-            if let Some(t) = units.iter_mut().position(|u| u.name == target) {
-                if units[t].name != name && !units[t].after.contains(&name) {
+        for target in &befores {
+            if let Some(t) = idx.get(target, |k| units[k].name.as_str()) {
+                if t != i && !units[t].after.contains(&name) {
                     units[t].after.push(name.clone());
                 }
             } else {
                 // Reported by `order` as an unknown dependency of `units[i]`.
-                units[i].unknown_before.push(target);
+                units[i].unknown_before.push(target.clone());
             }
         }
+        units[i].before = befores;
     }
 }
 
 /// Computes the start order. Dependencies that do not exist are recorded in
 /// `errors`; their units are returned in `cyclic` so they are never started.
 pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>) {
-    let index = |name: &str| units.iter().position(|u| u.name == name);
-    let mut deps: Vec<Vec<u32>> = Vec::with_capacity(units.len());
-    let mut broken = Vec::new();
+    let n = units.len();
+    let name_idx = NameIndex::build(n, |i| units[i].name.as_str());
+    let mut deps: Vec<Vec<u32>> = Vec::with_capacity(n);
+    let mut is_broken = alloc::vec![false; n];
     for (i, u) in units.iter().enumerate() {
         let mut d: Vec<u32> = Vec::new();
         for name in u.needs.iter().chain(u.after.iter()).chain(u.unknown_before.iter()) {
-            match index(name) {
+            match name_idx.get(name, |k| units[k].name.as_str()) {
                 Some(j) => {
                     if j != i && !d.contains(&(j as u32)) {
                         d.push(j as u32);
@@ -110,7 +193,7 @@ pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>
                 }
                 None => {
                     errors.push(format!("{}: [{}]: unknown dependency '{}'", u.file, u.name, name));
-                    broken.push(i as u32);
+                    is_broken[i] = true;
                 }
             }
         }
@@ -118,7 +201,7 @@ pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>
     }
 
     let mut indeg: Vec<u32> = deps.iter().map(|d| d.len() as u32).collect();
-    let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); units.len()];
+    let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); n];
     for (i, d) in deps.iter().enumerate() {
         for &j in d {
             dependents[j as usize].push(i as u32);
@@ -126,16 +209,23 @@ pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>
     }
 
     // Kahn's algorithm; the queue keeps index order so the result is stable.
-    let mut order = Vec::with_capacity(units.len());
-    let mut queue: Vec<u32> = (0..units.len() as u32).filter(|&i| indeg[i as usize] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    let mut in_order = alloc::vec![false; n];
+    let mut queue: Vec<u32> = Vec::with_capacity(n);
+    for i in 0..n {
+        if indeg[i] == 0 {
+            queue.push(i as u32);
+        }
+    }
     let mut head = 0;
     while head < queue.len() {
         let i = queue[head];
         head += 1;
         // Units with a dangling dependency never start; they are reported
         // through `cyclic` instead of appearing in the order twice.
-        if !broken.contains(&i) {
+        if !is_broken[i as usize] {
             order.push(i);
+            in_order[i as usize] = true;
         }
         for &d in &dependents[i as usize] {
             indeg[d as usize] -= 1;
@@ -144,12 +234,16 @@ pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>
             }
         }
     }
-    let mut cyclic: Vec<u32> = (0..units.len() as u32).filter(|i| !order.contains(i)).collect();
+    let mut cyclic: Vec<u32> = (0..n as u32).filter(|&i| !in_order[i as usize] && !is_broken[i as usize]).collect();
     if !cyclic.is_empty() {
         let names: Vec<&str> = cyclic.iter().map(|&i| units[i as usize].name.as_str()).collect();
         errors.push(format!("dependency cycle involving: {}", names.join(", ")));
     }
-    cyclic.extend(broken);
+    for (i, &b) in is_broken.iter().enumerate() {
+        if b {
+            cyclic.push(i as u32);
+        }
+    }
     cyclic.sort_unstable();
     cyclic.dedup();
     (order, cyclic)

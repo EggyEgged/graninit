@@ -78,6 +78,8 @@ unsafe fn c_bytes<'a>(p: *const u8) -> &'a [u8] {
 
 /// A panic in PID 1 must not take the machine down: log it and keep the
 /// system running unsupervised until it can be shut down.
+#[cold]
+#[inline(never)]
 pub fn report_panic(info: &core::panic::PanicInfo) -> ! {
     let mut buf = [0u8; 768];
     let mut out = fmt::Out::new(&mut buf);

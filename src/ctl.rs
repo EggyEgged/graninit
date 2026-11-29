@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use crate::config::Kind;
 use crate::fmt::Out;
-use crate::heap::MmapBuf;
+use crate::heap::MmapRegion;
 use crate::manager::{Manager, VERSION, FD_CONN, FD_LISTENER};
 use crate::sys::{self, RawFd};
 use crate::time;
@@ -83,13 +83,17 @@ impl Manager {
     }
 
     pub fn ctl_open(&mut self) -> sys::Res<()> {
-        let _ = sys::mkdirs(b"/run/graninit", 0o755);
-        let _ = sys::mkdirs(b"/run/graninit/notify", 0o755);
-        let _ = sys::unlink(PATH);
+        if let Err(sys::Errno::NOENT) = sys::mkdir(b"/run/graninit", 0o755) {
+            let _ = sys::mkdirs(b"/run/graninit", 0o755);
+        }
+        let _ = sys::mkdir(b"/run/graninit/notify", 0o755);
         let fd = sys::socket(sys::SOCK_SEQPACKET)?;
         sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_SNDBUF, 256 << 10)?;
         let sa = sys::SockAddrUn::new(PATH)?;
-        sys::bind(fd, &sa)?;
+        if sys::bind(fd, &sa).is_err() {
+            let _ = sys::unlink(PATH);
+            sys::bind(fd, &sa)?;
+        }
         sys::listen(fd, MAX_CONNS as i32)?;
         // World-writable: anyone may ask; commands that change anything
         // still require root (checked through SO_PEERCRED).
@@ -137,7 +141,7 @@ impl Manager {
             }
         };
 
-        let mut reply = core::mem::replace(&mut self.reply, MmapBuf::empty());
+        let mut reply = core::mem::replace(&mut self.reply, MmapRegion::empty());
         let (ok, code, len) = {
             let mut out = Out::new(&mut reply);
             let (ok, code) = self.ctl_dispatch(&request[..n], uid, &mut out);

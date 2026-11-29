@@ -27,8 +27,9 @@ Every init system is launched via [bench/launch.c](../bench/launch.c) inside an 
 
 ### Test Environment
 
+- **CPU**: Intel Core i5-13420H (8 cores / 12 threads)
 - **Kernel**: Linux `6.18.65_1` (`x86_64`, `PREEMPT_DYNAMIC`)
-- **Binary**: `graninit v0.1.0` (`201 KiB` freestanding static ELF, `no_std`, no libc, zero dependencies)
+- **Binary**: `graninit v0.1.0` (`209 KiB` freestanding static ELF, `no_std`, no libc, zero dependencies)
 - **Rootfses**:
   - `voidbench` (Void Linux): `graninit`, `dinit`, `s6-linux-init`/`s6-svscan`, `runit`
   - `alpinebench` (Alpine Linux 3.21): `busybox 1.37.0`, `openrc 0.55.1`
@@ -40,31 +41,31 @@ Every init system is launched via [bench/launch.c](../bench/launch.c) inside an 
 
 | Init System | Boot to Ready | First Up | Spread | Procs | Tree PSS | PID 1 RSS | Idle CPU | Respawn | Status | Teardown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **graninit (`output=null`)** | **1.99 ms** | **0.95 ms** | **1.05 ms** | **11** | **573 KiB** | **288 KiB** | **0.000 ms/s** | **0.80 ms** | **3.93 ms** | **15.2 ms** |
-| **graninit (default)** | **2.20 ms** | **1.13 ms** | **1.08 ms** | **11** | **573 KiB** | **292 KiB** | **0.000 ms/s** | **1.01 ms** | **3.89 ms** | **15.5 ms** |
-| busybox | 4.24 ms | 2.21 ms | 2.02 ms | 11 | 1,416 KiB | 968 KiB | 0.000 ms/s | 1001.46 ms | n/a | 2023.6 ms |
-| dinit | 4.25 ms | 3.40 ms | 1.04 ms | 11 | 4,648 KiB | 4,204 KiB | 0.000 ms/s | 1.56 ms | 4.98 ms | 1028.6 ms |
-| s6 (`s6-linux-init`) | 22.27 ms | 20.54 ms | 1.83 ms | 27 | 4,236 KiB | 1,780 KiB | 0.000 ms/s | 1005.12 ms | 3.90 ms | 3036.3 ms |
-| openrc | 111.34 ms | 107.90 ms | 3.14 ms | 21 | 2,359 KiB | 936 KiB | 0.000 ms/s | 0.91 ms | n/a | 2075.0 ms |
-| systemd (v255.4) | 182.96 ms | 177.40 ms | 5.89 ms | 12 | 17,628 KiB | 12,136 KiB | 0.076 ms/s | 19.45 ms | n/a | 113.8 ms |
-| runit | 1029.34 ms | 1026.17 ms | 2.80 ms | 22 | 3,739 KiB | 652 KiB | 0.105 ms/s | 2.81 ms | 4.03 ms | 1475.8 ms |
+| **graninit (default)** | **1.39 ms** | **1.01 ms** | **0.35 ms** | **11** | **561 KiB** | **292 KiB** | **0.000 ms/s** | **0.93 ms** | **4.11 ms** | **14.2 ms** |
+| **graninit (`output=null`)** | **1.52 ms** | **1.23 ms** | **0.30 ms** | **11** | **557 KiB** | **292 KiB** | **0.000 ms/s** | **0.67 ms** | **4.50 ms** | **15.1 ms** |
+| busybox | 3.79 ms | 2.43 ms | 1.47 ms | 11 | 1,350 KiB | 912 KiB | 0.000 ms/s | 1001.02 ms | n/a | 2020.9 ms |
+| dinit | 4.90 ms | 3.70 ms | 1.17 ms | 11 | 4,590 KiB | 4,152 KiB | 0.000 ms/s | 1.28 ms | 6.15 ms | 1074.0 ms |
+| s6 (`s6-linux-init`) | 24.55 ms | 22.18 ms | 2.37 ms | 27 | 4,212 KiB | 1,708 KiB | 0.000 ms/s | 1003.99 ms | 4.93 ms | 3076.8 ms |
+| openrc | 149.54 ms | 147.27 ms | 3.90 ms | 21 | 2,370 KiB | 968 KiB | 0.000 ms/s | 1.20 ms | n/a | 2119.7 ms |
+| systemd (v255.4) | 195.40 ms | 188.67 ms | 7.83 ms | 12 | 17,610 KiB | 12,128 KiB | 0.056 ms/s | 11.58 ms | n/a | 113.8 ms |
+| runit | 1030.32 ms | 1027.45 ms | 2.86 ms | 22 | 3,741 KiB | 648 KiB | 0.120 ms/s | 2.73 ms | 4.19 ms | 1475.5 ms |
 
 Raw JSON: [void_10svc.json](../bench/results/void_10svc.json), [alpine_10svc.json](../bench/results/alpine_10svc.json), [deb_10svc.json](../bench/results/deb_10svc.json)
 
 ---
 
-## Results: 50 Supervised Services (3 Repeats, Median)
+## Results: 50 Supervised Services (Median: 5 Repeats Void / 3 Repeats Alpine & Debian)
 
 | Init System | Boot to Ready | First Up | Spread | Procs | Tree PSS | PID 1 RSS | Idle CPU | Respawn | Status | Teardown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **graninit (`output=null`)** | **5.36 ms** | **1.27 ms** | **4.09 ms** | **51** | **1,797 KiB** | **380 KiB** | **0.000 ms/s** | **0.58 ms** | **3.70 ms** | **14.2 ms** |
-| **graninit (default)** | **5.73 ms** | **1.24 ms** | **4.49 ms** | **51** | **1,793 KiB** | **380 KiB** | **0.000 ms/s** | **0.62 ms** | **3.87 ms** | **13.3 ms** |
-| busybox | 8.96 ms | 2.01 ms | 6.95 ms | 51 | 2,594 KiB | 988 KiB | 0.000 ms/s | 1001.37 ms | n/a | 2022.0 ms |
-| dinit | 10.38 ms | 3.57 ms | 6.82 ms | 51 | 5,882 KiB | 4,252 KiB | 0.000 ms/s | 0.97 ms | 5.08 ms | 1027.1 ms |
-| s6 (`s6-linux-init`) | 75.88 ms | 55.00 ms | 17.10 ms | 107 | 9,405 KiB | 1,756 KiB | 0.000 ms/s | 1004.47 ms | 3.86 ms | 3083.7 ms |
-| openrc | 209.65 ms | 160.74 ms | 37.74 ms | 101 | 7,054 KiB | 948 KiB | 0.000 ms/s | 1.37 ms | n/a | 2122.1 ms |
-| systemd (v255.4) | 233.63 ms | 188.98 ms | 43.09 ms | 52 | 19,086 KiB | 12,392 KiB | 0.085 ms/s | 20.23 ms | n/a | 114.0 ms |
-| runit | 1094.66 ms | 1063.20 ms | 30.82 ms | 102 | 8,604 KiB | 652 KiB | 0.191 ms/s | 2.61 ms | 4.54 ms | 1476.6 ms |
+| **graninit (`output=null`)** | **2.80 ms** | **1.39 ms** | **1.40 ms** | **51** | **1,777 KiB** | **432 KiB** | **0.000 ms/s** | **0.66 ms** | **4.18 ms** | **13.9 ms** |
+| **graninit (default)** | **3.53 ms** | **1.22 ms** | **2.36 ms** | **51** | **1,761 KiB** | **420 KiB** | **0.000 ms/s** | **0.85 ms** | **3.89 ms** | **14.1 ms** |
+| busybox | 9.68 ms | 2.56 ms | 6.94 ms | 51 | 2,506 KiB | 976 KiB | 0.000 ms/s | 1001.39 ms | n/a | 2019.7 ms |
+| dinit | 10.92 ms | 4.22 ms | 6.41 ms | 51 | 5,802 KiB | 4,252 KiB | 0.000 ms/s | 0.95 ms | 9.18 ms | 1078.0 ms |
+| s6 (`s6-linux-init`) | 79.60 ms | 59.73 ms | 19.03 ms | 107 | 9,293 KiB | 1,752 KiB | 0.000 ms/s | 1004.55 ms | 4.21 ms | 3079.0 ms |
+| systemd (v255.4) | 220.33 ms | 176.18 ms | 52.21 ms | 52 | 18,994 KiB | 12,272 KiB | 0.000 ms/s | 11.46 ms | n/a | 113.9 ms |
+| openrc | 245.55 ms | 187.97 ms | 57.36 ms | 101 | 6,971 KiB | 952 KiB | 0.000 ms/s | 0.93 ms | n/a | 2118.8 ms |
+| runit | 1103.83 ms | 1067.62 ms | 37.43 ms | 102 | 8,516 KiB | 652 KiB | 0.194 ms/s | 1.83 ms | 4.76 ms | 1473.7 ms |
 
 Raw JSON: [void_50svc.json](../bench/results/void_50svc.json), [alpine_50svc.json](../bench/results/alpine_50svc.json), [deb_50svc.json](../bench/results/deb_50svc.json)
 
@@ -74,25 +75,26 @@ Raw JSON: [void_50svc.json](../bench/results/void_50svc.json), [alpine_50svc.jso
 
 | Competitor | Boot Speedup | PID 1 RSS Reduction | Tree PSS Reduction | Teardown Speedup |
 | --- | ---: | ---: | ---: | ---: |
-| vs **busybox** | **1.6x faster** | **2.6x lighter** | **1.4x lighter** | **152x faster** |
-| vs **dinit** | **1.8x faster** | **11.2x lighter** | **3.3x lighter** | **77x faster** |
-| vs **s6** | **13.2x faster** | **4.6x lighter** | **5.2x lighter** | **232x faster** |
-| vs **openrc** | **36.6x faster** | **2.5x lighter** | **3.9x lighter** | **160x faster** |
-| vs **systemd** | **40.8x faster** | **32.6x lighter** | **10.6x lighter** | **8.6x faster** |
-| vs **runit** | **191x faster** | **1.7x lighter** | **4.8x lighter** | **111x faster** |
+| vs **busybox** | **2.7x faster** | **2.3x lighter** | **1.4x lighter** | **143x faster** |
+| vs **dinit** | **3.1x faster** | **10.1x lighter** | **3.3x lighter** | **77x faster** |
+| vs **s6** | **22.5x faster** | **4.2x lighter** | **5.3x lighter** | **219x faster** |
+| vs **systemd** | **62.3x faster** | **29.2x lighter** | **10.8x lighter** | **8.1x faster** |
+| vs **openrc** | **69.5x faster** | **2.3x lighter** | **4.0x lighter** | **151x faster** |
+| vs **runit** | **312x faster** | **1.6x lighter** | **4.8x lighter** | **105x faster** |
 
-*(With `output = "null"`, `graninit` boots 50 services in **5.36 ms** — **1.67x** faster than BusyBox, **1.94x** faster than dinit, **14.2x** faster than s6, **39.1x** faster than OpenRC, **43.6x** faster than systemd, and **204x** faster than runit.)*
+*(With `output = "null"`, `graninit` boots 50 services in **2.80 ms** — **3.5x** faster than BusyBox, **3.9x** faster than dinit, **28.5x** faster than s6, **78.8x** faster than systemd, **87.8x** faster than OpenRC, and **395x** faster than runit.)*
 
 ---
 
 ## Why graninit Is So Fast and Light
 
-1. **Zero runtime linkage (`no_std`, no libc, zero crates)**: A single 201 KiB static x86_64 binary with direct `syscall` instructions — no dynamic linker (`ld.so`), no glibc/libstdc++ startup cost, no shared library page faults.
-2. **Zero-pipe `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` spawning**: Services are spawned on a dedicated 8 KiB child stack with shared-memory error reporting, avoiding both page-table duplication (`fork`) and the 4 syscalls (`pipe2`/`close`/`read`/`close`) of a traditional exec-error pipe.
-3. **Demand-paged anonymous scratch buffers (`MmapBuf`)**: The FD table, log buffers, control reply buffer, and per-unit partial-line slab are backed by lazy kernel zero pages — untouched pages consume 0 bytes of RSS and trigger 0 page faults at boot.
-4. **Zero-allocation steady state**: After boot completes, PID 1 seals its heap (`runtime_allocs = 0`). All supervision, logging, timers, signal handling, and control replies operate in preallocated buffers.
-5. **Single-process architecture**: One PID 1 supervises every service directly (51 total processes for 50 services, compared to 101–107 for `openrc`/`runit`/`s6`).
-6. **Zero-fork builtins**: Early boot tasks (`fstab`, `hostname`, `sysctl`, `linkup`) execute directly in PID 1 via raw syscalls instead of spawning shells.
+1. **Zero runtime linkage (`no_std`, no libc, zero crates)**: A single 209 KiB static x86_64 binary with direct `syscall` instructions — no dynamic linker (`ld.so`), no glibc/libstdc++ startup cost, no shared library page faults.
+2. **Parallel zero-COW multi-core boot (`SpawnPool`)**: During boot, up to 32 services are launched concurrently across all CPU cores via `clone(CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD)` on a temporary demand-paged stack pool (`MmapBuf`, zero heap allocations). Unlike `vfork`, PID 1 does not stall waiting for each `execve()` sequentially; unlike `fork`, it never copies page tables or triggers COW faults in PID 1. The kernel atomically clears each slot's `ctid` and wakes `futex` on `mm_release`, and the entire stack pool is `munmap`ped immediately after boot for 0 KiB steady-state RSS. Steady-state respawns use zero-pipe `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
+3. **Single demand-paged scratch arena (`MmapBuf`)**: The FD table, log buffers, and control reply buffer share one anonymous mapping (1 `mmap` syscall, 1 VMA) backed by lazy kernel zero pages — untouched pages consume 0 bytes of RSS and trigger 0 page faults at boot.
+4. **Shared environment blocks & `O(N)` unit loading**: Services inheriting the global environment share a single reference-counted `EnvBlock` (`Rc<EnvBlock>`), and dependency resolution uses an open-addressed FNV-1a `NameIndex` hash table instead of `O(N²)` scans.
+5. **Zero-allocation steady state**: After boot completes, PID 1 seals its heap (`runtime_allocs = 0`). All supervision, logging, timers, signal handling, and control replies operate in preallocated buffers.
+6. **Single-process architecture**: One PID 1 supervises every service directly (51 total processes for 50 services, compared to 101–107 for `openrc`/`runit`/`s6`).
+7. **Zero-fork builtins**: Early boot tasks (`fstab`, `hostname`, `sysctl`, `linkup`) execute directly in PID 1 via raw syscalls instead of spawning shells.
 
 ---
 

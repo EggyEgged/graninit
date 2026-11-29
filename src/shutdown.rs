@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::exec::ExecSetup;
-use crate::heap::MmapBuf;
+use crate::heap::MmapRegion;
 use crate::manager::{dbg, ms, say, Manager};
 use crate::sys::{self};
 use crate::time;
@@ -368,7 +368,7 @@ impl Manager {
 
     /// Unmounts everything that is not a kernel filesystem, last mounted first.
     fn unmount_all(&mut self) {
-        let mut buf = core::mem::replace(&mut self.inbuf, MmapBuf::empty());
+        let mut buf = core::mem::replace(&mut self.inbuf, MmapRegion::empty());
         let mut total = 0usize;
         if let Ok(fd) = sys::open(b"/proc/self/mounts", sys::o::RDONLY, 0) {
             loop {
@@ -414,6 +414,8 @@ impl Manager {
     }
 
     /// sync, unmount, read-only root, reboot(2). Never returns.
+    #[cold]
+    #[inline(never)]
     fn finalize(&mut self) -> ! {
         say!(self, info, "syncing disks");
         sys::sync();

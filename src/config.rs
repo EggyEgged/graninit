@@ -315,7 +315,27 @@ impl<'a> Parser<'a> {
     fn string(&mut self) -> PResult<String> {
         let quote = self.bump().unwrap();
         let multi = self.starts_with(&[quote, quote]);
-        if multi {
+        if !multi {
+            // Fast path: unescaped single-line string (99.9% of config strings)
+            // allocated directly at exact length without byte-by-byte Vec growth.
+            let start = self.pos;
+            let mut i = start;
+            let src = self.src;
+            while i < src.len() {
+                let b = src[i];
+                if b == quote {
+                    self.pos = i + 1;
+                    return match core::str::from_utf8(&src[start..i]) {
+                        Ok(s) => Ok(s.to_string()),
+                        Err(_) => decode(src[start..i].to_vec(), self, self.pos),
+                    };
+                }
+                if b == b'\n' || (quote == b'"' && b == b'\\') {
+                    break;
+                }
+                i += 1;
+            }
+        } else {
             self.pos += 2;
             // A newline directly after the opening delimiter is trimmed.
             if self.peek() == Some(b'\r') && self.src.get(self.pos + 1) == Some(&b'\n') {

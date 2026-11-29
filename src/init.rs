@@ -37,7 +37,7 @@ pub fn load_config(errors: &mut Vec<String>) -> Option<GlobalCfg> {
 
 /// Boots the system. `t0` is the boot clock read when the process started.
 pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
-    let mut opts = boot::parse_cmdline(&boot::read_cmdline());
+    let mut opts = boot::read_cmdline_opts();
     opts.rescue |= cli.rescue;
     opts.quiet |= cli.quiet;
 
@@ -55,9 +55,12 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
         Ok(m) => m,
         Err(e) => emergency_shell(&format!("cannot start the service manager: {e}")),
     };
-    // The log file comes first so that everything below is on record.
-    mgr.open_selflog();
-    say!(mgr, info, "version {VERSION}");
+    // Open the log file eagerly unless running quiet without debug (errors
+    // always open it lazily on first write).
+    if !mgr.cfg.quiet || mgr.cfg.debug {
+        mgr.open_selflog();
+        say!(mgr, info, "version {VERSION}");
+    }
     for w in warnings.warnings {
         mgr.error(w.as_bytes());
     }
@@ -72,8 +75,10 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
         say!(mgr, error, "cannot create the control socket: {e}");
     }
     mgr.start_boot_set();
-    if let Some(done) = mgr.boot_done {
-        say!(mgr, info, "started {} units in {} us", mgr.units.iter().filter(|u| u.want).count(), (done - t0) / 1000);
+    if !mgr.cfg.quiet {
+        if let Some(done) = mgr.boot_done {
+            say!(mgr, info, "started {} units in {} us", mgr.units.iter().filter(|u| u.want).count(), (done - t0) / 1000);
+        }
     }
     // From here on PID 1 runs entirely on what it allocated during boot.
     crate::heap::seal_heap();
@@ -82,6 +87,8 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
 
 /// Last resort when the manager itself cannot come up: tell the operator and
 /// hand over a shell on the console rather than leaving a dead system.
+#[cold]
+#[inline(never)]
 fn emergency_shell(reason: &str) -> ! {
     let mut buf = [0u8; 512];
     let mut out = Out::new(&mut buf);
