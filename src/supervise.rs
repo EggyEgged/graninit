@@ -180,7 +180,11 @@ impl Manager {
             State::Starting | State::Active => match self.units[idx as usize].cfg.kind {
                 Kind::Oneshot => {
                     self.units[idx as usize].completed = exited && code == 0;
-                    self.set_state(idx, if exited && code == 0 { State::Active } else { State::Failed });
+                    if self.units[idx as usize].want && self.units[idx as usize].is_scheduled() {
+                        self.arm_schedule(idx, now);
+                    } else {
+                        self.set_state(idx, if exited && code == 0 { State::Active } else { State::Failed });
+                    }
                     self.wake_dependents(idx);
                 }
                 Kind::Daemon => self.plan_restart(idx, now, exited, code),
@@ -237,22 +241,34 @@ impl Manager {
     /// Milliseconds until the next timer fires, or -1 to block indefinitely.
     fn timer_timeout_ms(&self) -> i32 {
         let now = time::now_ns();
-        let mut earliest: Option<u64> = None;
+        let mut real_cache: Option<u64> = None;
+        let mut earliest_ms: Option<u64> = None;
         for u in &self.units {
-            if let Some((_, at)) = u.timer {
-                if at <= now {
-                    return 0;
+            match u.timer {
+                Some((Timer::Cron, at)) => {
+                    let real = *real_cache.get_or_insert_with(|| time::realtime_ns().max(0) as u64);
+                    if at <= real {
+                        return 0;
+                    }
+                    // Cap sleep at 60 s only while a wall-clock cron timer is
+                    // pending so NTP steps are noticed promptly.
+                    let ms_left = ((at - real) / 1_000_000).min(60_000);
+                    earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
                 }
-                earliest = Some(earliest.map_or(at, |e| e.min(at)));
+                Some((_, at)) => {
+                    if at <= now {
+                        return 0;
+                    }
+                    let ms_left = (at - now) / 1_000_000;
+                    earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+                }
+                None => {}
             }
         }
         if let Some(s) = &self.shutdown {
             let mut consider = |at: u64| {
-                if at <= now {
-                    earliest = Some(now);
-                } else {
-                    earliest = Some(earliest.map_or(at, |e| e.min(at)));
-                }
+                let ms_left = at.saturating_sub(now) / 1_000_000;
+                earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
             };
             consider(s.kill_at);
             consider(s.final_at);
@@ -260,15 +276,23 @@ impl Manager {
                 consider(s.wait_deadline);
             }
         }
-        match earliest {
+        match earliest_ms {
             None => -1,
-            Some(at) => ((at - now) / 1_000_000).min(i32::MAX as u64) as i32,
+            Some(ms_left) => ms_left.min(i32::MAX as u64) as i32,
         }
     }
 
     fn fire_timers(&mut self, now: u64) {
+        let mut real_cache: Option<u64> = None;
         for idx in 0..self.units.len() as u32 {
-            let due = matches!(self.units[idx as usize].timer, Some((_, at)) if at <= now);
+            let due = match self.units[idx as usize].timer {
+                Some((Timer::Cron, at)) => {
+                    let real = *real_cache.get_or_insert_with(|| time::realtime_ns().max(0) as u64);
+                    at <= real
+                }
+                Some((_, at)) => at <= now,
+                None => false,
+            };
             if !due {
                 continue;
             }
@@ -279,6 +303,15 @@ impl Manager {
             dbg!(self, "timer {kind:?} for {}", self.units[idx as usize].cfg.name);
             match kind {
                 Timer::Restart => self.pending.push(idx),
+                Timer::Scheduled | Timer::Cron => {
+                    if self.units[idx as usize].pid == 0 && self.units[idx as usize].want {
+                        self.set_state(idx, State::Waiting);
+                        self.pending.push(idx);
+                    } else if self.units[idx as usize].want {
+                        // Non-overlapping: skip this trigger if previous run is still live.
+                        self.arm_schedule(idx, now);
+                    }
+                }
                 Timer::Kill => self.signal_unit(idx, sys::SIGKILL),
                 Timer::Ready => {
                     say!(

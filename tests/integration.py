@@ -105,8 +105,9 @@ class Rootfs:
 class Machine:
     """graninit running as PID 1 of its own namespaces."""
 
-    def __init__(self, rfs, close_stdin=False, init_args=""):
+    def __init__(self, rfs, close_stdin=False, init_args="", cgroup=False):
         self.rfs = rfs
+        self.cg_host_dir = None
         d = rfs.dir
         # A private tmpfs on /dev keeps graninit away from the host console;
         # /dev/null and /dev/console are bind mounts of the host's /dev/null.
@@ -116,9 +117,31 @@ class Machine:
             f": > {d}/dev/console && mount --bind /dev/null {d}/dev/console && "
         )
         stdin = "exec 0<&-; " if close_stdin else ""
+        pre_unshare = ""
+        cg = []
+        wait_go = ""
+        if cgroup:
+            # Place ONLY the new namespace root in a delegated child cgroup, and
+            # wait for Python to move the `unshare --fork` waiter back to `/`
+            # before execing init so cgroup2's no-internal-processes rule allows
+            # init to enable controllers on `cgroup.subtree_control`.
+            for ctrl in ("cpu", "memory", "pids", "io"):
+                try:
+                    with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
+                        f.write(f"+{ctrl}\n")
+                except OSError:
+                    pass
+            cg_dir = f"/sys/fs/cgroup/graninit-itest-{os.getpid()}-{len(MACHINES)}"
+            os.makedirs(cg_dir, exist_ok=True)
+            self.cg_host_dir = cg_dir
+            pre_unshare = f"echo $$ > {cg_dir}/cgroup.procs && "
+            cg = ["--cgroup"]
+            wait_go = f"while [ ! -f {d}/run/.go ]; do {d}/bin/busybox sleep 0.002; done; {d}/bin/busybox rm -f {d}/run/.go; "
         self.cmd = [
-            "unshare", "--mount", "--pid", "--fork", "--kill-child", "--uts", "--net", "--ipc", "--propagation", "private", "--",
-            "/bin/sh", "-c", f"set -e; {setup}{stdin}exec chroot {d} /sbin/init {init_args}",
+            "/bin/sh",
+            "-c",
+            f"{pre_unshare}exec unshare --mount --pid --fork --kill-child --uts --net --ipc {' '.join(cg)} --propagation private -- "
+            f"/bin/sh -c 'set -e; {setup}{stdin}{wait_go}exec chroot {d} /sbin/init {init_args}'",
         ]
         self.p = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.stderr = b""
@@ -133,6 +156,10 @@ class Machine:
                     found = f.read().split()
                 if found:
                     self.pid1 = int(found[0])
+                    if self.cg_host_dir:
+                        with open("/sys/fs/cgroup/cgroup.procs", "w") as cf:
+                            cf.write(f"{self.p.pid}\n")
+                        open(f"{d}/run/.go", "w").close()
                     return
             except OSError:
                 pass
@@ -211,6 +238,18 @@ class Machine:
                 self.p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        if self.cg_host_dir:
+            for root, dirs, _ in os.walk(self.cg_host_dir, topdown=False):
+                for sub in dirs:
+                    try:
+                        os.rmdir(os.path.join(root, sub))
+                    except OSError:
+                        pass
+            try:
+                os.rmdir(self.cg_host_dir)
+            except OSError:
+                pass
+            self.cg_host_dir = None
 
 
 def unit(name, body):
@@ -730,6 +769,147 @@ def daily_driver_features(t):
     t.info("umask, rlimits, analyze, deps, logs, transitive start, daemon-reload, SIGPWR all work")
 
 
+def periodic_and_env_file(t):
+    """Scheduled `every` / `cron` timers and `env_file` merging under PID 1."""
+    rfs = Rootfs(
+        "periodic",
+        CONF,
+        {
+            "tick.gran": (
+                '[tick]\n'
+                'exec = ["/bin/sh", "-c", "printf x >> /marks/ticks"]\n'
+                'every = "150ms"\n'
+                'on_boot = true\n'
+            ),
+            "nightly.gran": (
+                '[nightly]\n'
+                'exec = ["/bin/sh", "-c", ": > /marks/nightly"]\n'
+                'cron = "0 4 * * *"\n'
+                'on_boot = false\n'
+            ),
+            "envtest.gran": (
+                '[envtest]\n'
+                'type = "oneshot"\n'
+                'env_file = ["-/etc/missing.env", "/etc/agent.env"]\n'
+                'env = { OVERRIDE = "inline", FROM_FILE = "inline_won" }\n'
+                'exec = ["/bin/sh", "-c", "printf \'%s|%s|%s\\n\' \\"$KEEP\\" \\"$FROM_FILE\\" \\"$OVERRIDE\\" > /marks/env"]\n'
+            ),
+        },
+    )
+    write(rfs.path("etc/agent.env"), '# sample env_file\nKEEP="from_file"\nFROM_FILE="lose"\n')
+    write(
+        rfs.path("etc/sample.service"),
+        "[Unit]\nDescription=Agent\nRequires=dbus.service\n[Service]\nType=notify\nExecStart=/bin/sh -c 'sleep 10'\nKillMode=cgroup\nMemoryMax=128M\nTasksMax=64\n",
+    )
+    m = Machine(rfs)
+    rfs.marks(["env", "ticks"])
+    m.wait_state("envtest", {"done"})
+    env_out = rfs.mark_text("env").strip()
+    check(env_out == "from_file|inline_won|inline", f"env_file output: {env_out!r}")
+
+    # Wait for at least 3 periodic runs without overlapping.
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if len(rfs.mark_text("ticks")) >= 3:
+            break
+        time.sleep(0.05)
+    nticks = len(rfs.mark_text("ticks"))
+    check(nticks >= 3, f"expected >= 3 periodic ticks, got {nticks}")
+
+    # cron unit with on_boot = false did not run at boot and sits in `scheduled`.
+    check(not os.path.exists(rfs.mark("nightly")), "nightly cron ran unexpectedly at boot")
+    check(m.status("nightly")["state"] == "scheduled", f"nightly state: {m.status('nightly')}")
+    st = m.ctl("status")
+    check(st.returncode == 0, f"healthy scheduled jobs must exit 0 on status: {st.returncode} {st.stdout!r}")
+
+    # Manual `start` triggers the cron unit immediately, then re-arms `scheduled`.
+    check(m.ctl("start", "nightly").returncode == 0, "manual start nightly")
+    rfs.marks(["nightly"])
+    m.wait_state("nightly", {"scheduled"})
+
+    # Stopping `tick` disarms further periodic triggers.
+    check(m.ctl("stop", "tick").returncode == 0, "stop tick")
+    m.wait_state("tick", {"stopped"})
+
+    # convert-systemd generates valid .gran output accepted by `graninit check`.
+    conv = m.ctl("convert-systemd", "/etc/sample.service")
+    check(conv.returncode == 0 and "[sample]" in conv.stdout and 'kill_mode = "cgroup"' in conv.stdout, f"convert-systemd: {conv.stdout!r} {conv.stderr!r}")
+
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info(f"every ran {nticks}x, cron deferred until manual start, env_file & convert-systemd work")
+
+
+def cgroup_limits_and_kill_mode(t):
+    """Per-unit cgroup v2 resource limits, delegation, and kill_mode behavior."""
+    rfs = Rootfs(
+        "cgroup2",
+        CONF,
+        {
+            "worker.gran": (
+                '[worker]\n'
+                'exec = ["/bin/sh", "-c", "/bin/busybox setsid /bin/sh -c \'echo $$ > /marks/grandchild; /bin/busybox sleep 30\' & echo $$ > /marks/main; wait"]\n'
+                'memory_max = "256M"\n'
+                'cpu_quota = "150%"\n'
+                'pids_max = 64\n'
+                'kill_mode = "cgroup"\n'
+            ),
+            "dockerlike.gran": (
+                '[dockerlike]\n'
+                'exec = ["/bin/sh", "-c", "/bin/busybox setsid /bin/sh -c \'/bin/busybox sleep 30\' & echo $$ > /marks/dk_parent; /bin/busybox sleep 30"]\n'
+                'cgroup_delegate = true\n'
+                'pids_max = 128\n'
+                'kill_mode = "process"\n'
+            ),
+        },
+    )
+    m = Machine(rfs, cgroup=True)
+    rfs.marks(["main", "grandchild", "dk_parent"])
+    m.wait_state("worker", {"running"})
+    m.wait_state("dockerlike", {"running"})
+
+    # Check cgroup v2 files inside the guest mount namespace (`--root` inherits PID 1's chroot).
+    chk = subprocess.run(
+        [
+            "nsenter", "--target", str(m.pid1), "--mount", "--root", "--",
+            "/bin/sh", "-c",
+            "/bin/busybox cat /sys/fs/cgroup/graninit.slice/worker/memory.max /sys/fs/cgroup/graninit.slice/worker/cpu.max /sys/fs/cgroup/graninit.slice/worker/pids.max /sys/fs/cgroup/graninit.slice/dockerlike/pids.max && /bin/busybox test -d /sys/fs/cgroup/graninit.slice/dockerlike/service",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    check(chk.returncode == 0, f"cgroup files check failed: {chk.stderr!r} {chk.stdout!r}")
+    lines = [l.strip() for l in chk.stdout.splitlines()]
+    check(lines[0] == str(256 * 1024 * 1024), f"memory.max={lines[0]!r}")
+    check(lines[1] == "150000 100000", f"cpu.max={lines[1]!r}")
+    check(lines[2] == "64", f"worker pids.max={lines[2]!r}")
+    check(lines[3] == "128", f"dockerlike pids.max={lines[3]!r}")
+
+    # `kill_mode = "cgroup"` kills even a `setsid` grandchild on stop!
+    gc_pid = int(rfs.mark_text("grandchild").strip())
+    check(m.ctl("stop", "worker").returncode == 0, "stop worker")
+    m.wait_state("worker", {"stopped"})
+    still_there = subprocess.run(
+        ["nsenter", "--target", str(m.pid1), "--pid", "--mount", "--root", "--", "/bin/sh", "-c", f"kill -0 {gc_pid} 2>/dev/null"],
+        capture_output=True,
+    )
+    check(still_there.returncode != 0, f"kill_mode=cgroup left grandchild pid {gc_pid} alive")
+
+    # `kill_mode = "process"` stops main PID while leaving detached child alive (live-restore semantics).
+    check(m.ctl("stop", "dockerlike").returncode == 0, "stop dockerlike")
+    m.wait_state("dockerlike", {"stopped"})
+    rem = subprocess.run(
+        ["nsenter", "--target", str(m.pid1), "--mount", "--root", "--", "/bin/sh", "-c", "/bin/busybox wc -l < /sys/fs/cgroup/graninit.slice/dockerlike/service/cgroup.procs"],
+        capture_output=True,
+        text=True,
+    )
+    check(rem.returncode == 0 and int(rem.stdout.strip()) >= 1, f"kill_mode=process wiped child procs: {rem.stdout!r}")
+
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info("cgroup2 memory.max/cpu.max/pids.max, delegate, and kill_mode=cgroup/process verified")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -744,6 +924,8 @@ SCENARIOS = [
     nothing_configured,
     double_poweroff,
     daily_driver_features,
+    periodic_and_env_file,
+    cgroup_limits_and_kill_mode,
 ]
 
 

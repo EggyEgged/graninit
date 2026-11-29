@@ -20,6 +20,8 @@ pub enum State {
     Active,
     /// Stop signal sent, waiting for the process to exit.
     Stopping,
+    /// Waiting on a `cron` or `every` periodic schedule.
+    Scheduled,
     /// Start failed (exec error, non-zero oneshot, failed dependency).
     Failed,
 }
@@ -34,6 +36,7 @@ impl State {
             State::Active if kind == Kind::Daemon => "running",
             State::Active => "done",
             State::Stopping => "stopping",
+            State::Scheduled => "scheduled",
             State::Failed => "failed",
         }
     }
@@ -45,7 +48,7 @@ impl State {
 
     /// Its start job is over, as far as `after` ordering is concerned.
     pub fn is_settled(self) -> bool {
-        matches!(self, State::Active | State::Dead | State::Stopping | State::Failed)
+        matches!(self, State::Active | State::Dead | State::Stopping | State::Scheduled | State::Failed)
     }
 }
 
@@ -57,6 +60,10 @@ pub enum Timer {
     Kill,
     /// `ready = "notify"` service never reported: treat it as up anyway.
     Ready,
+    /// Periodic interval trigger (`CLOCK_BOOTTIME` deadline).
+    Scheduled,
+    /// Wall-clock cron trigger (`CLOCK_REALTIME` UTC deadline).
+    Cron,
 }
 
 /// How a unit last ended or why it is not up. Structured rather than a
@@ -142,6 +149,7 @@ pub fn write_spawn_error(e: &SpawnError, unit: &Unit, out: &mut Out) {
             out.push_str("cannot run as ");
             out.push_str(unit.cfg.user.as_deref().unwrap_or("?"));
         }
+        Stage::Cgroup => out.push_str("cannot attach cgroup"),
         Stage::Clone => out.push_str("cannot fork"),
         Stage::Internal => out.push_str("internal spawn error"),
     }
@@ -201,6 +209,8 @@ pub struct Unit {
     pub restart_after_stop: bool,
     /// A oneshot or builtin ran to completion and its `exec_stop` is owed.
     pub completed: bool,
+    /// Unit has its own cgroup directory `/sys/fs/cgroup/graninit.slice/<name>`.
+    pub has_cgroup: bool,
 }
 
 impl Unit {
@@ -233,11 +243,17 @@ impl Unit {
             last: Last::None,
             restart_after_stop: false,
             completed: false,
+            has_cgroup: false,
         }
     }
 
     pub fn has_process(&self) -> bool {
         self.pid != 0
+    }
+
+    #[inline]
+    pub fn is_scheduled(&self) -> bool {
+        self.cfg.cron.is_some() || self.cfg.every_ns.is_some()
     }
 }
 

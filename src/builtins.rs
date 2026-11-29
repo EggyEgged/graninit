@@ -63,6 +63,52 @@ pub fn resolve_user(name: &str, group: Option<&str>) -> Result<(u32, u32, Vec<u3
     Ok((uid, gid, groups))
 }
 
+/// Parses one `/etc/default/*`-style environment file (`KEY=VALUE`, `#` comments,
+/// optional `export ` prefix and single/double quotes) into `out`.
+pub fn parse_env_bytes(data: &[u8], out: &mut Vec<(String, String)>) {
+    for raw_line in data.split(|&b| b == b'\n') {
+        let mut line = trim(raw_line);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(b"export ") {
+            line = trim(rest);
+        }
+        let Some(eq) = line.iter().position(|&b| b == b'=') else { continue };
+        let key_b = trim(&line[..eq]);
+        if key_b.is_empty() || key_b.iter().any(|&b| b == b'\0' || b.is_ascii_whitespace()) {
+            continue;
+        }
+        let mut val_b = trim(&line[eq + 1..]);
+        if val_b.len() >= 2 && ((val_b[0] == b'"' && val_b[val_b.len() - 1] == b'"') || (val_b[0] == b'\'' && val_b[val_b.len() - 1] == b'\'')) {
+            val_b = &val_b[1..val_b.len() - 1];
+        }
+        let Ok(key) = core::str::from_utf8(key_b) else { continue };
+        let Ok(val) = core::str::from_utf8(val_b) else { continue };
+        if let Some(pos) = out.iter().position(|(k, _)| k == key) {
+            out[pos].1 = val.to_string();
+        } else {
+            out.push((key.to_string(), val.to_string()));
+        }
+    }
+}
+
+/// Reads a unit's `env_file` paths (`-path` ignores missing files) into `out`.
+pub fn load_env_files(paths: &[String], out: &mut Vec<(String, String)>) -> Result<(), String> {
+    for spec in paths {
+        let (optional, path) = match spec.strip_prefix('-') {
+            Some(p) => (true, p),
+            None => (false, spec.as_str()),
+        };
+        match sys::read_file(path.as_bytes(), 1 << 20) {
+            Ok(data) => parse_env_bytes(&data, out),
+            Err(sys::Errno::NOENT) if optional => {}
+            Err(e) => return Err(format!("cannot read env_file '{path}': {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// Sets the kernel hostname from the first line of `file`.
 pub fn hostname(file: &[u8]) -> Res<()> {
     let data = sys::read_file(file, 4096)?;
@@ -418,5 +464,22 @@ mod tests {
         assert!(skip2);
         assert_eq!(flags2, sys::MS_RDONLY | sys::MS_NOSUID | sys::MS_NODEV);
         assert_eq!(data2, "uid=1000");
+    }
+
+    #[test]
+    fn env_file_parsing() {
+        let mut out = Vec::new();
+        parse_env_bytes(
+            b"# comment\nFOO=bar\nexport BAZ=\"hello world\"\nQUOTED='single'\nFOO=override\nbad line\n",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                ("FOO".to_string(), "override".to_string()),
+                ("BAZ".to_string(), "hello world".to_string()),
+                ("QUOTED".to_string(), "single".to_string()),
+            ]
+        );
     }
 }

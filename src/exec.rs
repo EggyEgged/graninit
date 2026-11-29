@@ -32,6 +32,7 @@ pub enum Stage {
     SetGid,
     SetUid,
     Chdir,
+    Cgroup,
     Exec,
     /// A problem on PID 1's side (descriptor bookkeeping), not a config error.
     Internal,
@@ -45,6 +46,7 @@ impl Stage {
             3 => Stage::SetUid,
             4 => Stage::Chdir,
             5 => Stage::Exec,
+            6 => Stage::Cgroup,
             _ => Stage::Internal,
         }
     }
@@ -55,6 +57,7 @@ impl Stage {
             Stage::SetUid => 3,
             Stage::Chdir => 4,
             Stage::Exec => 5,
+            Stage::Cgroup => 6,
             _ => 0,
         }
     }
@@ -140,6 +143,8 @@ pub struct ExecSetup {
     pub umask: Option<u32>,
     /// `(RLIMIT_*, limit)` pairs applied in the child before `execve`.
     pub rlimits: Vec<(usize, u64)>,
+    /// NUL-terminated path to the unit's `cgroup.procs` file, joined before `setuid`.
+    pub cgroup_procs: Option<Box<[u8]>>,
 }
 
 fn pack_cstrings(items: &[String], what: &str) -> Result<(Box<[u8]>, Box<[*const u8]>, usize), String> {
@@ -187,6 +192,7 @@ impl ExecSetup {
             oom_score_adj: None,
             umask: None,
             rlimits: Vec::new(),
+            cgroup_procs: None,
         })
     }
 
@@ -470,6 +476,9 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
         let _ = sys::ioctl_us(tty, sys::TIOCSCTTY, 1);
     }
     // Below this point nothing can fail because of PID 1's own state.
+    if let Some(procs) = c.setup.cgroup_procs.as_deref() {
+        crate::cgroups::join_self(procs.as_ptr()).map_err(at(Stage::Cgroup))?;
+    }
     if let Some(dir) = &c.setup.chdir {
         sys::chdir(dir).map_err(at(Stage::Chdir))?;
     }

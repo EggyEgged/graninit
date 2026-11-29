@@ -68,10 +68,10 @@ fn kv(out: &mut Out, key: &str, value: u64) {
     out.byte(b'\n');
 }
 
-/// 0 if up, 3 otherwise, 4 if failed: the exit status of `graninit status`.
+/// 0 if up (or an armed periodic schedule), 3 otherwise, 4 if failed.
 fn unit_code(state: State) -> u32 {
     match state {
-        State::Active => EXIT_OK,
+        State::Active | State::Scheduled => EXIT_OK,
         State::Failed => EXIT_FAILED,
         _ => EXIT_DOWN,
     }

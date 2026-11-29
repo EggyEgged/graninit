@@ -8,7 +8,7 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::config::{Builtin, GlobalCfg, Kind, Output, Ready, UnitCfg};
+use crate::config::{Builtin, GlobalCfg, KillMode, Kind, Output, Ready, UnitCfg};
 use crate::ctl::Ctl;
 use crate::exec::{EnvBlock, ExecSetup, SpawnError, SpawnPool, Stage};
 use crate::fmt::Out;
@@ -481,10 +481,19 @@ impl Manager {
             u.tty_path = Some(if tty.starts_with('/') { tty.into_bytes() } else { format!("/dev/{tty}").into_bytes() });
         }
 
-        let needs_custom_env = !u.cfg.env.is_empty() || u.cfg.ready == Ready::Notify;
+        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify;
         let env_block = if needs_custom_env {
             let mut env = self.cfg.env.clone();
-            env.extend(u.cfg.env.iter().cloned());
+            if !u.cfg.env_file.is_empty() {
+                crate::builtins::load_env_files(&u.cfg.env_file, &mut env).map_err(|e| format!("{name}: {e}"))?;
+            }
+            for (k, v) in &u.cfg.env {
+                if let Some(pos) = env.iter().position(|(ek, _)| ek == k) {
+                    env[pos].1 = v.clone();
+                } else {
+                    env.push((k.clone(), v.clone()));
+                }
+            }
             if !env.iter().any(|(k, _)| k == "PATH") {
                 env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
             }
@@ -536,8 +545,64 @@ impl Manager {
 
     // ------------------------------------------------------------------ boot
 
+    /// Sets up per-unit cgroup v2 directories and limits when any loaded unit
+    /// enables cgroups. Leaves `/sys/fs/cgroup` untouched when unused or silent.
+    pub(crate) fn prepare_cgroups(&mut self) {
+        if self.silent || !self.units.iter().any(|u| u.cfg.cgroups.enabled) {
+            return;
+        }
+        let controllers = match crate::cgroups::init_hierarchy() {
+            Ok(c) => c,
+            Err(e) => {
+                say!(self, error, "cgroups disabled: {e}");
+                return;
+            }
+        };
+        let mut msgs: Vec<alloc::string::String> = Vec::new();
+        for u in &mut self.units {
+            if !u.cfg.cgroups.enabled {
+                continue;
+            }
+            match crate::cgroups::setup_unit(&u.cfg.name, &u.cfg.cgroups, &controllers) {
+                Ok(procs_nul) => {
+                    u.has_cgroup = true;
+                    if let Some(setup) = u.setup.as_mut() {
+                        setup.cgroup_procs = Some(procs_nul.into_boxed_slice());
+                    }
+                }
+                Err(e) => msgs.push(format!("{}: cgroup setup failed: {e}", u.cfg.name)),
+            }
+        }
+        for m in msgs {
+            self.error(m.as_bytes());
+        }
+    }
+
+    /// Arms the next scheduled trigger (`cron` or `every`) for unit `idx`.
+    pub(crate) fn arm_schedule(&mut self, idx: u32, now_boot: u64) {
+        let (cron, every) = {
+            let u = &self.units[idx as usize];
+            (u.cfg.cron, u.cfg.every_ns)
+        };
+        if let Some(spec) = cron {
+            let real = time::realtime_ns();
+            if let Some(next_real) = spec.next_after(real) {
+                self.units[idx as usize].timer = Some((Timer::Cron, next_real as u64));
+                self.set_state(idx, State::Scheduled);
+            } else {
+                self.units[idx as usize].want = false;
+                self.set_state(idx, State::Dead);
+            }
+        } else if let Some(interval) = every {
+            self.units[idx as usize].timer = Some((Timer::Scheduled, now_boot.saturating_add(interval)));
+            self.set_state(idx, State::Scheduled);
+        }
+    }
+
     /// Starts everything wanted at boot, in dependency order, in one pass.
     pub fn start_boot_set(&mut self) {
+        self.prepare_cgroups();
+        let boot_now = time::now_ns();
         let order = core::mem::take(&mut self.order);
         let cyclic = core::mem::take(&mut self.cyclic);
         let has_cyclic = !cyclic.is_empty();
@@ -559,11 +624,20 @@ impl Manager {
             if has_cyclic && is_cyclic[idx as usize] {
                 continue;
             }
-            let u = &self.units[idx as usize];
-            let wanted = if self.rescue { u.cfg.rescue } else { u.cfg.boot };
+            let (wanted, scheduled_deferred) = {
+                let u = &self.units[idx as usize];
+                let w = if self.rescue { u.cfg.rescue } else { u.cfg.boot };
+                (w, u.is_scheduled() && !u.cfg.on_boot)
+            };
             if wanted {
                 any = true;
-                self.request_start(idx);
+                if scheduled_deferred {
+                    self.units[idx as usize].want = true;
+                    self.units[idx as usize].last = Last::None;
+                    self.arm_schedule(idx, boot_now);
+                } else {
+                    self.request_start(idx);
+                }
             }
         }
         if !any {
@@ -621,10 +695,11 @@ impl Manager {
                 self.set_state(idx, State::Waiting);
                 self.pending.push(idx);
             }
-            State::Waiting => {
-                // Cancel a pending backoff and retry now.
+            State::Waiting | State::Scheduled => {
+                // Cancel a pending backoff or schedule timer and run now.
                 self.units[idx as usize].want = true;
                 self.units[idx as usize].timer = None;
+                self.set_state(idx, State::Waiting);
                 self.pending.push(idx);
             }
             State::Starting | State::Active => self.units[idx as usize].want = true,
@@ -662,10 +737,11 @@ impl Manager {
                     self.request_start(idx);
                 }
             }
-            State::Waiting => {
+            State::Waiting | State::Scheduled => {
                 // Nothing is running, so there is nothing to stop.
                 self.close_notify(idx);
                 if restart {
+                    self.set_state(idx, State::Waiting);
                     self.pending.push(idx);
                 } else {
                     self.set_state(idx, State::Dead);
@@ -696,14 +772,32 @@ impl Manager {
         }
     }
 
-    /// Sends a signal to the unit's whole process group (the service is a
-    /// session leader, so the group id is its pid).
+    /// Sends `sig` according to the unit's `kill_mode` (`group`, `process`,
+    /// `cgroup`, or `mixed`).
     pub(crate) fn signal_unit(&mut self, idx: u32, sig: i32) {
-        let pid = self.units[idx as usize].pid;
-        if pid > 0 {
-            if sys::kill_group(pid, sig).is_ok() {
-                self.stats.signals += 1;
+        let u = &self.units[idx as usize];
+        let pid = u.pid;
+        let mode = u.cfg.kill_mode;
+        let has_cg = u.has_cgroup;
+        if pid <= 0 {
+            return;
+        }
+        let sent = match mode {
+            KillMode::Process => sys::kill(pid, sig).is_ok(),
+            KillMode::Group => sys::kill_group(pid, sig).is_ok(),
+            KillMode::Cgroup => {
+                (has_cg && crate::cgroups::kill_unit(&u.cfg.name, sig)) || sys::kill_group(pid, sig).is_ok()
             }
+            KillMode::Mixed => {
+                if sig == sys::SIGKILL && has_cg && crate::cgroups::kill_unit(&u.cfg.name, sig) {
+                    true
+                } else {
+                    sys::kill(pid, sig).is_ok()
+                }
+            }
+        };
+        if sent {
+            self.stats.signals += 1;
         }
     }
 
@@ -1149,6 +1243,7 @@ impl Manager {
                     dst.last = old.last;
                     dst.restart_after_stop = old.restart_after_stop;
                     dst.completed = old.completed;
+                    dst.has_cgroup = old.has_cgroup;
                 } else if let Some(log) = old.log.take() {
                     sys::close_quiet(log.fd);
                 }
@@ -1168,6 +1263,9 @@ impl Manager {
                 new_units.push(old);
                 matched.push(true);
             } else {
+                if old.has_cgroup {
+                    crate::cgroups::remove_unit(&old.cfg.name);
+                }
                 if let Some(log) = old.log.take() {
                     sys::close_quiet(log.fd);
                 }
@@ -1260,6 +1358,7 @@ impl Manager {
         }
         self.units = new_units;
         self.order = order;
+        self.prepare_cgroups();
         for e in &errors {
             self.error(e.as_bytes());
         }

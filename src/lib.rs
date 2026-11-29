@@ -18,6 +18,7 @@ static ALLOC: heap::Alloc = heap::Alloc;
 
 pub mod boot;
 pub mod builtins;
+pub mod cgroups;
 pub mod client;
 pub mod config;
 pub mod ctl;

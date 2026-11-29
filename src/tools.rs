@@ -503,3 +503,400 @@ pub fn bench(args: &[&str]) -> i32 {
         }
     }
 }
+
+/// Converts a systemd `.service` (and optional companion `.timer`) into `.gran`.
+#[cold]
+#[inline(never)]
+pub fn convert_systemd(args: &[&str]) -> i32 {
+    if args.is_empty() || args.iter().any(|&a| a == "-h" || a == "--help") {
+        print(1, b"usage: graninit convert-systemd UNIT.service [UNIT.timer]\n");
+        return if args.is_empty() { 2 } else { 0 };
+    }
+    let svc_path = args[0];
+    let svc_bytes = match sys::read_file(svc_path.as_bytes(), 1 << 20) {
+        Ok(b) => b,
+        Err(e) => {
+            print(2, format!("graninit: convert-systemd: cannot read {svc_path}: {e}\n").as_bytes());
+            return 1;
+        }
+    };
+    let stem = svc_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(svc_path)
+        .strip_suffix(".service")
+        .unwrap_or(svc_path);
+    let timer_bytes = match args.get(1) {
+        Some(tp) => match sys::read_file(tp.as_bytes(), 1 << 20) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                print(2, format!("graninit: convert-systemd: cannot read {tp}: {e}\n").as_bytes());
+                return 1;
+            }
+        },
+        None => {
+            let sibling = svc_path
+                .strip_suffix(".service")
+                .map(|p| format!("{p}.timer"));
+            sibling.and_then(|p| sys::read_file(p.as_bytes(), 1 << 20).ok())
+        }
+    };
+    let out = render_systemd_gran(stem, &svc_bytes, timer_bytes.as_deref());
+    print(1, out.as_bytes());
+    0
+}
+
+fn split_cmd_args(raw: &str) -> Vec<String> {
+    let mut s = raw.trim();
+    while s.starts_with(['-', '@', '+', '!']) {
+        s = &s[1..];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    let mut in_arg = false;
+    for b in s.bytes() {
+        if esc {
+            cur.push(b as char);
+            esc = false;
+            in_arg = true;
+            continue;
+        }
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) if b == b'\\' && quote == Some(b'"') => esc = true,
+            Some(_) => cur.push(b as char),
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                in_arg = true;
+            }
+            None if b == b'\\' => {
+                esc = true;
+                in_arg = true;
+            }
+            None if b.is_ascii_whitespace() => {
+                if in_arg {
+                    out.push(core::mem::take(&mut cur));
+                    in_arg = false;
+                }
+            }
+            None => {
+                cur.push(b as char);
+                in_arg = true;
+            }
+        }
+    }
+    if in_arg {
+        out.push(cur);
+    }
+    out
+}
+
+fn toml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn fmt_str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&toml_quote(s));
+    }
+    out.push(']');
+    out
+}
+
+fn push_dep_list(dst: &mut Vec<String>, skipped: &mut Vec<String>, val: &str) {
+    for tok in val.split_ascii_whitespace() {
+        if let Some(name) = tok.strip_suffix(".service") {
+            if !dst.iter().any(|x| x == name) {
+                dst.push(name.to_string());
+            }
+        } else if !tok.is_empty() && !skipped.iter().any(|x| x == tok) {
+            skipped.push(tok.to_string());
+        }
+    }
+}
+
+pub fn render_systemd_gran(unit_name: &str, service: &[u8], timer: Option<&[u8]>) -> String {
+    let clean_name: String = unit_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | '+') { c } else { '-' })
+        .collect();
+    let mut exec: Vec<String> = Vec::new();
+    let mut exec_stop: Vec<String> = Vec::new();
+    let mut needs: Vec<String> = Vec::new();
+    let mut after: Vec<String> = Vec::new();
+    let mut before: Vec<String> = Vec::new();
+    let mut skipped_deps: Vec<String> = Vec::new();
+    let mut envs: Vec<(String, String)> = Vec::new();
+    let mut env_files: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut extras: Vec<String> = Vec::new();
+    let mut is_oneshot = false;
+    let mut has_timer = false;
+
+    let parse_ini = |bytes: &[u8], cb: &mut dyn FnMut(&str, &str, &str)| {
+        let mut sec = String::new();
+        for raw in core::str::from_utf8(bytes).unwrap_or("").lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                sec = line[1..line.len() - 1].trim().to_string();
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                cb(&sec, k.trim(), v.trim());
+            }
+        }
+    };
+
+    parse_ini(service, &mut |sec, k, v| match (sec, k) {
+        ("Unit", "Requires") | ("Unit", "BindsTo") => push_dep_list(&mut needs, &mut skipped_deps, v),
+        ("Unit", "After") => push_dep_list(&mut after, &mut skipped_deps, v),
+        ("Unit", "Before") => push_dep_list(&mut before, &mut skipped_deps, v),
+        ("Unit", "Description") => notes.push(format!("# {v}")),
+        ("Service", "Type") => match v {
+            "oneshot" => {
+                is_oneshot = true;
+                extras.push("type = \"oneshot\"".into());
+            }
+            "notify" | "notify-reload" => extras.push("ready = \"notify\"".into()),
+            "forking" => notes.push("# NOTE: systemd Type=forking; configure foreground flag in exec".into()),
+            _ => {}
+        },
+        ("Service", "ExecStart") => exec = split_cmd_args(v),
+        ("Service", "ExecStop") => exec_stop = split_cmd_args(v),
+        ("Service", "WorkingDirectory") => extras.push(format!("chdir = {}", toml_quote(v))),
+        ("Service", "User") => extras.push(format!("user = {}", toml_quote(v))),
+        ("Service", "Group") => extras.push(format!("group = {}", toml_quote(v))),
+        ("Service", "UMask") => extras.push(format!("umask = {}", toml_quote(v))),
+        ("Service", "Nice") => extras.push(format!("nice = {v}")),
+        ("Service", "OOMScoreAdjust") => extras.push(format!("oom_score_adj = {v}")),
+        ("Service", "Environment") => {
+            for tok in split_cmd_args(v) {
+                if let Some((ek, ev)) = tok.split_once('=') {
+                    envs.push((ek.to_string(), ev.to_string()));
+                }
+            }
+        }
+        ("Service", "EnvironmentFile") => env_files.push(v.to_string()),
+        ("Service", "Restart") => match v {
+            "always" => extras.push("restart = \"always\"".into()),
+            "on-failure" | "on-abnormal" | "on-abort" => extras.push("restart = \"on-failure\"".into()),
+            "no" => extras.push("restart = \"never\"".into()),
+            other => notes.push(format!("# TODO: map Restart={other}")),
+        },
+        ("Service", "RestartSec") => {
+            if let Some(ns) = crate::config::parse_duration_ns(v) {
+                extras.push(format!("restart_delay_ms = {}", ns / 1_000_000));
+            }
+        }
+        ("Service", "TimeoutStopSec") => {
+            if let Some(ns) = crate::config::parse_duration_ns(v) {
+                extras.push(format!("stop_timeout_ms = {}", ns / 1_000_000));
+            }
+        }
+        ("Service", "KillMode") => match v {
+            "process" => extras.push("kill_mode = \"process\"".into()),
+            "control-group" | "cgroup" => extras.push("kill_mode = \"cgroup\"".into()),
+            "mixed" => extras.push("kill_mode = \"mixed\"".into()),
+            _ => {}
+        },
+        ("Service", "MemoryMax") => extras.push(format!("memory_max = {}", toml_quote(if v == "infinity" { "max" } else { v }))),
+        ("Service", "MemoryHigh") => extras.push(format!("memory_high = {}", toml_quote(if v == "infinity" { "max" } else { v }))),
+        ("Service", "CPUQuota") => extras.push(format!("cpu_quota = {}", toml_quote(v))),
+        ("Service", "CPUWeight") => extras.push(format!("cpu_weight = {v}")),
+        ("Service", "TasksMax") => {
+            if v == "infinity" {
+                extras.push("pids_max = \"max\"".into());
+            } else {
+                extras.push(format!("pids_max = {v}"));
+            }
+        }
+        ("Service", "Delegate") => {
+            if matches!(v, "yes" | "true" | "1") {
+                extras.push("cgroup_delegate = true".into());
+            }
+        }
+        ("Service", "LimitNOFILE") => extras.push(limit_line("limit_nofile", v)),
+        ("Service", "LimitNPROC") => extras.push(limit_line("limit_nproc", v)),
+        ("Service", "LimitMEMLOCK") => extras.push(limit_line("limit_memlock", v)),
+        ("Service", "LimitCORE") => extras.push(limit_line("limit_core", v)),
+        ("Service", "LimitAS") => extras.push(limit_line("limit_as", v)),
+        _ => {}
+    });
+
+    if let Some(tb) = timer {
+        has_timer = true;
+        parse_ini(tb, &mut |sec, k, v| {
+            if sec != "Timer" {
+                return;
+            }
+            match k {
+                "OnUnitActiveSec" | "OnActiveSec" | "OnUnitInactiveSec" => {
+                    if crate::config::parse_duration_ns(v).is_some() {
+                        extras.push(format!("every = {}", toml_quote(v)));
+                    } else {
+                        notes.push(format!("# TODO: map {k}={v}"));
+                    }
+                }
+                "OnCalendar" => match map_on_calendar(v) {
+                    Some(c) => extras.push(format!("cron = {}", toml_quote(&c))),
+                    None => notes.push(format!("# TODO: map OnCalendar={v} to 5-field cron")),
+                },
+                "OnBootSec" => extras.push("on_boot = true".into()),
+                _ => {}
+            }
+        });
+    }
+
+    let mut out = String::new();
+    for n in notes {
+        out.push_str(&n);
+        out.push('\n');
+    }
+    if !skipped_deps.is_empty() {
+        out.push_str("# Skipped non-service systemd deps: ");
+        out.push_str(&skipped_deps.join(", "));
+        out.push('\n');
+    }
+    out.push_str(&format!("[{clean_name}]\n"));
+    if !exec.is_empty() {
+        out.push_str(&format!("exec = {}\n", fmt_str_array(&exec)));
+    } else {
+        out.push_str("# TODO: set exec = [\"/path/to/bin\"]\n");
+    }
+    if !exec_stop.is_empty() {
+        out.push_str(&format!("exec_stop = {}\n", fmt_str_array(&exec_stop)));
+    }
+    if !needs.is_empty() {
+        out.push_str(&format!("needs = {}\n", fmt_str_array(&needs)));
+    }
+    if !after.is_empty() {
+        out.push_str(&format!("after = {}\n", fmt_str_array(&after)));
+    }
+    if !before.is_empty() {
+        out.push_str(&format!("before = {}\n", fmt_str_array(&before)));
+    }
+    if !env_files.is_empty() {
+        if env_files.len() == 1 {
+            out.push_str(&format!("env_file = {}\n", toml_quote(&env_files[0])));
+        } else {
+            out.push_str(&format!("env_file = {}\n", fmt_str_array(&env_files)));
+        }
+    }
+    if !envs.is_empty() {
+        out.push_str("env = { ");
+        for (i, (ek, ev)) in envs.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("{ek} = {}", toml_quote(ev)));
+        }
+        out.push_str(" }\n");
+    }
+    for line in extras {
+        if has_timer && is_oneshot && line == "type = \"oneshot\"" {
+            // Leave explicit type = "oneshot", valid alongside cron/every.
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn limit_line(key: &str, v: &str) -> String {
+    if v.eq_ignore_ascii_case("infinity") || v.eq_ignore_ascii_case("unlimited") {
+        format!("{key} = \"unlimited\"")
+    } else {
+        format!("{key} = {v}")
+    }
+}
+
+fn map_on_calendar(v: &str) -> Option<String> {
+    let s = v.trim();
+    match s.to_ascii_lowercase().as_str() {
+        "hourly" => Some("@hourly".into()),
+        "daily" => Some("@daily".into()),
+        "weekly" => Some("@weekly".into()),
+        "monthly" => Some("@monthly".into()),
+        "minutely" => Some("* * * * *".into()),
+        _ => {
+            // Handle common `*-*-* HH:MM(:SS)` form.
+            let time_part = s.strip_prefix("*-*-*")?.trim();
+            let mut cols = time_part.split(':');
+            let hh: u32 = cols.next()?.parse().ok()?;
+            let mm: u32 = cols.next()?.parse().ok()?;
+            if hh < 24 && mm < 60 {
+                Some(format!("{mm} {hh} * * *"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_systemd_service_and_timer() {
+        let svc = br#"
+[Unit]
+Description=Docker Application Container Engine
+Requires=containerd.service
+After=network-online.target containerd.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/dockerd -H unix:///var/run/docker.sock
+KillMode=process
+Delegate=yes
+LimitNOFILE=infinity
+LimitNPROC=infinity
+OOMScoreAdjust=-500
+MemoryMax=4G
+CPUQuota=200%
+TasksMax=512
+EnvironmentFile=-/etc/default/docker
+Environment="DOCKER_OPT=--iptables=true"
+Restart=always
+"#;
+        let gran = render_systemd_gran("docker", svc, None);
+        let parsed = crate::config::parse(gran.as_bytes()).unwrap();
+        let crate::config::Value::Table(tbl) = parsed.entries[0].1.clone() else { panic!() };
+        let cfg = crate::config::UnitCfg::from_table("docker", tbl, "docker.gran").unwrap();
+        assert_eq!(cfg.needs, vec!["containerd"]);
+        assert_eq!(cfg.kill_mode, crate::config::KillMode::Process);
+        assert!(cfg.cgroups.delegate);
+        assert_eq!(cfg.cgroups.pids_max, Some(crate::config::LimitVal::Val(512)));
+        assert_eq!(cfg.env_file, vec!["-/etc/default/docker"]);
+
+        let tmr = b"[Timer]\nOnCalendar=*-*-* 03:30:00\n";
+        let job_gran = render_systemd_gran("backup", b"[Service]\nType=oneshot\nExecStart=/usr/local/bin/backup.sh\n", Some(tmr));
+        let p2 = crate::config::parse(job_gran.as_bytes()).unwrap();
+        let crate::config::Value::Table(t2) = p2.entries[0].1.clone() else { panic!() };
+        let jcfg = crate::config::UnitCfg::from_table("backup", t2, "backup.gran").unwrap();
+        assert!(jcfg.cron.is_some());
+    }
+}

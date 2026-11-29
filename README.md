@@ -2,7 +2,7 @@
 
 A daily-drivable, single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**.
 
-- **209 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `poweroff`/`reboot`/`halt`/`kexec` in one binary)
+- **238 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `poweroff`/`reboot`/`halt`/`kexec` in one binary)
 - **292–420 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
 - **1.39–1.52 ms** boot to 10 running services; **2.80–3.53 ms** boot to 50 running services (32-way zero-COW multi-core `CLONE_VM` parallel spawning)
 - **0.000 ms/s** idle CPU and **0 runtime heap allocations** in steady-state supervision
@@ -33,9 +33,10 @@ Measured from `CLOCK_BOOTTIME` immediately before `execv("/sbin/init")` to all 5
 - **Zero-fork early boot builtins**: `builtin = "fstab"` (remount `/` rw, mount `/etc/fstab` including `UUID=`/`LABEL=`, `swapon`), `builtin = "hostname"`, `builtin = "sysctl"` (with standard `sysctl.d(5)` precedence), and `builtin = "linkup"` (`lo` / NICs).
 - **Readiness notification**: `ready = "notify"` supports both fd 3 and systemd-style `NOTIFY_SOCKET` datagrams with configurable fallback timeout.
 - **Process supervision & crash-loop protection**: `always`, `on-failure`, and `never` policies with configurable settle time, burst tolerance, and bounded exponential backoff.
-- **Per-service credentials & resource controls**: `user`, `group` (with supplementary groups), `chdir`, `umask`, `nice`, `oom_score_adj`, and `limit_nofile` / `limit_nproc` / `limit_memlock` / `limit_core` / `limit_as`.
+- **Per-service credentials, cgroup v2 & resource controls**: `user`, `group` (with supplementary groups), `chdir`, `umask`, `env_file`, `nice`, `oom_score_adj`, `limit_*`, plus opt-in per-unit cgroup v2 limits (`memory_max`, `memory_high`, `cpu_quota`, `cpu_weight`, `pids_max`, `cgroup_delegate`) and `kill_mode` (`group`, `process`, `cgroup`, `mixed`).
+- **Native cron & periodic scheduling**: `cron` (5-field UTC + `@hourly`/`@daily`/`@weekly`/`@monthly`) and `every` interval timers run in PID 1's existing `epoll_wait` loop with non-overlapping guards — zero extra cron daemons needed.
 - **Built-in timestamped logging**: ISO-8601 UTC millisecond timestamps per line, size-based rotation (`<name>.log` -> `<name>.log.1`), `reopen-logs`, and `graninit logs NAME [-n N]`.
-- **Live configuration reload**: `graninit daemon-reload` reloads `graninit.conf` and `services.d/*.gran` with zero downtime for running services.
+- **Live configuration & migration**: `graninit daemon-reload` reloads `graninit.conf` and `services.d/*.gran` with zero downtime for running services, and `graninit convert-systemd` translates `.service`/`.timer` files to `.gran` (see [examples/services.d/40-docker-host.gran](examples/services.d/40-docker-host.gran)).
 - **Boot & graph inspection**: `graninit analyze` (microsecond per-unit boot timeline), `graninit deps`, `graninit status`, `graninit stats`, `graninit check`, and `graninit selftest`.
 - **Orderly shutdown & safety**: Reverse-order service stop with per-unit `stop_signal` and `stop_timeout_ms`, oneshot `exec_stop` commands, `/etc/graninit/shutdown.d` hooks, `SIGINT` (Ctrl-Alt-Del) & `SIGPWR` handling, filesystem unmount, `sync`, read-only root remount, rescue mode (`graninit.rescue` / `single`), and PID 1 panic isolation.
 

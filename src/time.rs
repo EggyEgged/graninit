@@ -64,6 +64,191 @@ pub fn format_iso(ns: i64, out: &mut Out) {
     out.byte(b'Z');
 }
 
+/// Compiled 5-field UTC cron schedule (no allocations after parsing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CronSpec {
+    pub minutes: u64, // bits 0..=59
+    pub hours: u32,   // bits 0..=23
+    pub dom: u32,     // bits 1..=31
+    pub months: u16,  // bits 1..=12
+    pub dow: u8,      // bits 0..=6 (0 = Sun)
+    pub dom_any: bool,
+    pub dow_any: bool,
+}
+
+fn cron_num(s: &str, names: &[&str], offset: u32) -> Option<u32> {
+    if let Ok(n) = s.parse::<u32>() {
+        return Some(n);
+    }
+    if s.len() == 3 {
+        let mut lo = [0u8; 3];
+        for (i, b) in s.bytes().enumerate() {
+            lo[i] = b.to_ascii_lowercase();
+        }
+        if let Some(idx) = names.iter().position(|n| n.as_bytes() == lo) {
+            return Some(idx as u32 + offset);
+        }
+    }
+    None
+}
+
+fn parse_cron_field(field: &str, min: u32, max: u32, names: &[&str], name_off: u32, wrap7: bool) -> Result<(u64, bool), &'static str> {
+    if field == "*" {
+        let mut mask = 0u64;
+        for v in min..=max {
+            mask |= 1u64 << v;
+        }
+        return Ok((mask, true));
+    }
+    let mut mask = 0u64;
+    for part in field.split(',') {
+        if part.is_empty() {
+            return Err("empty cron list item");
+        }
+        let (range_s, step) = match part.split_once('/') {
+            Some((r, st)) => {
+                let s: u32 = st.parse().map_err(|_| "invalid cron step")?;
+                if s == 0 {
+                    return Err("cron step must be > 0");
+                }
+                (r, s)
+            }
+            None => (part, 1),
+        };
+        let (start, end) = if range_s == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range_s.split_once('-') {
+            let mut x = cron_num(a, names, name_off).ok_or("invalid cron range start")?;
+            let mut y = cron_num(b, names, name_off).ok_or("invalid cron range end")?;
+            if wrap7 {
+                if x == 7 {
+                    x = 0;
+                }
+                if y == 7 && a != b {
+                    y = 6;
+                } else if y == 7 {
+                    y = 0;
+                }
+            }
+            if x < min || y > max || x > y {
+                return Err("cron value out of range");
+            }
+            (x, y)
+        } else {
+            let mut x = cron_num(range_s, names, name_off).ok_or("invalid cron value")?;
+            if wrap7 && x == 7 {
+                x = 0;
+            }
+            if x < min || x > max {
+                return Err("cron value out of range");
+            }
+            // A/step starts at A through max (standard Vixie cron behavior).
+            (x, if step > 1 { max } else { x })
+        };
+        let mut v = start;
+        while v <= end {
+            mask |= 1u64 << v;
+            v += step;
+        }
+    }
+    if mask == 0 {
+        return Err("empty cron field");
+    }
+    Ok((mask, false))
+}
+
+impl CronSpec {
+    pub fn parse(raw: &str) -> Result<CronSpec, &'static str> {
+        const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+        const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+        let s = raw.trim();
+        let expanded = match s {
+            "@hourly" => "0 * * * *",
+            "@daily" | "@midnight" => "0 0 * * *",
+            "@weekly" => "0 0 * * 0",
+            "@monthly" => "0 0 1 * *",
+            "@yearly" | "@annually" => "0 0 1 1 *",
+            _ => s,
+        };
+        let mut fields = [""; 5];
+        let mut n = 0usize;
+        for part in expanded.split_ascii_whitespace() {
+            if n == 5 {
+                return Err("cron expression must have 5 fields");
+            }
+            fields[n] = part;
+            n += 1;
+        }
+        if n != 5 {
+            return Err("cron expression must have 5 fields");
+        }
+        let (minutes, _) = parse_cron_field(fields[0], 0, 59, &[], 0, false)?;
+        let (hours, _) = parse_cron_field(fields[1], 0, 23, &[], 0, false)?;
+        let (dom, dom_any) = parse_cron_field(fields[2], 1, 31, &[], 1, false)?;
+        let (months, _) = parse_cron_field(fields[3], 1, 12, &MONTHS, 1, false)?;
+        let (dow, dow_any) = parse_cron_field(fields[4], 0, 7, &DAYS, 0, true)?;
+        Ok(CronSpec {
+            minutes,
+            hours: hours as u32,
+            dom: dom as u32,
+            months: months as u16,
+            dow: (dow & 0x7f) as u8,
+            dom_any,
+            dow_any,
+        })
+    }
+
+    #[inline]
+    fn day_matches(&self, month: u32, dom: u32, dow: u32) -> bool {
+        if (self.months & (1 << month)) == 0 {
+            return false;
+        }
+        let dom_ok = (self.dom & (1 << dom)) != 0;
+        let dow_ok = (self.dow & (1 << dow)) != 0;
+        if self.dom_any && self.dow_any {
+            true
+        } else if self.dom_any {
+            dow_ok
+        } else if self.dow_any {
+            dom_ok
+        } else {
+            // Standard Vixie cron: match either DOM or DOW when both are restricted.
+            dom_ok || dow_ok
+        }
+    }
+
+    /// Returns the next matching UTC timestamp strictly after `now_realtime_ns`
+    /// (on an exact minute boundary), or `None` if no date within 8 years matches.
+    pub fn next_after(&self, now_realtime_ns: i64) -> Option<i64> {
+        let start_min = now_realtime_ns.div_euclid(60_000_000_000) + 1;
+        let mut day = start_min.div_euclid(1440);
+        let mut min_of_day = start_min.rem_euclid(1440) as u32;
+        // Up to 8 years guarantees covering leap-year Feb 29 cycles.
+        for _ in 0..(366 * 8) {
+            let (_, month, dom) = civil_from_days(day);
+            let dow = (day + 4).rem_euclid(7) as u32; // 1970-01-01 was Thursday (4)
+            if self.day_matches(month, dom, dow) {
+                let start_h = min_of_day / 60;
+                for h in start_h..24 {
+                    if (self.hours & (1 << h)) == 0 {
+                        continue;
+                    }
+                    let start_m = if h == start_h { min_of_day % 60 } else { 0 };
+                    for m in start_m..60 {
+                        if (self.minutes & (1 << m)) != 0 {
+                            let total_secs = day * 86_400 + h as i64 * 3600 + m as i64 * 60;
+                            return Some(total_secs * 1_000_000_000);
+                        }
+                    }
+                }
+            }
+            day += 1;
+            min_of_day = 0;
+        }
+        None
+    }
+}
+
 /// Human duration for status output: `31us`, `42ms`, `1s`, `3h2m1s`.
 pub fn format_duration(ns: u64, out: &mut Out) {
     // Boundaries sit half a unit below the next unit, so 999 999 ns is 1 ms.
@@ -172,5 +357,35 @@ mod tests {
             format_duration(ns, &mut o);
             assert_eq!(o.as_str(), want, "{ns}ns");
         }
+    }
+
+    #[test]
+    fn cron_parsing_and_next() {
+        // 2026-11-29T18:30:10Z -> Unix seconds
+        let base_day = days_from_days_anchor(2026, 11, 29);
+        let now = (base_day * 86_400 + 18 * 3600 + 30 * 60 + 10) * 1_000_000_000;
+
+        let every5 = CronSpec::parse("*/5 * * * *").unwrap();
+        assert_eq!(every5.next_after(now), Some((base_day * 86_400 + 18 * 3600 + 35 * 60) * 1_000_000_000));
+
+        let daily = CronSpec::parse("@daily").unwrap();
+        assert_eq!(daily.next_after(now), Some(((base_day + 1) * 86_400) * 1_000_000_000));
+
+        // 2026-11-29 is a Sunday (dow = 0); Mon-Fri skips straight to Monday 09:00.
+        let wk = CronSpec::parse("0 9 * * mon-fri").unwrap();
+        assert_eq!(wk.next_after(now), Some(((base_day + 1) * 86_400 + 9 * 3600) * 1_000_000_000));
+
+        // Leap year Feb 29 from 2026 jumps to 2028-02-29.
+        let leap = CronSpec::parse("15 4 29 2 *").unwrap();
+        let feb29_2028 = days_from_days_anchor(2028, 2, 29);
+        assert_eq!(leap.next_after(now), Some((feb29_2028 * 86_400 + 4 * 3600 + 15 * 60) * 1_000_000_000));
+
+        assert!(CronSpec::parse("*/0 * * * *").is_err());
+        assert!(CronSpec::parse("60 * * * *").is_err());
+        assert!(CronSpec::parse("* * *").is_err());
+    }
+
+    fn days_from_days_anchor(y: i64, m: u32, d: u32) -> i64 {
+        days_from_civil(y, m, d)
     }
 }

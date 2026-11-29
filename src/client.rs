@@ -32,6 +32,7 @@ usage: graninit COMMAND
   reopen-logs           close log files (for log rotation)
   stats                 internal counters
   check                 validate the configuration without contacting PID 1
+  convert-systemd FILE  convert a systemd .service (and .timer) to .gran
   selftest              exercise the kernel interfaces graninit relies on
   version | help
 
@@ -138,6 +139,7 @@ pub fn run(argv: &[String]) -> i32 {
                 return 0;
             }
             Some("check") => return crate::tools::check(),
+            Some("convert-systemd") => return crate::tools::convert_systemd(&args[1..]),
             Some("selftest") => return crate::tools::selftest(),
             Some("logs") => return crate::tools::logs(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),

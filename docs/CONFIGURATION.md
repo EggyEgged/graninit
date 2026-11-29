@@ -49,7 +49,8 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `exec_stop` | array | — | Optional teardown command run in reverse start order during shutdown |
 | `builtin` | string | — | Inline PID 1 action (zero forks): `"remount-rw"`, `"fstab"`, `"hostname"`, `"sysctl"`, `"linkup"` |
 | `device` | string | — | Network interface name (required when `builtin = "linkup"`) |
-| `env` | inline table | `{}` | Per-unit environment variables (override `[env]`) |
+| `env` | inline table | `{}` | Per-unit environment variables (override `[env]` and `env_file`) |
+| `env_file` | string \| array | `[]` | Environment file(s) (`KEY=VALUE`); prefix `-` to ignore missing files |
 | `chdir` | string | — | Working directory for the service |
 | `user` | string | — | Run as user from `/etc/passwd` (also loads supplementary groups from `/etc/group`) |
 | `group` | string | — | Override primary group from `/etc/group` |
@@ -72,6 +73,17 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `max_backoff_ms` | int | `1000` | Maximum exponential backoff delay |
 | `stop_signal` | string | `"TERM"` | Stop signal (`HUP`, `INT`, `QUIT`, `USR1`, `USR2`, `TERM`) |
 | `stop_timeout_ms` | int | `5000` | Time after `stop_signal` before escalating to `SIGKILL` |
+| `kill_mode` | string | `"group"` | `"group"` (`-pgid`), `"process"` (main PID only), `"cgroup"` (whole subtree), or `"mixed"` |
+| `cgroup` | bool | *(auto)* | Isolate unit in `/sys/fs/cgroup/graninit.slice/<unit>` (auto-enabled when limits/cgroup kill are set) |
+| `cgroup_delegate` | bool | `false` | Delegate subtree controllers under `<unit>` (e.g. for `dockerd`/`containerd`) |
+| `memory_max` | int \| string | — | Cgroup v2 hard memory cap (e.g. `"512M"`, `"4G"`, `"max"`) |
+| `memory_high` | int \| string | — | Cgroup v2 soft memory throttle threshold |
+| `cpu_quota` | string | — | Cgroup v2 `cpu.max` quota percentage (e.g. `"50%"`, `"200%"`, `"max"`) |
+| `cpu_weight` | int | — | Cgroup v2 `cpu.weight` share (`1..=10000`) |
+| `pids_max` | int \| `"max"` | — | Cgroup v2 max tasks/processes in the unit |
+| `every` | string | — | Run periodically on a monotonic interval (e.g. `"30s"`, `"5m"`, `"1h"`); non-overlapping |
+| `cron` | string | — | Run on a 5-field UTC cron schedule or `@hourly`/`@daily`/`@weekly`/`@monthly` |
+| `on_boot` | bool | *(true for `every`, false for `cron`)* | Also run immediately during boot for scheduled units |
 | `ready` | string | `"spawn"` | `"spawn"` (ready immediately) or `"notify"` (wait for fd 3 or `NOTIFY_SOCKET`) |
 | `ready_timeout_ms` | int | `10000` | Fallback timeout for `ready = "notify"` |
 | `output` | string | `"log"` | `"log"` (timestamped file), `"console"`, `"null"`, or `"inherit"` |
@@ -101,6 +113,7 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit poweroff \| reboot \| halt \| kexec` | Orderly system shutdown |
 | `graninit stats` | Internal PID 1 counters (boot time, wakeups, heap stats, event counts) |
 | `graninit check` | Validate config and unit files offline before rebooting |
+| `graninit convert-systemd FILE [TIMER]` | Convert a systemd `.service` (and `.timer`) into `.gran` TOML |
 | `graninit selftest` | Exercise every Linux kernel interface `graninit` depends on |
 
 Pass `--tsv` to any command for script-friendly tab-separated output.

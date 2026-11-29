@@ -448,6 +448,46 @@ pub enum Output {
     Inherit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KillMode {
+    /// Signal the service's process group (`-pgid`, default).
+    Group,
+    /// Signal only the main service PID (safe for live-restore Docker daemons).
+    Process,
+    /// Kill every process in the unit's cgroup v2 subtree.
+    Cgroup,
+    /// Send `stop_signal` to the main PID, escalating to whole-cgroup `SIGKILL`.
+    Mixed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LimitVal {
+    Max,
+    Val(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CgroupCfg {
+    pub enabled: bool,
+    pub delegate: bool,
+    pub memory_max: Option<LimitVal>,
+    pub memory_high: Option<LimitVal>,
+    pub cpu_max_us: Option<LimitVal>,
+    pub cpu_weight: Option<u16>,
+    pub pids_max: Option<LimitVal>,
+}
+
+impl CgroupCfg {
+    pub fn has_limits(&self) -> bool {
+        self.delegate
+            || self.memory_max.is_some()
+            || self.memory_high.is_some()
+            || self.cpu_max_us.is_some()
+            || self.cpu_weight.is_some()
+            || self.pids_max.is_some()
+    }
+}
+
 /// Work done by PID 1 itself instead of a child process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Builtin {
@@ -473,6 +513,7 @@ pub struct UnitCfg {
     pub exec_stop: Option<Vec<String>>,
     pub builtin: Option<Builtin>,
     pub env: Vec<(String, String)>,
+    pub env_file: Vec<String>,
     pub chdir: Option<String>,
     pub user: Option<String>,
     pub group: Option<String>,
@@ -491,6 +532,7 @@ pub struct UnitCfg {
     pub max_backoff_ms: u32,
     pub stop_signal: i32,
     pub stop_timeout_ms: u32,
+    pub kill_mode: KillMode,
     pub ready: Ready,
     pub ready_timeout_ms: u32,
     pub output: Output,
@@ -501,6 +543,14 @@ pub struct UnitCfg {
     pub umask: Option<u32>,
     /// `(RLIMIT_*, limit)` pairs applied before `execve`.
     pub rlimits: Vec<(usize, u64)>,
+    /// Per-unit cgroup v2 configuration (inactive unless limits/cgroup requested).
+    pub cgroups: CgroupCfg,
+    /// Fixed monotonic interval for periodic runs (`every = "5m"`).
+    pub every_ns: Option<u64>,
+    /// Compiled 5-field UTC cron expression (`cron = "0 4 * * *"`).
+    pub cron: Option<crate::time::CronSpec>,
+    /// Whether a scheduled (`cron`/`every`) unit also runs immediately at boot.
+    pub on_boot: bool,
     /// Started at boot (false: only on request).
     pub boot: bool,
     /// Also started in rescue mode.
@@ -517,6 +567,7 @@ impl UnitCfg {
             exec_stop: None,
             builtin: None,
             env: Vec::new(),
+            env_file: Vec::new(),
             chdir: None,
             user: None,
             group: None,
@@ -532,6 +583,7 @@ impl UnitCfg {
             max_backoff_ms: 1_000,
             stop_signal: crate::sys::SIGTERM,
             stop_timeout_ms: 5_000,
+            kill_mode: KillMode::Group,
             ready: Ready::Spawn,
             ready_timeout_ms: 10_000,
             output: Output::Log,
@@ -540,6 +592,10 @@ impl UnitCfg {
             nice: None,
             umask: None,
             rlimits: Vec::new(),
+            cgroups: CgroupCfg::default(),
+            every_ns: None,
+            cron: None,
+            on_boot: true,
             boot: true,
             rescue: false,
         }
@@ -680,6 +736,96 @@ fn want_env(v: &Value, where_: &str) -> CfgResult<Vec<(String, String)>> {
     }
 }
 
+pub(crate) fn parse_duration_ns(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (digits, mult): (&str, u64) = if let Some(d) = s.strip_suffix("ms") {
+        (d, 1_000_000)
+    } else if let Some(d) = s.strip_suffix('s') {
+        (d, 1_000_000_000)
+    } else if let Some(d) = s.strip_suffix('m') {
+        (d, 60 * 1_000_000_000)
+    } else if let Some(d) = s.strip_suffix('h') {
+        (d, 3600 * 1_000_000_000)
+    } else if let Some(d) = s.strip_suffix('d') {
+        (d, 86_400 * 1_000_000_000)
+    } else {
+        (s, 1_000_000_000)
+    };
+    let val = digits.trim().parse::<u64>().ok()?;
+    val.checked_mul(mult)
+}
+
+fn want_duration_ns(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
+    let ns = match v {
+        Value::Int(i) if *i > 0 => (*i as u64).checked_mul(1_000_000_000),
+        Value::Str(s) => parse_duration_ns(s),
+        _ => None,
+    };
+    match ns {
+        Some(n) if n >= 50_000_000 => Ok(n),
+        _ => Err(format!("{where_}: '{key}' must be >= 50ms (e.g. \"30s\", \"5m\", \"1h\")")),
+    }
+}
+
+pub(crate) fn parse_bytes_limit(v: &Value) -> Option<LimitVal> {
+    match v {
+        Value::Int(i) if *i > 0 => Some(LimitVal::Val(*i as u64)),
+        Value::Str(s) => {
+            let s = s.trim();
+            if s.eq_ignore_ascii_case("max") || s.eq_ignore_ascii_case("infinity") {
+                return Some(LimitVal::Max);
+            }
+            let (num_s, mult): (&str, u64) = if let Some(x) = s.strip_suffix(['K', 'k']) {
+                (x, 1 << 10)
+            } else if let Some(x) = s.strip_suffix(['M', 'm']) {
+                (x, 1 << 20)
+            } else if let Some(x) = s.strip_suffix(['G', 'g']) {
+                (x, 1 << 30)
+            } else if let Some(x) = s.strip_suffix(['T', 't']) {
+                (x, 1 << 40)
+            } else {
+                (s, 1)
+            };
+            let n = num_s.trim().parse::<u64>().ok()?;
+            if n == 0 {
+                return None;
+            }
+            n.checked_mul(mult).map(LimitVal::Val)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_cpu_quota_us(v: &Value) -> Option<LimitVal> {
+    match v {
+        Value::Str(s) => {
+            let s = s.trim();
+            if s.eq_ignore_ascii_case("max") || s.eq_ignore_ascii_case("infinity") {
+                return Some(LimitVal::Max);
+            }
+            let pct_s = s.strip_suffix('%')?.trim();
+            let pct = pct_s.parse::<u64>().ok()?;
+            if !(1..=102_400).contains(&pct) {
+                return None;
+            }
+            // Period = 100_000 us -> 1% == 1_000 us.
+            Some(LimitVal::Val(pct * 1_000))
+        }
+        _ => None,
+    }
+}
+
+fn want_pids_limit(key: &str, v: &Value, where_: &str) -> CfgResult<LimitVal> {
+    match v {
+        Value::Int(i) if *i > 0 => Ok(LimitVal::Val(*i as u64)),
+        Value::Str(s) if s.trim().eq_ignore_ascii_case("max") => Ok(LimitVal::Max),
+        _ => Err(format!("{where_}: '{key}' must be a positive integer or \"max\"")),
+    }
+}
+
 /// `HUP` or `1` to signal number, for the signals an admin may reasonably send.
 pub fn signal_from_name(s: &str) -> Option<i32> {
     Some(match s {
@@ -775,10 +921,14 @@ impl UnitCfg {
         // Keys are processed in reverse order of appearance, so related keys
         // are collected first and combined afterwards.
         let mut device: Option<String> = None;
+        let mut explicit_kind = false;
+        let mut explicit_cgroup: Option<bool> = None;
+        let mut explicit_on_boot: Option<bool> = None;
         while let Some((key, v)) = t.entries.pop() {
             let w = || format!("{file}:[{name}]");
             match key.as_str() {
                 "type" => {
+                    explicit_kind = true;
                     u.kind = match want_str(&key, &v, &w())? {
                         "daemon" => Kind::Daemon,
                         "oneshot" => Kind::Oneshot,
@@ -799,6 +949,7 @@ impl UnitCfg {
                 }
                 "device" => device = Some(want_str(&key, &v, &w())?.to_string()),
                 "env" => u.env = want_env(&v, &w())?,
+                "env_file" => u.env_file = want_names(&key, &v, &w())?,
                 "chdir" => u.chdir = Some(want_str(&key, &v, &w())?.to_string()),
                 "user" => u.user = Some(want_str(&key, &v, &w())?.to_string()),
                 "group" => u.group = Some(want_str(&key, &v, &w())?.to_string()),
@@ -833,6 +984,15 @@ impl UnitCfg {
                     };
                 }
                 "stop_timeout_ms" => u.stop_timeout_ms = want_ms(&key, &v, &w())?,
+                "kill_mode" => {
+                    u.kill_mode = match want_str(&key, &v, &w())? {
+                        "group" => KillMode::Group,
+                        "process" => KillMode::Process,
+                        "cgroup" => KillMode::Cgroup,
+                        "mixed" => KillMode::Mixed,
+                        _ => return Err(format!("{}: 'kill_mode' must be group, process, cgroup or mixed", w())),
+                    }
+                }
                 "ready" => {
                     u.ready = match want_str(&key, &v, &w())? {
                         "spawn" => Ready::Spawn,
@@ -865,6 +1025,34 @@ impl UnitCfg {
                 "limit_memlock" => u.rlimits.push((crate::sys::RLIMIT_MEMLOCK, want_rlimit(&key, &v, &w())?)),
                 "limit_core" => u.rlimits.push((crate::sys::RLIMIT_CORE, want_rlimit(&key, &v, &w())?)),
                 "limit_as" => u.rlimits.push((crate::sys::RLIMIT_AS, want_rlimit(&key, &v, &w())?)),
+                "cgroup" => explicit_cgroup = Some(want_bool(&key, &v, &w())?),
+                "cgroup_delegate" => u.cgroups.delegate = want_bool(&key, &v, &w())?,
+                "memory_max" => {
+                    u.cgroups.memory_max = Some(parse_bytes_limit(&v).ok_or_else(|| {
+                        format!("{}: 'memory_max' must be bytes (e.g. \"512M\", \"4G\") or \"max\"", w())
+                    })?)
+                }
+                "memory_high" => {
+                    u.cgroups.memory_high = Some(parse_bytes_limit(&v).ok_or_else(|| {
+                        format!("{}: 'memory_high' must be bytes (e.g. \"256M\", \"2G\") or \"max\"", w())
+                    })?)
+                }
+                "cpu_quota" => {
+                    u.cgroups.cpu_max_us = Some(parse_cpu_quota_us(&v).ok_or_else(|| {
+                        format!("{}: 'cpu_quota' must be a percentage (e.g. \"50%\", \"200%\") or \"max\"", w())
+                    })?)
+                }
+                "cpu_weight" => match v {
+                    Value::Int(i) if (1..=10_000).contains(&i) => u.cgroups.cpu_weight = Some(i as u16),
+                    _ => return Err(format!("{}: 'cpu_weight' must be an integer 1..=10000", w())),
+                },
+                "pids_max" => u.cgroups.pids_max = Some(want_pids_limit(&key, &v, &w())?),
+                "every" => u.every_ns = Some(want_duration_ns(&key, &v, &w())?),
+                "cron" => {
+                    let s = want_str(&key, &v, &w())?;
+                    u.cron = Some(crate::time::CronSpec::parse(s).map_err(|e| format!("{}: 'cron': {e}", w()))?);
+                }
+                "on_boot" => explicit_on_boot = Some(want_bool(&key, &v, &w())?),
                 "boot" => u.boot = want_bool(&key, &v, &w())?,
                 "rescue" => u.rescue = want_bool(&key, &v, &w())?,
                 _ => return Err(format!("{}: unknown key '{key}'", w())),
@@ -877,6 +1065,32 @@ impl UnitCfg {
                 Some(d) => u.builtin = Some(Builtin::LinkUp(d)),
                 None => return Err(format!("{}: builtin \"linkup\" needs device = \"...\"", w())),
             }
+        }
+
+        if u.cron.is_some() && u.every_ns.is_some() {
+            return Err(format!("{}: 'cron' and 'every' are mutually exclusive", w()));
+        }
+        if u.cron.is_some() || u.every_ns.is_some() {
+            if explicit_kind && u.kind != Kind::Oneshot {
+                return Err(format!("{}: scheduled units ('cron'/'every') must have type = \"oneshot\"", w()));
+            }
+            if u.tty.is_some() || u.builtin.is_some() {
+                return Err(format!("{}: scheduled units cannot use 'tty' or 'builtin'", w()));
+            }
+            u.kind = Kind::Oneshot;
+            u.restart = Restart::Never;
+            u.on_boot = explicit_on_boot.unwrap_or(u.every_ns.is_some());
+        } else if let Some(ob) = explicit_on_boot {
+            u.on_boot = ob;
+        }
+
+        let needs_cgroup = u.cgroups.has_limits() || matches!(u.kill_mode, KillMode::Cgroup | KillMode::Mixed);
+        match explicit_cgroup {
+            Some(false) if needs_cgroup => {
+                return Err(format!("{}: cgroup = false conflicts with cgroup limits or kill_mode", w()));
+            }
+            Some(v) => u.cgroups.enabled = v,
+            None => u.cgroups.enabled = needs_cgroup,
         }
 
         match (&u.builtin, u.tty.is_none(), u.exec.is_empty()) {
@@ -1018,6 +1232,63 @@ bad = "tab\there"
         }, "f").unwrap();
         assert_eq!(fs.builtin, Some(Builtin::Fstab));
         assert_eq!(fs.kind, Kind::Oneshot);
+
+        // Server / cgroup / scheduling / env_file validation
+        let srv = parse(
+            br#"[agent]
+exec = ["/usr/bin/agent"]
+env_file = ["-/etc/default/agent", "/etc/agent.env"]
+kill_mode = "cgroup"
+memory_max = "512M"
+memory_high = "256M"
+cpu_quota = "150%"
+cpu_weight = 200
+pids_max = 128
+cgroup_delegate = true
+"#,
+        )
+        .unwrap();
+        let ag = UnitCfg::from_table("agent", match &srv.entries[0].1 {
+            Value::Table(t) => t.clone(),
+            _ => panic!(),
+        }, "f").unwrap();
+        assert!(ag.cgroups.enabled && ag.cgroups.delegate);
+        assert_eq!(ag.kill_mode, KillMode::Cgroup);
+        assert_eq!(ag.cgroups.memory_max, Some(LimitVal::Val(512 << 20)));
+        assert_eq!(ag.cgroups.cpu_max_us, Some(LimitVal::Val(150_000)));
+        assert_eq!(ag.cgroups.pids_max, Some(LimitVal::Val(128)));
+        assert_eq!(ag.env_file, vec!["-/etc/default/agent", "/etc/agent.env"]);
+
+        let cron_doc = parse(b"[job]\nexec = [\"/bin/true\"]\ncron = \"*/15 * * * *\"\n").unwrap();
+        let job = UnitCfg::from_table("job", match &cron_doc.entries[0].1 {
+            Value::Table(t) => t.clone(),
+            _ => panic!(),
+        }, "f").unwrap();
+        assert_eq!(job.kind, Kind::Oneshot);
+        assert_eq!(job.restart, Restart::Never);
+        assert!(!job.on_boot);
+        assert!(job.cron.is_some());
+
+        let every_doc = parse(b"[poll]\nexec = [\"/bin/true\"]\nevery = \"30s\"\n").unwrap();
+        let poll = UnitCfg::from_table("poll", match &every_doc.entries[0].1 {
+            Value::Table(t) => t.clone(),
+            _ => panic!(),
+        }, "f").unwrap();
+        assert_eq!(poll.every_ns, Some(30_000_000_000));
+        assert!(poll.on_boot);
+
+        assert!(bad(b"[u]\nexec = [\"x\"]\ncron = \"* * * * *\"\nevery = \"5s\"").contains("mutually exclusive"));
+        assert!(bad(b"[u]\nexec = [\"x\"]\ncron = \"* * * * *\"\ntype = \"daemon\"").contains("oneshot"));
+        assert!(bad(b"[u]\nexec = [\"x\"]\ncgroup = false\nmemory_max = \"1G\"").contains("conflicts"));
+        assert!(bad(b"[u]\nexec = [\"x\"]\nkill_mode = \"nuke\"").contains("'kill_mode' must be"));
+
+        // Verify the shipped Docker-host example parses cleanly.
+        let docker_ex = parse(include_bytes!("../examples/services.d/40-docker-host.gran")).unwrap();
+        assert_eq!(docker_ex.entries.len(), 5);
+        for (name, val) in docker_ex.entries {
+            let Value::Table(t) = val else { panic!() };
+            UnitCfg::from_table(&name, t, "40-docker-host.gran").unwrap();
+        }
     }
 
     #[test]
