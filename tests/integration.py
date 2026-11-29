@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""Boot graninit as PID 1 in throwaway namespaces and exercise it.
+
+Each scenario builds a small root filesystem, runs graninit as PID 1 of a new
+PID + mount + UTS + network namespace (so nothing it does reaches the host),
+talks to it over its control socket with nsenter(1), and checks the outcome.
+
+Usage (needs root for namespaces):
+    python3 -I tests/integration.py [PATH_TO_GRANINIT] [--only NAME] [--keep]
+
+The root filesystem holds graninit itself, BusyBox (for shell scripts) and a
+configuration; services are `graninit bench ...` workloads that record what
+happened to them under /marks, which the harness reads from the host side.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+argv = [a for a in sys.argv[1:] if not a.startswith("--")]
+OPTIONS = {a.split("=")[0] for a in sys.argv[1:] if a.startswith("--")}
+BIN = os.path.abspath(argv[1]) if len(argv) > 1 else os.path.join(ROOT, "target/x86_64-unknown-none/release/graninit")
+ONLY = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--only=")), None)
+BUSYBOX = os.environ.get("GRANINIT_TEST_BUSYBOX", os.path.expanduser("~/.cache/graninit-bench/trial-root/usr/bin/busybox.static"))
+WORK = f"/tmp/graninit-itest-{os.getpid()}"
+
+PASSWD = "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\nsvc:x:991:991:svc user:/:/bin/false\n"
+GROUP = "root:x:0:\nnobody:x:65534:\nsvc:x:991:\nusers:x:100:nobody\n"
+
+MACHINES = []
+
+
+class Fail(Exception):
+    pass
+
+
+def check(cond, what):
+    if not cond:
+        raise Fail(what)
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+class Rootfs:
+    """A directory that becomes a chroot for PID 1."""
+
+    def __init__(self, name, conf, units):
+        self.dir = os.path.join(WORK, name)
+        for d in ["bin", "sbin", "etc/graninit/services.d", "proc", "sys", "dev", "run", "tmp", "var/log", "marks", "root"]:
+            os.makedirs(os.path.join(self.dir, d), exist_ok=True)
+        os.chmod(os.path.join(self.dir, "marks"), 0o777)
+        os.chmod(os.path.join(self.dir, "tmp"), 0o1777)
+        shutil.copy2(BIN, os.path.join(self.dir, "bin/graninit"))
+        os.symlink("../bin/graninit", os.path.join(self.dir, "sbin/init"))
+        if os.path.exists(BUSYBOX):
+            shutil.copy2(BUSYBOX, os.path.join(self.dir, "bin/busybox"))
+            os.symlink("busybox", os.path.join(self.dir, "bin/sh"))
+        write(os.path.join(self.dir, "etc/graninit/graninit.conf"), conf)
+        for fname, text in units.items():
+            write(os.path.join(self.dir, "etc/graninit/services.d", fname), text)
+        write(os.path.join(self.dir, "etc/passwd"), PASSWD)
+        write(os.path.join(self.dir, "etc/group"), GROUP)
+        write(os.path.join(self.dir, "etc/hostname"), "graninit-test\n")
+
+    def path(self, rel):
+        return os.path.join(self.dir, rel)
+
+    def mark(self, name):
+        return self.path(os.path.join("marks", name))
+
+    def marks(self, names, timeout=5.0):
+        """Waits until every named mark file exists."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if all(os.path.exists(self.mark(n)) for n in names):
+                return time.monotonic()
+            if self.machine and self.machine.dead():
+                break
+            time.sleep(0.002)
+        missing = [n for n in names if not os.path.exists(self.mark(n))]
+        raise Fail(f"marks never appeared: {missing}")
+
+    def mark_ns(self, name):
+        """The boot-clock timestamp a workload recorded."""
+        with open(self.mark(name)) as f:
+            return int(f.read().strip())
+
+    def mark_text(self, name):
+        with open(self.mark(name)) as f:
+            return f.read()
+
+    machine = None
+
+
+class Machine:
+    """graninit running as PID 1 of its own namespaces."""
+
+    def __init__(self, rfs, close_stdin=False, init_args=""):
+        self.rfs = rfs
+        d = rfs.dir
+        # A private tmpfs on /dev keeps graninit away from the host console;
+        # /dev/null and /dev/console are bind mounts of the host's /dev/null.
+        setup = (
+            f"mount -t tmpfs tmpfs {d}/dev && "
+            f": > {d}/dev/null && mount --bind /dev/null {d}/dev/null && "
+            f": > {d}/dev/console && mount --bind /dev/null {d}/dev/console && "
+        )
+        stdin = "exec 0<&-; " if close_stdin else ""
+        self.cmd = [
+            "unshare", "--mount", "--pid", "--fork", "--kill-child", "--uts", "--net", "--ipc", "--propagation", "private", "--",
+            "/bin/sh", "-c", f"set -e; {setup}{stdin}exec chroot {d} /sbin/init {init_args}",
+        ]
+        self.p = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.stderr = b""
+        MACHINES.append(self)
+        rfs.machine = self
+        self.pid1 = None
+        deadline = time.monotonic() + 5
+        kids = f"/proc/{self.p.pid}/task/{self.p.pid}/children"
+        while time.monotonic() < deadline:
+            try:
+                with open(kids) as f:
+                    found = f.read().split()
+                if found:
+                    self.pid1 = int(found[0])
+                    return
+            except OSError:
+                pass
+            time.sleep(0.005)
+        raise Fail(f"PID 1 never appeared: {self.collect_stderr()}")
+
+    def dead(self):
+        return self.p.poll() is not None
+
+    def collect_stderr(self):
+        if self.p.poll() is not None and self.p.stderr:
+            self.stderr = self.p.stderr.read()
+        return self.stderr.decode(errors="replace")
+
+    def ctl(self, *args, timeout=10, as_user=None):
+        cmd = ["nsenter", "--target", str(self.pid1), "--mount", f"--root={self.rfs.dir}", "--"]
+        if as_user is not None:
+            cmd += ["setpriv", f"--reuid={as_user}", f"--regid={as_user}", "--clear-groups"]
+        cmd += ["/bin/graninit", "--tsv", *args]
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Fail(f"control command {args} timed out")
+
+
+    def status(self, name):
+        r = self.ctl("status", name)
+        rows = [l.split("\t") for l in r.stdout.splitlines() if "\t" in l]
+        check(r.returncode == 0 or r.returncode in (3, 4), f"status {name}: rc={r.returncode} {r.stdout} {r.stderr}")
+        check(rows and rows[0][0] == name, f"status {name}: unexpected output {r.stdout!r}")
+        # name, state, kind, pid, started, restarts, last, want
+        return {"state": rows[0][1], "kind": rows[0][2], "pid": int(rows[0][3]), "restarts": int(rows[0][5]), "last": rows[0][6], "want": rows[0][7]}
+
+    def stats(self):
+        r = self.ctl("stats")
+        check(r.returncode == 0, f"stats failed: {r.stderr}")
+        return dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+
+    def wait_state(self, name, states, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            last = self.status(name)
+            if last["state"] in states:
+                return last
+            time.sleep(0.01)
+        raise Fail(f"{name} never reached {states}: {last}")
+
+    def wait_exit(self, timeout=10):
+        """Waits for the namespace to end and returns how PID 1 ended.
+
+        In a real boot reboot(2) never returns. In a child PID namespace the
+        kernel turns it into a namespace-local "fake reboot" that signals the
+        namespace's processes (SIGHUP for reboot, SIGINT for poweroff, SIGQUIT
+        for halt) and makes init exit; hence 0 or -signal are both success.
+        """
+        try:
+            self.p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Fail("PID 1 did not exit")
+        return self.p.returncode
+
+    def wait_gone(self, timeout=10):
+        rc = self.wait_exit(timeout)
+        check(rc in (0, -1, -2, -3), f"PID 1 ended with status {rc}")
+        check(not os.path.exists(f"/proc/{self.pid1}"), "PID 1 still exists")
+        return rc
+
+    def stop(self):
+        if self.p.poll() is None:
+            try:
+                self.p.send_signal(9)  # --kill-child takes PID 1 with it
+            except OSError:
+                pass
+            try:
+                self.p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def unit(name, body):
+    return f"#{name}\n[{name}]\n{body}\n"
+
+
+def probe(rfs, name, script, after=(), user=None):
+    """A oneshot that runs a shell script *inside the guest* and so reports
+    what services really see. Results go to /marks/<name>-output.
+
+    Looking in from the host with nsenter does not show the filesystems PID 1
+    mounted for its services, so every check about the guest's /proc, /sys,
+    /run ... has to come from a process that lives there."""
+    path = os.path.join(rfs.dir, name + ".sh")
+    write(path, "#!/bin/sh\n" + script.strip("\n") + "\n", 0o755)
+    body = 'exec = ["/bin/sh", "/%s.sh"]\ntype = "oneshot"' % name
+    if after:
+        body += "\nafter = " + repr(list(after)).replace("'", '"')
+    if user:
+        body += '\nuser = "%s"' % user
+    return unit(name, body)
+
+
+def daemon(name, extra=""):
+    return unit(name, f'exec = ["/bin/graninit", "bench", "daemon", "{name}", "/marks"]\n{extra}')
+
+
+def oneshot(name, extra=""):
+    return unit(name, f'exec = ["/bin/graninit", "bench", "oneshot", "{name}", "/marks"]\ntype = "oneshot"\n{extra}')
+
+
+CONF = """
+[graninit]
+log_dir = "/var/log/graninit"
+debug = true
+[getty]
+ttys = []
+serial = []
+"""
+
+# ----------------------------------------------------------------- scenarios
+
+
+def boot_and_supervise(t):
+    units = {f"{n}.gran": daemon(n) for n in [f"svc-{i:02d}" for i in range(10)]}
+    units["pre-1.gran"] = oneshot("pre-1")
+    units["pre-2.gran"] = oneshot("pre-2", 'after = ["pre-1"]')
+    units["late.gran"] = daemon("late", 'after = ["pre-2"]')
+    units["talker.gran"] = unit("talker", 'exec = ["/bin/graninit", "bench", "print", "50"]\ntype = "oneshot"')
+    units["host.gran"] = unit("host", 'builtin = "hostname"\ntype = "oneshot"')
+    units["lo.gran"] = unit("lo", 'builtin = "linkup"\ndevice = "lo"\ntype = "oneshot"')
+    rfs = Rootfs("boot", CONF, units)
+    # Runs last and records what a service sees of the system.
+    write(rfs.path("etc/graninit/services.d/asuser.gran"), probe(rfs, "asuser", """
+        /bin/graninit --tsv status svc-00 > /marks/asuser-status 2>&1; echo "rc=$?" >> /marks/asuser-status
+        /bin/graninit --tsv stop svc-07 > /marks/asuser-stop 2>&1; echo "rc=$?" >> /marks/asuser-stop
+        /bin/busybox id -u > /marks/asuser-uid
+    """, after=("svc-00", "svc-07"), user="nobody"))
+    write(rfs.path("etc/graninit/services.d/look.gran"), probe(rfs, "look", """
+        /bin/busybox cat /proc/sys/kernel/hostname > /marks/hostname
+        /bin/busybox cat /sys/class/net/lo/flags > /marks/lo-flags
+        /bin/busybox cat /proc/1/cmdline > /marks/init-cmdline
+        echo probe-ok > /run/graninit/probe && /bin/busybox ls /run/graninit > /marks/run-ls
+        /bin/busybox ls /proc/1/fd > /marks/init-fds
+    """, after=("host", "lo")))
+    m = Machine(rfs)
+    names = [f"svc-{i:02d}" for i in range(10)] + ["pre-1", "pre-2", "late"]
+    t0 = time.monotonic()
+    rfs.marks(names)
+    boot_s = time.monotonic() - t0
+    time.sleep(0.3)  # let output drain and oneshots finish
+
+    for n in names:
+        check(m.status(n)["state"] == ("done" if n.startswith("pre") else "running"), f"{n} not up: {m.status(n)}")
+    for n in ["talker", "host", "lo"]:
+        check(m.status(n)["state"] == "done", f"{n} not done: {m.status(n)}")
+
+    # Ordering: pre-1 ran before pre-2, which ran before late started.
+    check(rfs.mark_ns("pre-1") <= rfs.mark_ns("pre-2") <= rfs.mark_ns("late"), "ordering violated")
+
+    # What the services themselves see (reported by a process in the guest).
+    m.wait_state("look", {"done"}, timeout=5)
+    check(m.status("look")["state"] == "done" and m.status("look")["last"] == "exit 0", f"probe failed: {m.status('look')}")
+    check(rfs.mark_text("hostname") == "graninit-test\n", f"hostname is {rfs.mark_text('hostname')!r}")
+    check(rfs.mark_text("lo-flags").strip() == "0x9", f"lo flags {rfs.mark_text('lo-flags')!r} (expected IFF_UP|IFF_LOOPBACK = 0x9)")
+    check(rfs.mark_text("init-cmdline") == "/sbin/init\0", f"PID 1 is {rfs.mark_text('init-cmdline')!r}")
+    check(sorted(rfs.mark_text("run-ls").split()) == ["control", "notify", "probe"], f"/run/graninit holds {rfs.mark_text('run-ls')!r}")
+    # PID 1's own descriptors: console x3, epoll, signalfd, /dev/null, the
+    # control socket, its log; plus one pipe and one log file per service.
+    nfds_boot = len(rfs.mark_text("init-fds").split())
+    logged = sum(1 for u in units.values() if "output" not in u and "builtin" not in u)
+    check(8 <= nfds_boot <= 8 + 2 * logged + 2, f"PID 1 holds {nfds_boot} descriptors for {logged} services")
+
+    # Service output is logged with timestamps.
+    log = rfs.path("var/log/graninit/talker.log")
+    with open(log) as f:
+        lines = f.read().splitlines()
+    check(len(lines) == 50, f"talker.log has {len(lines)} lines")
+    check(all(re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z line \d+$", l) for l in lines), f"bad log lines: {lines[:2]}")
+    check([int(l.split()[-1]) for l in lines] == list(range(50)), "log lines out of order")
+
+    s = m.stats()
+    check(s["live"] == "11", f"live={s['live']}")
+    check(int(s["boot_ns"]) < 60_000_000, f"boot took {int(s['boot_ns']) / 1e6:.1f} ms")
+    check(s["starting"] == "0", f"starting={s['starting']}")
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated after boot: {s}")
+    check(m.status("host")["state"] == "done", "hostname unit")
+
+    # Default table: only boot units, nothing else.
+    table = m.ctl("status")
+    check(table.returncode == 0 and "rescue-sh" not in table.stdout, f"status table: {table.stdout}")
+    check(table.stdout.count("\n") == 18, f"expected 18 rows, got {table.stdout.count(chr(10))}")
+
+    # Commands mutate state.
+    first_pid = m.status("svc-03")["pid"]
+    check(first_pid != 0, "svc-03 is not running")
+    t2 = time.monotonic()
+    r = m.ctl("signal", "svc-03", "KILL")
+    check(r.returncode == 0, f"signal: {r.returncode} {r.stderr}")
+    new = m.wait_state("svc-03", {"running"})
+    time.sleep(0.05)
+    new = m.status("svc-03")
+    check(new["pid"] != first_pid and new["pid"] != 0, f"svc-03 not restarted: {new}")
+    check(new["restarts"] == 1, f"restarts={new}")
+    t.restart_s = time.monotonic() - t2
+
+    r = m.ctl("stop", "svc-04")
+    check(r.returncode == 0, f"stop: {r.stderr}")
+    st = m.wait_state("svc-04", {"stopped"})
+    check(st["pid"] == 0 and st["want"] == "0", f"stopped unit: {st}")
+    check(m.ctl("status", "svc-04").returncode == 3, "status of a stopped unit must exit 3")
+    r = m.ctl("start", "svc-04")
+    check(r.returncode == 0, f"start: {r.stderr}")
+    m.wait_state("svc-04", {"running"})
+    r = m.ctl("restart", "svc-05")
+    check(r.returncode == 0, f"restart: {r.stderr}")
+    m.wait_state("svc-05", {"running"})
+    r = m.ctl("reload", "svc-06")
+    check(r.returncode == 0, f"reload: {r.stderr}")
+    r = m.ctl("reload", "pre-1")
+    check(r.returncode == 3 and "not running" in r.stderr, f"reload of a oneshot: {r.returncode} {r.stderr}")
+    r = m.ctl("signal", "svc-06", "NOPE")
+    check(r.returncode == 1 and "unknown signal" in r.stderr, f"bad signal: {r.stderr}")
+    r = m.ctl("start", "does-not-exist")
+    check(r.returncode == 1 and "no such unit" in r.stderr, f"unknown unit: {r.stderr}")
+
+    # Anyone may read; only root may change. Exercised by a service running as
+    # an unprivileged user, through the same socket anyone else would use.
+    check(m.ctl("restart", "asuser").returncode == 0, "running the unprivileged client")
+    m.wait_state("asuser", {"done"})
+    check(rfs.mark_text("asuser-status").endswith("rc=0\n") and "svc-00\trunning" in rfs.mark_text("asuser-status"), f"non-root status: {rfs.mark_text('asuser-status')!r}")
+    denied = rfs.mark_text("asuser-stop")
+    check(denied.endswith("rc=1\n") and "permission denied" in denied, f"non-root stop: {denied!r}")
+    check(m.status("svc-07")["state"] == "running", "non-root stop had an effect")
+    check(m.status("asuser")["last"] == "exit 0", f"unprivileged client failed to run: {m.status('asuser')}")
+
+    s2 = m.stats()
+    check(s2["runtime_allocs"] == "0" and s2["runtime_frees"] == "0", f"PID 1 allocated during runtime: {s2}")
+    # 50 logged lines, a dozen process exits and all the control traffic
+    # above must have cost a few dozen wakeups, not thousands.
+    check(int(s2["wakeups"]) < 200, f"wakeups={s2['wakeups']}")
+
+    # Nothing to do means nothing to do: no wakeups while idle. Each stats
+    # call itself costs two wakeups (one for the accept, one for the request),
+    # so subtract the second call's own cost from the measurement.
+    before = int(m.stats()["wakeups"])
+    time.sleep(1.0)
+    after = int(m.stats()["wakeups"])
+    idle = after - before - 2
+    check(idle <= 1, f"PID 1 woke {idle} times on its own in 1 s")
+
+    # Nothing leaked through all of the above: same descriptor count as at boot
+    # (the same services are running, the probe's own pipe is gone again).
+    check(m.ctl("restart", "look").returncode == 0, "re-running the probe")
+    m.wait_state("look", {"done"})
+    time.sleep(0.1)
+    check(m.status("look")["last"] == "exit 0", f"second probe run failed: {m.status('look')}")
+    nfds_now = len(rfs.mark_text("init-fds").split())
+    check(nfds_now == nfds_boot, f"PID 1's descriptors changed from {nfds_boot} to {nfds_now} across restarts and start/stop")
+    check(m.collect_stderr() == "", f"PID 1 wrote to stderr: {m.collect_stderr()!r}")
+    t.info(f"boot to all 13 marks: {boot_s * 1000:.1f} ms; kill to respawn observed: {t.restart_s * 1000:.1f} ms")
+
+
+def failures_are_reported(t):
+    units = {
+        "nope.gran": unit("nope", 'exec = ["/nonexistent/binary"]'),
+        "dep.gran": daemon("dep", 'needs = ["nope"]'),
+        "after-dep.gran": daemon("after-dep", 'after = ["nope"]'),
+        "bad.gran": unit("bad", 'exec = ["/bin/graninit", "bench", "oneshot", "bad", "/marks", "3"]\ntype = "oneshot"'),
+        "cycle-a.gran": unit("cycle-a", 'exec = ["/bin/graninit", "bench", "daemon", "cycle-a", "/marks"]\nneeds = ["cycle-b"]'),
+        "cycle-b.gran": unit("cycle-b", 'exec = ["/bin/graninit", "bench", "daemon", "cycle-b", "/marks"]\nneeds = ["cycle-a"]'),
+        "typo.gran": unit("typo", 'exec = ["/bin/graninit", "bench", "daemon", "typo", "/marks"]\nrestartt = "never"'),
+        "badkey.gran": "[badkey]\nexec = [\"/bin/true\"]\nenv = 5\n",
+        "ok.gran": daemon("ok"),
+    }
+    rfs = Rootfs("failures", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["ok"])
+    time.sleep(0.3)
+    st = m.status("nope")
+    check(st["state"] == "failed" and "cannot execute /nonexistent/binary: ENOENT" in st["last"], f"nope: {st}")
+    st = m.status("dep")
+    check(st["state"] == "failed" and st["last"] == "dependency 'nope' failed", f"dep: {st}")
+    check(m.status("after-dep")["state"] == "running", "after-only ordering must not fail with its dependency")
+    st = m.status("bad")
+    check(st["state"] == "failed" and st["last"] == "exit 3", f"bad oneshot: {st}")
+    for c in ["cycle-a", "cycle-b"]:
+        check(m.status(c)["state"] == "failed" and m.status(c)["last"] == "dependency cycle", f"{c}: {m.status(c)}")
+    check(m.ctl("status", "nope").returncode == 4, "status of a failed unit must exit 4")
+    for gone in ["typo", "badkey"]:
+        r = m.ctl("status", gone)
+        check(r.returncode == 1 and "no such unit" in r.stderr, f"invalid unit {gone} must be dropped: {r.stdout}")
+    # A failed start can be retried once the cause is fixed.
+    check(m.ctl("start", "dep").returncode == 4, "starting a unit whose dependency failed must fail")
+    r = m.ctl("restart", "ok")
+    check(r.returncode == 0, f"restart ok: {r.stderr}")
+    # PID 1's own messages go to the console and to graninit.log.
+    m.stop()
+    errors = rfs.path("var/log/graninit/graninit.log")
+    errors = open(errors).read() if os.path.exists(errors) else ""
+    for needle in ["[typo]: unknown key 'restartt'", "[badkey]: 'env' must be an inline table", "dependency cycle involving: cycle-a, cycle-b"]:
+        check(needle in errors, f"missing from console output: {needle!r}\n{errors}")
+    t.info("config errors reported:\n" + "\n".join("      " + l for l in errors.splitlines() if "typo" in l or "badkey" in l))
+
+
+def crash_loop_backoff(t):
+    units = {
+        "crasher.gran": unit("crasher", 'exec = ["/bin/graninit", "bench", "daemon", "crasher", "/marks", "1", "1"]'),
+        "clean.gran": unit("clean", 'exec = ["/bin/graninit", "bench", "daemon", "clean", "/marks", "1", "0"]\nrestart = "on-failure"'),
+        "never.gran": unit("never", 'exec = ["/bin/graninit", "bench", "daemon", "never", "/marks", "1", "7"]\nrestart = "never"'),
+    }
+    rfs = Rootfs("backoff", CONF, units)
+    m = Machine(rfs)
+    time.sleep(3.0)
+    st = m.status("crasher")
+    check(3 <= st["restarts"] <= 10, f"crasher restarted {st['restarts']} times in 3s (expected a slow backoff)")
+    time.sleep(1.0)
+    st2 = m.status("crasher")
+    check(st2["restarts"] - st["restarts"] <= 2, f"backoff did not settle: {st['restarts']} -> {st2['restarts']}")
+    raw = m.ctl("status", "clean", "crasher").stdout
+    st = m.status("clean")
+    check(st["state"] == "stopped", f"clean exit under on-failure: {st}")
+    check(st["restarts"] == 0, f"clean exit must not count as a restart: {raw!r}")
+    st = m.status("never")
+    check(st["state"] == "failed" and st["last"] == "exit 7", f"never: {st}")
+    t.info(f"crash loop: {m.status('crasher')['restarts']} restarts in 4s, then bounded")
+
+
+def readiness(t):
+    units = {
+        "slow.gran": unit("slow", 'exec = ["/bin/graninit", "bench", "notify", "slow", "/marks"]\nready = "notify"'),
+        "after-slow.gran": daemon("after-slow", 'after = ["slow"]'),
+        "needs-slow.gran": daemon("needs-slow", 'needs = ["slow"]'),
+        "mute.gran": unit("mute", 'exec = ["/bin/graninit", "bench", "daemon", "mute", "/marks"]\nready = "notify"\nready_timeout_ms = 300'),
+        # Closes its notification channel without a word, by exiting at once.
+        "gone.gran": unit("gone", 'exec = ["/bin/graninit", "bench", "oneshot", "gone", "/marks"]\nready = "notify"\nrestart = "never"'),
+        "after-mute.gran": daemon("after-mute", 'after = ["mute"]'),
+    }
+    rfs = Rootfs("readiness", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["slow", "after-slow", "needs-slow", "mute", "after-mute", "gone"])
+    check(m.status("slow")["state"] == "running", "notify service should be up after notifying")
+    # The mute service never notifies: after the timeout it counts as up.
+    m.wait_state("after-mute", {"running"})
+    check(m.status("mute")["state"] == "running", "mute should be treated as up after ready_timeout_ms")
+    # A notification socket closed without a notification must not keep PID 1
+    # awake: it used to spin at end-of-file.
+    m.wait_state("gone", {"stopped", "failed"})
+    before = int(m.stats()["wakeups"])
+    time.sleep(0.5)
+    after = int(m.stats()["wakeups"])
+    check(after - before <= 2, f"PID 1 woke {after - before} times in 0.5 s after a service closed its notification socket")
+    time.sleep(0.2)
+    err = selflog(rfs)
+    check("mute: not ready after 300 ms; treating it as up" in err, f"missing ready-timeout warning: {err!r}")
+    t.info("notification-gated start and ready timeout behave")
+
+
+def selflog(rfs):
+    path = rfs.path("var/log/graninit/graninit.log")
+    return open(path).read() if os.path.exists(path) else ""
+
+
+def credentials(t):
+    units = {
+        "as-nobody.gran": unit("as-nobody", 'exec = ["/bin/graninit", "bench", "id", "as-nobody", "/marks"]\nuser = "nobody"\ntype = "oneshot"'),
+        "as-svc.gran": unit("as-svc", 'exec = ["/bin/graninit", "bench", "id", "as-svc", "/marks"]\nuser = "svc"\ngroup = "users"\ntype = "oneshot"'),
+        "no-user.gran": unit("no-user", 'exec = ["/bin/graninit", "bench", "id", "no-user", "/marks"]\nuser = "ghost"\ntype = "oneshot"'),
+        "cwd.gran": unit("cwd", 'exec = ["/bin/busybox", "sh", "-c", "pwd > /marks/cwd"]\nchdir = "/tmp"\ntype = "oneshot"'),
+    }
+    rfs = Rootfs("creds", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["as-nobody", "as-svc", "cwd"])
+    time.sleep(0.2)
+    check(rfs.mark_text("as-nobody") == "65534 1\n", f"nobody creds: {rfs.mark_text('as-nobody')!r}")
+    check(rfs.mark_text("as-svc") == "991 0\n", f"svc creds: {rfs.mark_text('as-svc')!r}")
+    r = m.ctl("status", "no-user")
+    check(r.returncode == 4 and "invalid configuration" in r.stdout, f"unknown user must make the unit invalid: {r.returncode} {r.stdout!r}")
+    check(rfs.mark_text("cwd") == "/tmp\n", f"chdir: {rfs.mark_text('cwd')!r}")
+    t.info("user/group switching and chdir work")
+
+
+def orderly_shutdown(t):
+    units = {
+        "victim.gran": unit("victim", 'exec = ["/bin/graninit", "bench", "term", "victim", "/marks"]'),
+        "plain.gran": daemon("plain"),
+        "setup.gran": oneshot("setup", 'exec_stop = ["/bin/graninit", "bench", "mark", "stopped", "/marks"]'),
+        "late-stop.gran": oneshot("late-stop", 'after = ["setup"]\nexec_stop = ["/bin/graninit", "bench", "mark", "stopped-late", "/marks"]'),
+    }
+    rfs = Rootfs("shutdown", CONF, units)
+    # Hooks are the executables of /etc/graninit/shutdown.d, in name order.
+    write(
+        rfs.path("etc/graninit/shutdown.d/50-hook"),
+        '#!/bin/sh\nexec /bin/graninit bench mark hook /marks\n',
+        0o755,
+    )
+    write(rfs.path("etc/graninit/shutdown.d/00-not-executable"), "#!/bin/sh\n/bin/graninit bench mark skipped /marks\n")
+    m = Machine(rfs)
+    rfs.marks(["victim", "plain", "setup", "late-stop"])
+    m.wait_state("setup", {"done"})
+    m.wait_state("late-stop", {"done"})
+    t0 = time.monotonic()
+    r = m.ctl("poweroff")
+    check(r.returncode == 0, f"poweroff: {r.stderr}")
+    m.wait_gone()
+    took = time.monotonic() - t0
+    check(rfs.mark_text("victim.term") == "terminated\n", "service did not receive SIGTERM")
+    for n in ["stopped", "stopped-late", "hook"]:
+        check(os.path.exists(rfs.mark(n)), f"{n} did not run")
+    check(not os.path.exists(rfs.mark("skipped")), "non-executable hook ran")
+    check(rfs.mark_ns("stopped-late") <= rfs.mark_ns("stopped"), "exec_stop must run in reverse start order")
+    check(rfs.mark_ns("stopped") <= rfs.mark_ns("hook"), "hooks run after exec_stop")
+    check(took < 3.0, f"shutdown took {took:.2f}s")
+    t.info(f"poweroff: TERM -> exec_stop x2 -> hook -> exit in {took * 1000:.0f} ms")
+
+
+def STUBBORN(mark):
+    """A unit command for BusyBox sh that ignores SIGTERM and records `mark`.
+
+    The quotes matter: `trap '' TERM` (an empty action) is what makes the
+    shell ignore the signal."""
+    script = "trap '' TERM; /bin/graninit bench mark " + mark + " /marks; while :; do /bin/busybox sleep 1; done"
+    return 'exec = ["/bin/sh", "-c", "%s"]' % script
+
+
+def stubborn_service_is_killed(t):
+    units = {
+        # Ignores SIGTERM: only the SIGKILL after stop_timeout_ms ends it.
+        "stubborn.gran": unit("stubborn", STUBBORN("stubborn-ready") + "\nstop_timeout_ms = 400"),
+        "quick.gran": daemon("quick"),
+    }
+    rfs = Rootfs("stubborn", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["stubborn-ready", "quick"])
+    t0 = time.monotonic()
+    r = m.ctl("poweroff")
+    m.wait_gone()
+    took = time.monotonic() - t0
+    check(0.3 <= took < 6.0, f"stubborn service: shutdown took {took:.2f}s (should be ~stop_timeout + grace); poweroff rc={r.returncode} {r.stderr.strip()}; log: {selflog(rfs)!r}")
+    t.info(f"stubborn service: poweroff completed in {took * 1000:.0f} ms (stop_timeout_ms = 400)")
+
+
+def ctrl_alt_del(t):
+    rfs = Rootfs("cad", CONF, {"svc.gran": daemon("svc")})
+    m = Machine(rfs)
+    rfs.marks(["svc"])
+    os.kill(m.pid1, 2)  # SIGINT: what the kernel sends for ctrl-alt-del
+    rc = m.wait_gone()
+    check(rc == -1, f"ctrl-alt-del must reboot: PID 1 ended with {rc}, expected the kernel's namespace SIGHUP")
+    t.info("SIGINT (ctrl-alt-del) shuts down")
+
+
+def orphans_are_reaped(t):
+    units = {
+        "spawner.gran": unit(
+            "spawner",
+            'exec = ["/bin/sh", "-c", "for i in 1 2 3 4 5; do ( /bin/busybox sleep 0.2 & ); done; /bin/graninit bench daemon spawner /marks"]',
+        ),
+    }
+    rfs = Rootfs("orphans", CONF, units)
+    write(rfs.path("etc/graninit/services.d/count.gran"), probe(rfs, "count", """
+        /bin/busybox sleep 0.6
+        n=0; z=0
+        for d in /proc/[0-9]*; do
+            n=$((n+1))
+            s=$(/bin/busybox cut -d' ' -f3 $d/stat 2>/dev/null)
+            [ "$s" = Z ] && z=$((z+1))
+        done
+        echo "$n $z" > /marks/procs-zombies
+    """, after=("spawner",)))
+    m = Machine(rfs)
+    rfs.marks(["spawner", "procs-zombies"])
+    procs, zombies = rfs.mark_text("procs-zombies").split()
+    # Left alive: init, the spawner shell, and the counting script itself.
+    check(int(procs) == 3, f"{procs} processes left in the guest (expected init, spawner, counter)")
+    check(zombies == "0", f"{zombies} zombies left")
+    check(int(m.stats()["orphans_reaped"]) >= 5, f"orphans reaped: {m.stats()}")
+    t.info("orphaned grandchildren reaped, no zombies")
+
+
+def without_stdin(t):
+    rfs = Rootfs("nostdin", CONF, {"svc.gran": daemon("svc"), "oneshot.gran": oneshot("oneshot")})
+    m = Machine(rfs, close_stdin=True)
+    rfs.marks(["svc", "oneshot"])
+    check(m.status("svc")["state"] == "running", "service")
+    check(m.status("oneshot")["state"] == "done", "oneshot")
+    r = m.ctl("poweroff")
+    check(r.returncode == 0, f"poweroff: {r.stderr}")
+    rc = m.wait_gone()
+    check(rc == -2, f"poweroff must end with the kernel's namespace SIGINT, got {rc}")
+    t.info("boots and shuts down with descriptor 0 closed")
+
+
+def nothing_configured(t):
+    rfs = Rootfs("empty", CONF, {})
+    m = Machine(rfs)
+    time.sleep(0.5)
+    # /dev/console is /dev/null in these tests, so the shell hits EOF and exits
+    # at once; the point is that it exists, is wanted and keeps coming back.
+    time.sleep(0.3)
+    st = m.status("rescue-sh")
+    check(st["want"] == "1" and st["state"] in ("running", "starting", "waiting") and st["restarts"] >= 1, f"rescue shell not started: {st}")
+    # The shell has /dev/console (here: /dev/null) and exits at once on EOF;
+    # it must come back rather than take the system down.
+    t0 = time.monotonic()
+    m.ctl("poweroff")
+    m.wait_gone()
+    took = time.monotonic() - t0
+    # Regression: with nothing left to stop, the shutdown used to sit out its
+    # whole 5 s kill timeout before finishing.
+    check(took < 1.5, f"shutdown with nothing to stop took {took:.2f}s")
+    t.info(f"no units configured: rescue shell started instead of idling; poweroff in {took * 1000:.0f} ms")
+
+
+def double_poweroff(t):
+    units = {
+        "stubborn.gran": unit("stubborn", STUBBORN("ready") + "\nstop_timeout_ms = 1500"),
+    }
+    rfs = Rootfs("twice", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["ready"])
+    time.sleep(0.2)
+    check(m.ctl("reboot").returncode == 0, "reboot")
+    r = m.ctl("poweroff")
+    check(r.returncode == 1 and "already in progress" in r.stderr, f"second shutdown request: {r.returncode} {r.stderr}")
+    rc = m.wait_gone()
+    check(rc == -1, f"the first request (reboot) must win: PID 1 ended with {rc}")
+    t.info("a second shutdown request is refused; the first one wins")
+
+
+def daily_driver_features(t):
+    units = {
+        "base.gran": daemon("base"),
+        "app.gran": daemon("app", 'needs = ["base"]'),
+        "talker.gran": unit("talker", 'exec = ["/bin/graninit", "bench", "print", "10"]\ntype = "oneshot"'),
+    }
+    rfs = Rootfs("daily", CONF, units)
+    write(
+        rfs.path("etc/graninit/services.d/limits.gran"),
+        probe(
+            rfs,
+            "limits",
+            """
+            umask > /marks/umask
+            ulimit -n > /marks/nofile
+            """,
+        )
+        + 'umask = "0077"\nlimit_nofile = 2048\n',
+    )
+    m = Machine(rfs)
+    rfs.marks(["base", "app", "umask", "nofile"])
+    m.wait_state("talker", {"done"})
+    m.wait_state("limits", {"done"})
+
+    # umask and rlimits applied to child process.
+    check(rfs.mark_text("umask").strip() in ("0077", "077"), f"umask: {rfs.mark_text('umask')!r}")
+    check(rfs.mark_text("nofile").strip() == "2048", f"limit_nofile: {rfs.mark_text('nofile')!r}")
+
+    # analyze and deps work.
+    an = m.ctl("analyze")
+    check(an.returncode == 0 and "boot\t" in an.stdout and "app\t" in an.stdout, f"analyze: {an.stdout!r}")
+    dp = m.ctl("deps", "app")
+    check(dp.returncode == 0 and "app\tbase\t" in dp.stdout, f"deps: {dp.stdout!r}")
+
+    # logs client reads the last N lines of a unit log.
+    lg = m.ctl("logs", "talker", "-n", "3")
+    check(lg.returncode == 0 and len(lg.stdout.splitlines()) == 3 and "line 9" in lg.stdout, f"logs: {lg.stdout!r} {lg.stderr!r}")
+
+    # Transitive `needs` start: stop both app and base, then `start app` pulls in base.
+    check(m.ctl("stop", "app", "base").returncode == 0, "stop app base")
+    m.wait_state("app", {"stopped"})
+    m.wait_state("base", {"stopped"})
+    check(m.ctl("start", "app").returncode == 0, "transitive start app")
+    m.wait_state("base", {"running"})
+    m.wait_state("app", {"running"})
+
+    # Live daemon-reload: preserves running PIDs and picks up new units on disk.
+    base_pid = m.status("base")["pid"]
+    write(rfs.path("etc/graninit/services.d/added.gran"), daemon("added", "boot = false"))
+    rel = m.ctl("daemon-reload")
+    check(rel.returncode == 0 and "added=1" in rel.stdout, f"daemon-reload: {rel.returncode} {rel.stdout!r} {rel.stderr!r}")
+    check(m.status("base")["pid"] == base_pid, "daemon-reload disturbed running service pid")
+    check(m.ctl("start", "added").returncode == 0, "start newly loaded unit")
+    rfs.marks(["added"])
+    check(m.status("added")["state"] == "running", "added unit running")
+
+    # Heap stays sealed after reload: subsequent traffic allocates zero times.
+    s1 = m.stats()
+    m.ctl("status")
+    s2 = m.stats()
+    check(s2["runtime_allocs"] == s1["runtime_allocs"], f"heap not resealed after reload: {s1} -> {s2}")
+
+    # SIGPWR powers off cleanly.
+    os.kill(m.pid1, 30)  # SIGPWR
+    rc = m.wait_gone()
+    check(rc == -2, f"SIGPWR must poweroff (SIGINT in namespace), got {rc}")
+    t.info("umask, rlimits, analyze, deps, logs, transitive start, daemon-reload, SIGPWR all work")
+
+
+SCENARIOS = [
+    boot_and_supervise,
+    failures_are_reported,
+    crash_loop_backoff,
+    readiness,
+    credentials,
+    orderly_shutdown,
+    stubborn_service_is_killed,
+    ctrl_alt_del,
+    orphans_are_reaped,
+    without_stdin,
+    nothing_configured,
+    double_poweroff,
+    daily_driver_features,
+]
+
+
+class T:
+    def __init__(self, name):
+        self.name = name
+        self.notes = []
+
+    def info(self, msg):
+        self.notes.append(msg)
+
+
+def main():
+    if os.geteuid() != 0:
+        print("must run as root (namespaces)", file=sys.stderr)
+        return 2
+    if not os.path.exists(BIN):
+        print(f"no binary at {BIN}; run `cargo build --release`", file=sys.stderr)
+        return 2
+    if not os.path.exists(BUSYBOX):
+        print(f"no BusyBox at {BUSYBOX}; see the doc comment", file=sys.stderr)
+        return 2
+    os.makedirs(WORK, exist_ok=True)
+    failed = 0
+    for scen in SCENARIOS:
+        if ONLY and ONLY not in scen.__name__:
+            continue
+        t = T(scen.__name__)
+        started = time.monotonic()
+        try:
+            scen(t)
+            print(f"ok    {t.name:<28} {(time.monotonic() - started) * 1000:6.0f} ms")
+        except Fail as e:
+            failed += 1
+            print(f"FAIL  {t.name:<28} {e}")
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            print(f"ERROR {t.name:<28} {type(e).__name__}: {e}")
+        finally:
+            # Tear down whatever the scenario left running (--kill-child then
+            # takes every process in its PID namespace with it).
+            while MACHINES:
+                MACHINES.pop().stop()
+        for note in t.notes:
+            print(f"      {note}")
+    if "--keep" in OPTIONS:
+        print(f"kept {WORK}")
+    else:
+        shutil.rmtree(WORK, ignore_errors=True)
+    print(f"{len([s for s in SCENARIOS if not ONLY or ONLY in s.__name__]) - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

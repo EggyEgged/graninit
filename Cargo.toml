@@ -1,0 +1,27 @@
+[package]
+name = "graninit"
+version = "0.1.0"
+edition = "2021"
+description = "Single-process init system and service supervisor for Linux: pure Rust, no std, no libc, no dependencies"
+license = "MIT"
+
+[lib]
+name = "graninit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "graninit"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+strip = true
+
+# The host-target build exists only to run the unit tests (`cargo test --lib --target x86_64-unknown-linux-gnu`).
+[profile.dev]
+opt-level = 1

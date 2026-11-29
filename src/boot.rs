@@ -1,0 +1,185 @@
+//! What PID 1 does before anything else: its own descriptors, kernel
+//! filesystems, and reading the kernel command line.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::sys::{self, RawFd};
+
+pub const CONF_PATH: &[u8] = b"/etc/graninit/graninit.conf";
+
+/// Makes sure descriptors 0, 1 and 2 are open. Services are started by
+/// dup-ing onto exactly these numbers, so PID 1 must never have one of them
+/// free: a later `open()` could land there and be overwritten.
+pub fn ensure_stdio() -> sys::Res<()> {
+    let is_open = |fd: RawFd| sys::fcntl(fd, sys::F_GETFD).is_ok();
+    let mut filler: Option<RawFd> = None;
+    let mut extra_close: Option<RawFd> = None;
+    for fd in 0..3 {
+        if is_open(fd) {
+            continue;
+        }
+        let src = match filler {
+            Some(n) if n != fd => n,
+            _ => {
+                let n = match sys::open(b"/dev/null", sys::o::RDWR, 0) {
+                    Ok(n) => n,
+                    // No /dev yet: any descriptor keeps the slot occupied.
+                    Err(_) => {
+                        let [r, w] = sys::pipe2()?;
+                        extra_close = Some(w);
+                        r
+                    }
+                };
+                filler = Some(n);
+                n
+            }
+        };
+        if src != fd {
+            sys::dup3(src, fd)?;
+        }
+    }
+    if let Some(n) = filler {
+        if n > 2 {
+            sys::close_quiet(n);
+        }
+    }
+    if let Some(w) = extra_close {
+        if w > 2 {
+            sys::close_quiet(w);
+        }
+    }
+    Ok(())
+}
+
+/// Keeps PID 1 alive under memory pressure and names it in listings.
+pub fn protect_pid1() {
+    let _ = sys::write_file(b"/proc/self/oom_score_adj", b"-1000\n", 0);
+    let mut name = *b"graninit\0\0\0\0\0\0\0\0";
+    let _ = sys::prctl(sys::PR_SET_NAME, name.as_mut_ptr() as usize);
+    let _ = sys::prctl(sys::PR_SET_CHILD_SUBREAPER, 1);
+}
+
+pub fn read_cmdline() -> String {
+    sys::read_file(b"/proc/cmdline", 4096)
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cmdline {
+    /// `single` / `graninit.rescue`: only the units marked `rescue` plus a shell.
+    pub rescue: bool,
+    /// `quiet` / `graninit.quiet`: no progress messages on the console.
+    pub quiet: bool,
+}
+
+pub fn parse_cmdline(s: &str) -> Cmdline {
+    let mut c = Cmdline::default();
+    for token in s.split_ascii_whitespace() {
+        // Only the key matters; the kernel writes `key=value` pairs.
+        let key = token.split('=').next().unwrap_or("");
+        match key {
+            "single" | "rescue" | "graninit.rescue" | "graninit-rescue" => c.rescue = true,
+            "quiet" | "graninit.quiet" | "graninit-quiet" => c.quiet = true,
+            _ => {}
+        }
+    }
+    c
+}
+
+fn dev_of(path: &[u8]) -> Option<u64> {
+    sys::stat(path).ok().map(|s| s.dev)
+}
+
+/// Outcome of [`mount_pseudo`].
+pub struct MountReport {
+    /// Problems the operator should see.
+    pub warnings: Vec<String>,
+    /// Mounts refused for lack of permission: normal inside containers.
+    pub suppressed: Vec<String>,
+}
+
+/// Mounts the kernel filesystems PID 1 and every service rely on. Anything
+/// that is already mounted is left alone.
+pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
+    let mut report = MountReport { warnings: Vec::new(), suppressed: Vec::new() };
+    if !mounts {
+        return report;
+    }
+    let nosuid_nodev_noexec = sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
+
+    let present = |target: &[u8], magics: &[u64]| matches!(sys::fs_type(target), Ok(t) if magics.contains(&t));
+    let mut mount_if_needed = |what: &str, src: &[u8], target: &[u8], fstype: &[u8], flags: usize, data: Option<&[u8]>, magics: &[u64]| {
+        if present(target, magics) {
+            return;
+        }
+        if !matches!(sys::stat(target), Ok(s) if s.is_dir()) {
+            let _ = sys::mkdirs(target, 0o755);
+        }
+        if let Err(e) = sys::mount(Some(src), target, Some(fstype), flags, data) {
+            // Fine if it showed up anyway. Without permission (containers) that
+            // is expected and only worth a debug line; anything else is a warning.
+            if !present(target, magics) {
+                let detail = format!("cannot mount {what} on {}: {}", String::from_utf8_lossy(target), e);
+                if e == sys::Errno::PERM {
+                    report.suppressed.push(detail);
+                } else {
+                    report.warnings.push(detail);
+                }
+            }
+        }
+    };
+
+    mount_if_needed("proc", b"proc", b"/proc", b"proc", nosuid_nodev_noexec, None, &[sys::PROC_SUPER_MAGIC]);
+    mount_if_needed("sysfs", b"sysfs", b"/sys", b"sysfs", nosuid_nodev_noexec, None, &[sys::SYSFS_MAGIC]);
+    // devtmpfs reports TMPFS_MAGIC through statfs().
+    let devtmpfs = [sys::DEVTMPFS_MAGIC, sys::TMPFS_MAGIC];
+    mount_if_needed("devtmpfs", b"devtmpfs", b"/dev", b"devtmpfs", sys::MS_NOSUID, Some(b"mode=0755"), &devtmpfs);
+
+    // pts and shm only live on a tmpfs-style /dev.
+    if present(b"/dev", &devtmpfs) {
+        mount_if_needed("devpts", b"devpts", b"/dev/pts", b"devpts", sys::MS_NOSUID | sys::MS_NOEXEC, Some(b"mode=0620,gid=5,newinstance,ptmxmode=000"), &[sys::DEVPTS_SUPER_MAGIC]);
+        mount_if_needed("shm", b"shm", b"/dev/shm", b"tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(b"mode=1777"), &[sys::TMPFS_MAGIC]);
+    }
+
+    // /run: only if it is not already its own mount (tmpfs or a bind).
+    let run_is_mount = match (dev_of(b"/"), dev_of(b"/run")) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    };
+    if !run_is_mount {
+        mount_if_needed("tmpfs", b"run", b"/run", b"tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(b"mode=0755"), &[sys::TMPFS_MAGIC]);
+    }
+
+    if cgroup2
+        && present(b"/sys", &[sys::SYSFS_MAGIC])
+        && !matches!(sys::fs_type(b"/sys/fs/cgroup"), Ok(sys::CGROUP2_SUPER_MAGIC) | Ok(sys::TMPFS_MAGIC) | Ok(sys::CGROUP_SUPER_MAGIC))
+    {
+        // Already unified, or a v1 hierarchy is managed elsewhere.
+        let _ = sys::mkdirs(b"/sys/fs/cgroup", 0o755);
+        let flags = sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
+        if sys::mount(Some(b"cgroup2"), b"/sys/fs/cgroup", Some(b"cgroup2"), flags, Some(b"nsdelegate")).is_err()
+            && sys::mount(Some(b"cgroup2"), b"/sys/fs/cgroup", Some(b"cgroup2"), flags, None).is_err()
+        {
+            report.suppressed.push(format!("cannot mount cgroup2 on /sys/fs/cgroup: {}", sys::Errno::PERM));
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmdline_options() {
+        assert!(!parse_cmdline("").rescue);
+        assert!(parse_cmdline("root=UUID=x ro quiet single").rescue);
+        assert!(parse_cmdline("BOOT_IMAGE=/vmlinuz root=/dev/sda1 graninit.rescue=1").rescue);
+        assert!(parse_cmdline("ro graninit-quiet").quiet);
+        assert!(parse_cmdline("ro quiet").quiet);
+        assert!(!parse_cmdline("root=/dev/sda1 resume=UUID=1").quiet);
+    }
+
+}

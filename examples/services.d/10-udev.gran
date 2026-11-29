@@ -1,0 +1,13 @@
+# Device management (eudev / systemd-udevd).
+
+[udevd]
+exec = ["/usr/bin/udevd"]
+after = ["fstab"]
+oom_score_adj = -1000
+rescue = true
+
+[udev-trigger]
+type = "oneshot"
+exec = ["/bin/sh", "-c", "udevadm trigger --action=add --type=subsystems && udevadm trigger --action=add --type=devices && udevadm settle"]
+needs = ["udevd"]
+rescue = true

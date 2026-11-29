@@ -1,0 +1,24 @@
+# Core system daemons (Void Linux / standard Linux paths).
+
+[dbus]
+exec = ["/usr/bin/dbus-daemon", "--system", "--nofork", "--nopidfile"]
+after = ["fstab", "hostname", "udev-trigger"]
+limit_nofile = 65536
+
+[elogind]
+exec = ["/usr/libexec/elogind/elogind"]
+needs = ["dbus"]
+after = ["udev-trigger"]
+
+[sshd]
+exec = ["/usr/bin/sshd", "-D", "-e"]
+after = ["lo", "udev-trigger"]
+umask = "0022"
+limit_nofile = 65536
+stop_timeout_ms = 5000
+
+[chronyd]
+exec = ["/usr/bin/chronyd", "-d", "-s"]
+after = ["lo", "fstab"]
+user = "_chrony"
+boot = false

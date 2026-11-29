@@ -1,0 +1,504 @@
+//! Control socket: the server side inside PID 1 and the request protocol.
+//!
+//! A `SOCK_SEQPACKET` socket at `/run/graninit/control`. A client sends one
+//! packet (`verb args...`) and reads packets of text until an empty one. The
+//! first packet is `ok <exit code> <server clock ns>` or `error <exit code>`;
+//! whatever follows is the payload (TSV rows, or the error message).
+//!
+//! Anyone may read; changing anything requires root (or the uid PID 1 runs as).
+
+use alloc::vec::Vec;
+
+use crate::config::Kind;
+use crate::fmt::Out;
+use crate::heap::MmapBuf;
+use crate::manager::{Manager, VERSION, FD_CONN, FD_LISTENER};
+use crate::sys::{self, RawFd};
+use crate::time;
+use crate::unit::State;
+
+const PATH: &[u8] = b"/run/graninit/control";
+const MAX_CONNS: usize = 128;
+/// Maximum size of a request packet.
+const REQUEST_MAX: usize = 16 << 10;
+/// Largest payload sent in one packet.
+const PACKET: usize = 60 << 10;
+
+pub const EXIT_OK: u32 = 0;
+pub const EXIT_ERROR: u32 = 1;
+pub const EXIT_DOWN: u32 = 3;
+pub const EXIT_FAILED: u32 = 4;
+
+pub struct Ctl {
+    pub fd: RawFd,
+    /// (descriptor, peer uid) of connected clients.
+    pub conns: Vec<(RawFd, u32)>,
+}
+
+const HELP: &str = "\
+commands:
+  status [NAME...]      show units (all boot units by default);
+                        exit 0 if up, 3 if down, 4 if failed
+  start NAME...         start units (and stopped needs dependencies)
+  stop NAME...          stop units
+  restart NAME...       restart units
+  reload NAME...        send SIGHUP
+  signal NAME SIG       send a signal (HUP INT QUIT USR1 USR2 TERM KILL)
+  daemon-reload         reload graninit.conf and unit files without stopping services
+  analyze               show boot timing breakdown per unit
+  deps [NAME...]        show unit dependency edges
+  logs NAME [-n N]      show recent log lines for a unit (or 'graninit')
+  poweroff | reboot | halt | kexec
+  reopen-logs           close log files (for log rotation)
+  stats                 internal counters
+  version | help
+";
+
+fn refuse(out: &mut Out, code: u32, a: &str, b: &str, c: &str) -> (bool, u32) {
+    out.push_str(a);
+    out.push_str(b);
+    out.push_str(c);
+    (false, code)
+}
+
+fn kv(out: &mut Out, key: &str, value: u64) {
+    out.push_str(key);
+    out.byte(b'=');
+    out.uint(value);
+    out.byte(b'\n');
+}
+
+/// 0 if up, 3 otherwise, 4 if failed: the exit status of `graninit status`.
+fn unit_code(state: State) -> u32 {
+    match state {
+        State::Active => EXIT_OK,
+        State::Failed => EXIT_FAILED,
+        _ => EXIT_DOWN,
+    }
+}
+
+impl Manager {
+    pub fn find(&self, name: &str) -> Option<u32> {
+        self.units.iter().position(|u| u.cfg.name == name).map(|i| i as u32)
+    }
+
+    pub fn ctl_open(&mut self) -> sys::Res<()> {
+        let _ = sys::mkdirs(b"/run/graninit", 0o755);
+        let _ = sys::mkdirs(b"/run/graninit/notify", 0o755);
+        let _ = sys::unlink(PATH);
+        let fd = sys::socket(sys::SOCK_SEQPACKET)?;
+        sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_SNDBUF, 256 << 10)?;
+        let sa = sys::SockAddrUn::new(PATH)?;
+        sys::bind(fd, &sa)?;
+        sys::listen(fd, MAX_CONNS as i32)?;
+        // World-writable: anyone may ask; commands that change anything
+        // still require root (checked through SO_PEERCRED).
+        sys::chmod_path(PATH, 0o666)?;
+        self.fd_register(fd, FD_LISTENER, 0, sys::EPOLIN)?;
+        self.ctl = Some(Ctl { fd, conns: Vec::with_capacity(MAX_CONNS) });
+        Ok(())
+    }
+
+    pub(crate) fn ctl_accept(&mut self) {
+        let Some(listener) = self.ctl.as_ref().map(|c| c.fd) else { return };
+        loop {
+            let Ok(fd) = sys::accept4(listener) else { return };
+            let Some(ctl) = self.ctl.as_mut() else { return };
+            if ctl.conns.len() >= MAX_CONNS {
+                sys::close_quiet(fd);
+                continue;
+            }
+            let uid = sys::peer_cred(fd).map(|c| c.uid).unwrap_or(u32::MAX);
+            if self.fd_register(fd, FD_CONN, 0, sys::EPOLIN).is_ok() {
+                self.ctl.as_mut().map(|c| c.conns.push((fd, uid)));
+            }
+        }
+    }
+
+    fn ctl_disconnect(&mut self, fd: RawFd) {
+        self.fd_close(fd);
+        if let Some(ctl) = self.ctl.as_mut() {
+            if let Some(i) = ctl.conns.iter().position(|&(f, _)| f == fd) {
+                ctl.conns.swap_remove(i);
+            }
+        }
+    }
+
+    /// One request per connection: read it, answer, close.
+    pub(crate) fn ctl_readable(&mut self, fd: RawFd) {
+        let uid = self.ctl.as_ref().and_then(|c| c.conns.iter().find(|&&(f, _)| f == fd)).map_or(u32::MAX, |(_, u)| *u);
+        let mut request = [0u8; REQUEST_MAX];
+        let n = match sys::recv(fd, &mut request) {
+            Ok(n) if n > 0 => n,
+            Err(sys::Errno::AGAIN) => return, // spurious wakeup
+            _ => {
+                self.ctl_disconnect(fd);
+                return;
+            }
+        };
+
+        let mut reply = core::mem::replace(&mut self.reply, MmapBuf::empty());
+        let (ok, code, len) = {
+            let mut out = Out::new(&mut reply);
+            let (ok, code) = self.ctl_dispatch(&request[..n], uid, &mut out);
+            (ok, code, out.len())
+        };
+
+        let mut head = [0u8; 96];
+        let mut h = Out::new(&mut head);
+        if ok {
+            h.push_str("ok ");
+            h.uint(code as u64);
+            h.byte(b' ');
+            h.uint(time::now_ns());
+        } else {
+            h.push_str("error ");
+            h.uint(code as u64);
+        }
+        h.byte(b'\n');
+        if sys::send(fd, h.as_bytes()).is_ok() {
+            for chunk in reply[..len].chunks(PACKET) {
+                if sys::send(fd, chunk).is_err() {
+                    break;
+                }
+            }
+            let _ = sys::send(fd, b"");
+        }
+        self.reply = reply;
+        self.ctl_disconnect(fd);
+    }
+
+    fn ctl_dispatch(&mut self, req: &[u8], uid: u32, out: &mut Out) -> (bool, u32) {
+        self.stats.requests += 1;
+        let text = core::str::from_utf8(req).unwrap_or("");
+        let mut words = text.split_ascii_whitespace();
+        let verb = words.next().unwrap_or("status");
+        let mut args: [&str; 63] = [""; 63];
+        let mut nargs = 0;
+        for w in words {
+            if nargs == args.len() {
+                return refuse(out, EXIT_ERROR, "too many arguments", "", "");
+            }
+            args[nargs] = w;
+            nargs += 1;
+        }
+        let names = &args[..nargs];
+        let privileged = uid == 0 || uid == self.owner;
+
+        match verb {
+            "ping" => {
+                out.push_str("pong ");
+                out.push_str(VERSION);
+                out.byte(b'\n');
+                (true, EXIT_OK)
+            }
+            "version" => {
+                out.push_str("graninit ");
+                out.push_str(VERSION);
+                out.byte(b'\n');
+                (true, EXIT_OK)
+            }
+            "help" => {
+                out.push_str(HELP);
+                (true, EXIT_OK)
+            }
+            "status" | "list" => self.ctl_status(names, out),
+            "start" | "stop" | "restart" | "reload" | "signal" => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
+                }
+                self.ctl_change(verb, names, out)
+            }
+            "poweroff" | "reboot" | "halt" | "kexec" => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
+                }
+                let action = match verb {
+                    "reboot" => sys::RB_AUTOBOOT,
+                    "halt" => sys::RB_HALT_SYSTEM,
+                    "kexec" => sys::RB_KEXEC,
+                    _ => sys::RB_POWER_OFF,
+                };
+                match self.begin_shutdown(action) {
+                    Ok(()) => (true, EXIT_OK),
+                    Err(msg) => refuse(out, EXIT_ERROR, verb, ": ", msg),
+                }
+            }
+            "reopen-logs" => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
+                }
+                let mut n = 0;
+                for u in &mut self.units {
+                    if let Some(log) = u.log.take() {
+                        sys::close_quiet(log.fd);
+                        n += 1;
+                    }
+                }
+                kv(out, "reopened", n as u64);
+                (true, EXIT_OK)
+            }
+            "daemon-reload" | "reload-config" => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
+                }
+                let (added, updated, removed, errors) = self.reload_config();
+                kv(out, "units", self.units.len() as u64);
+                kv(out, "added", added as u64);
+                kv(out, "updated", updated as u64);
+                kv(out, "removed", removed as u64);
+                kv(out, "errors", errors.len() as u64);
+                for e in &errors {
+                    out.push_str("error=");
+                    out.push_str(e);
+                    out.byte(b'\n');
+                }
+                (errors.is_empty(), if errors.is_empty() { EXIT_OK } else { EXIT_ERROR })
+            }
+            "analyze" => {
+                self.write_analyze(out);
+                (true, EXIT_OK)
+            }
+            "deps" => self.ctl_deps(names, out),
+            "stats" => {
+                self.write_stats(out);
+                (true, EXIT_OK)
+            }
+            _ => refuse(out, EXIT_ERROR, "unknown command '", verb, "' (try: graninit help)"),
+        }
+    }
+
+    fn write_status(&self, idx: u32, out: &mut Out) {
+        let u = &self.units[idx as usize];
+        out.push_str(&u.cfg.name);
+        out.byte(b'\t');
+        out.push_str(u.state.name(u.cfg.kind));
+        out.byte(b'\t');
+        out.byte(match u.cfg.kind {
+            Kind::Daemon => b'd',
+            Kind::Oneshot => b'o',
+        });
+        out.byte(b'\t');
+        out.int(u.pid as i64);
+        out.byte(b'\t');
+        out.uint(if u.pid != 0 { u.started_at } else { 0 });
+        out.byte(b'\t');
+        out.uint(u.restarts as u64);
+        out.byte(b'\t');
+        u.last.write(u, &self.units, out);
+        out.byte(b'\t');
+        out.byte(if u.want { b'1' } else { b'0' });
+        out.byte(b'\n');
+    }
+
+    /// `status` without names lists everything that takes part in the boot.
+    fn ctl_status(&self, names: &[&str], out: &mut Out) -> (bool, u32) {
+        let mut worst = EXIT_OK;
+        if names.is_empty() {
+            for idx in 0..self.units.len() as u32 {
+                let u = &self.units[idx as usize];
+                if u.cfg.boot || u.want || u.state != State::Dead {
+                    worst = worst.max(self.status_row(idx, out));
+                }
+            }
+        } else {
+            for name in names {
+                match self.find(name) {
+                    Some(idx) => worst = worst.max(self.status_row(idx, out)),
+                    None => return refuse(out, EXIT_ERROR, "no such unit: ", name, ""),
+                }
+            }
+        }
+        (true, worst)
+    }
+
+    /// Writes one TSV row and returns the unit's status code.
+    fn status_row(&self, idx: u32, out: &mut Out) -> u32 {
+        self.write_status(idx, out);
+        unit_code(self.units[idx as usize].state)
+    }
+
+    fn ctl_change(&mut self, verb: &str, names: &[&str], out: &mut Out) -> (bool, u32) {
+        if names.is_empty() {
+            return refuse(out, EXIT_ERROR, verb, ": missing unit name", "");
+        }
+        // `signal NAME SIG`: the second argument names a signal, not a unit.
+        if verb == "signal" {
+            if names.len() != 2 {
+                return refuse(out, EXIT_ERROR, "usage: signal NAME SIGNAL", "", "");
+            }
+            let Some(sig) = crate::config::signal_from_name(names[1]) else {
+                return refuse(out, EXIT_ERROR, "unknown signal: ", names[1], "");
+            };
+            let Some(idx) = self.find(names[0]) else {
+                return refuse(out, EXIT_ERROR, "no such unit: ", names[0], "");
+            };
+            if self.units[idx as usize].pid == 0 {
+                out.push_str(names[0]);
+                out.push_str(": not running\n");
+                return (false, EXIT_DOWN);
+            }
+            self.signal_unit(idx, sig);
+            return (true, EXIT_OK);
+        }
+
+        let mut idxs: [u32; 63] = [0; 63];
+        for (k, name) in names.iter().enumerate() {
+            match self.find(name) {
+                Some(i) => idxs[k] = i,
+                None => return refuse(out, EXIT_ERROR, "no such unit: ", name, ""),
+            }
+        }
+        let n = names.len();
+
+        match verb {
+            "start" => {
+                for k in 0..n {
+                    self.request_start(idxs[k]);
+                }
+            }
+            // Dependencies first when restarting, dependents first when stopping.
+            "restart" => {
+                for k in (0..n).rev() {
+                    self.request_stop(idxs[k], true);
+                }
+            }
+            "stop" => {
+                for k in (0..n).rev() {
+                    self.request_stop(idxs[k], false);
+                }
+            }
+            "reload" => {
+                for k in 0..n {
+                    self.signal_unit(idxs[k], sys::SIGHUP);
+                }
+            }
+            _ => unreachable!("caller filters verbs"),
+        }
+        if verb == "start" || verb == "restart" {
+            self.flush_pending();
+        }
+
+        // Report units that did not come up, or are not there to signal.
+        let mut bad = EXIT_OK;
+        for k in 0..n {
+            let u = &self.units[idxs[k] as usize];
+            let missing = if verb == "reload" { u.pid == 0 } else { u.state == State::Failed };
+            if missing {
+                out.push_str(&u.cfg.name);
+                out.push_str(": ");
+                if verb == "reload" {
+                    out.push_str("not running");
+                } else {
+                    u.last.write(u, &self.units, out);
+                }
+                out.byte(b'\n');
+                bad = bad.max(if verb == "reload" { EXIT_DOWN } else { unit_code(u.state) });
+            }
+        }
+        (bad == EXIT_OK, bad)
+    }
+
+    fn write_stats(&self, out: &mut Out) {
+        let h = crate::heap::heap_stats();
+        kv(out, "uptime_ns", time::now_ns().saturating_sub(self.t0));
+        kv(out, "boot_ns", self.boot_done.map_or(0, |d| d.saturating_sub(self.t0)));
+        kv(out, "units", self.units.len() as u64);
+        kv(out, "live", self.live as u64);
+        kv(out, "starting", self.starting as u64);
+        kv(out, "wakeups", self.stats.wakeups);
+        kv(out, "orphans_reaped", self.stats.orphans_reaped);
+        kv(out, "spawn_failures", self.stats.spawn_failures);
+        kv(out, "signals", self.stats.signals);
+        kv(out, "requests", self.stats.requests);
+        kv(out, "log_write_errors", self.stats.log_write_errors);
+        const EVENT_SOURCES: [&str; 6] = [
+            "events_free",
+            "events_signal",
+            "events_listener",
+            "events_conn",
+            "events_output",
+            "events_notify",
+        ];
+        for (name, count) in EVENT_SOURCES.iter().zip(self.stats.events) {
+            kv(out, name, count);
+        }
+        kv(out, "heap_allocs", h.allocs);
+        kv(out, "heap_frees", h.frees);
+        kv(out, "heap_bytes", h.live_bytes as u64);
+        kv(out, "runtime_allocs", h.runtime_allocs);
+        kv(out, "runtime_frees", h.runtime_frees);
+        kv(out, "pid", sys::getpid() as u64);
+        kv(out, "rescue", self.rescue as u64);
+        out.push_str("shutdown_phase=");
+        match &self.shutdown {
+            None => out.push_str("-"),
+            Some(s) => out.push_str(s.phase.name()),
+        }
+        out.byte(b'\n');
+    }
+
+    fn write_analyze(&self, out: &mut Out) {
+        let boot_ns = self.boot_done.map_or(0, |d| d.saturating_sub(self.t0));
+        out.push_str("boot\t");
+        out.uint(boot_ns);
+        out.byte(b'\n');
+        for &idx in &self.order {
+            let u = &self.units[idx as usize];
+            if u.started_at == 0 {
+                continue;
+            }
+            let start_off = u.started_at.saturating_sub(self.t0);
+            let ready_off = if u.ready_at >= self.t0 { u.ready_at - self.t0 } else { start_off };
+            let dur = ready_off.saturating_sub(start_off);
+            out.push_str(&u.cfg.name);
+            out.byte(b'\t');
+            out.push_str(u.state.name(u.cfg.kind));
+            out.byte(b'\t');
+            out.uint(start_off);
+            out.byte(b'\t');
+            out.uint(ready_off);
+            out.byte(b'\t');
+            out.uint(dur);
+            out.byte(b'\n');
+        }
+    }
+
+    fn ctl_deps(&self, names: &[&str], out: &mut Out) -> (bool, u32) {
+        let write_one = |idx: u32, out: &mut Out| {
+            let u = &self.units[idx as usize];
+            out.push_str(&u.cfg.name);
+            out.byte(b'\t');
+            for (k, &d) in u.needs.iter().enumerate() {
+                if k > 0 {
+                    out.byte(b',');
+                }
+                out.push_str(&self.units[d as usize].cfg.name);
+            }
+            out.byte(b'\t');
+            for (k, &d) in u.after.iter().enumerate() {
+                if k > 0 {
+                    out.byte(b',');
+                }
+                out.push_str(&self.units[d as usize].cfg.name);
+            }
+            out.byte(b'\n');
+        };
+        if names.is_empty() {
+            for &idx in &self.order {
+                let u = &self.units[idx as usize];
+                if u.cfg.boot || u.want || u.state != State::Dead {
+                    write_one(idx, out);
+                }
+            }
+        } else {
+            for name in names {
+                match self.find(name) {
+                    Some(idx) => write_one(idx, out),
+                    None => return refuse(out, EXIT_ERROR, "no such unit: ", name, ""),
+                }
+            }
+        }
+        (true, EXIT_OK)
+    }
+}

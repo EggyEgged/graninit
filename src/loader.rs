@@ -1,0 +1,301 @@
+//! Loading unit files and ordering them.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::config::{self, Kind, UnitCfg};
+use crate::sys;
+
+/// Units plus a start order in which every dependency precedes its dependents.
+pub struct Loaded {
+    pub units: Vec<UnitCfg>,
+    /// Indices into `units`.
+    pub order: Vec<u32>,
+    /// Indices of units that are part of a dependency cycle.
+    pub cyclic: Vec<u32>,
+}
+
+/// Reads `*.gran` files from `dirs` (sorted by name) and returns their tables.
+pub fn read_unit_files(dirs: &[String], errors: &mut Vec<String>) -> Vec<(String, config::Table)> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        let entries = match sys::read_dir(dir.as_bytes()) {
+            Ok(e) => e,
+            Err(sys::Errno::NOENT) => continue,
+            Err(e) => {
+                errors.push(format!("cannot read {dir}: {e}"));
+                continue;
+            }
+        };
+        for ent in entries {
+            if !ent.name.ends_with(".gran") {
+                continue;
+            }
+            files.push(format!("{}/{}", dir.trim_end_matches('/'), ent.name));
+        }
+    }
+    files.sort();
+    files.dedup();
+
+    let mut out = Vec::new();
+    for path in files {
+        match sys::read_file(path.as_bytes(), 4 << 20) {
+            Err(e) => errors.push(format!("{path}: cannot read: {e}")),
+            Ok(bytes) => match config::parse(&bytes) {
+                Err(e) => errors.push(format!("{path}:{e}")),
+                Ok(table) => out.push((path.clone(), table)),
+            },
+        }
+    }
+    out
+}
+
+/// Turns parsed tables into validated units. Invalid units are reported and
+/// dropped; the rest of the configuration still boots.
+pub fn build_units(files: Vec<(String, config::Table)>, errors: &mut Vec<String>) -> Vec<UnitCfg> {
+    let mut units: Vec<UnitCfg> = Vec::new();
+    for (file, root) in files {
+        for (name, value) in root.entries {
+            let config::Value::Table(table) = value else {
+                errors.push(format!("{file}: top-level keys are not allowed in unit files"));
+                continue;
+            };
+            match UnitCfg::from_table(&name, table, &file) {
+                Ok(unit) => {
+                    if units.iter().any(|u| u.name == unit.name) {
+                        errors.push(format!("{file}: unit '{}' is defined more than once", unit.name));
+                    } else {
+                        units.push(unit);
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    units
+}
+
+/// Resolves `before` into the target's `after`, so ordering is one edge type.
+pub fn link_before(units: &mut [UnitCfg]) {
+    for i in 0..units.len() {
+        let befores = units[i].before.clone();
+        let name = units[i].name.clone();
+        for target in befores {
+            if let Some(t) = units.iter_mut().position(|u| u.name == target) {
+                if units[t].name != name && !units[t].after.contains(&name) {
+                    units[t].after.push(name.clone());
+                }
+            } else {
+                // Reported by `order` as an unknown dependency of `units[i]`.
+                units[i].unknown_before.push(target);
+            }
+        }
+    }
+}
+
+/// Computes the start order. Dependencies that do not exist are recorded in
+/// `errors`; their units are returned in `cyclic` so they are never started.
+pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>) {
+    let index = |name: &str| units.iter().position(|u| u.name == name);
+    let mut deps: Vec<Vec<u32>> = Vec::with_capacity(units.len());
+    let mut broken = Vec::new();
+    for (i, u) in units.iter().enumerate() {
+        let mut d: Vec<u32> = Vec::new();
+        for name in u.needs.iter().chain(u.after.iter()).chain(u.unknown_before.iter()) {
+            match index(name) {
+                Some(j) => {
+                    if j != i && !d.contains(&(j as u32)) {
+                        d.push(j as u32);
+                    }
+                }
+                None => {
+                    errors.push(format!("{}: [{}]: unknown dependency '{}'", u.file, u.name, name));
+                    broken.push(i as u32);
+                }
+            }
+        }
+        deps.push(d);
+    }
+
+    let mut indeg: Vec<u32> = deps.iter().map(|d| d.len() as u32).collect();
+    let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); units.len()];
+    for (i, d) in deps.iter().enumerate() {
+        for &j in d {
+            dependents[j as usize].push(i as u32);
+        }
+    }
+
+    // Kahn's algorithm; the queue keeps index order so the result is stable.
+    let mut order = Vec::with_capacity(units.len());
+    let mut queue: Vec<u32> = (0..units.len() as u32).filter(|&i| indeg[i as usize] == 0).collect();
+    let mut head = 0;
+    while head < queue.len() {
+        let i = queue[head];
+        head += 1;
+        // Units with a dangling dependency never start; they are reported
+        // through `cyclic` instead of appearing in the order twice.
+        if !broken.contains(&i) {
+            order.push(i);
+        }
+        for &d in &dependents[i as usize] {
+            indeg[d as usize] -= 1;
+            if indeg[d as usize] == 0 {
+                queue.push(d);
+            }
+        }
+    }
+    let mut cyclic: Vec<u32> = (0..units.len() as u32).filter(|i| !order.contains(i)).collect();
+    if !cyclic.is_empty() {
+        let names: Vec<&str> = cyclic.iter().map(|&i| units[i as usize].name.as_str()).collect();
+        errors.push(format!("dependency cycle involving: {}", names.join(", ")));
+    }
+    cyclic.extend(broken);
+    cyclic.sort_unstable();
+    cyclic.dedup();
+    (order, cyclic)
+}
+
+/// Everything a boot needs, read from disk. Never fails as a whole: problems
+/// are reported through `errors` and the valid units are still returned.
+pub fn load(dirs: &[String], errors: &mut Vec<String>) -> Loaded {
+    let files = read_unit_files(dirs, errors);
+    let mut units = build_units(files, errors);
+    link_before(&mut units);
+    let (mut order, cyclic) = order(&units, errors);
+    order.extend(cyclic.iter().copied());
+    Loaded { units, order, cyclic }
+}
+
+/// A getty command for `spec`, or `None` if no getty program is installed.
+///
+/// `spec` is `ttyN`, `ttySN` or `ttySN,baud[,term]`.
+pub fn getty_command(installed: &str, spec: &str, template: &[String]) -> Vec<String> {
+    let mut parts = spec.split(',');
+    let name = parts.next().unwrap_or("").trim().to_string();
+    let baud = parts.next().map(|s| s.trim().to_string()).unwrap_or_else(|| "115200".to_string());
+    let serial = name.starts_with("ttyS") || name.starts_with("ttyUSB") || name.starts_with("ttyAMA") || name.starts_with("ttyACM");
+    let term = parts.next().map(|s| s.trim().to_string()).unwrap_or_else(|| if serial { "vt100".to_string() } else { "linux".to_string() });
+    let base: Vec<String> = if template.is_empty() {
+        let busybox = installed.ends_with("busybox");
+        if serial {
+            if busybox {
+                vec!["getty".to_string(), "-L".to_string(), "%b".to_string(), "%n".to_string(), "%T".to_string()]
+            } else {
+                vec!["-L".to_string(), "-8".to_string(), "%n".to_string(), "%b".to_string(), "%T".to_string()]
+            }
+        } else if busybox {
+            vec!["getty".to_string(), "%n".to_string(), "%b".to_string(), "%T".to_string()]
+        } else {
+            vec!["--noclear".to_string(), "%n".to_string(), "38400".to_string(), "%T".to_string()]
+        }
+    } else {
+        template.to_vec()
+    };
+    let mut argv = vec![installed.to_string()];
+    for part in base {
+        argv.push(
+            part.replace("%d", &format!("/dev/{name}"))
+                .replace("%n", &name)
+                .replace("%b", &baud)
+                .replace("%T", &term),
+        );
+    }
+    argv
+}
+
+/// Looks for a getty program: util-linux `agetty`, else BusyBox.
+pub fn find_getty() -> Option<String> {
+    for p in ["/usr/bin/agetty", "/usr/sbin/agetty", "/sbin/agetty", "/bin/agetty"] {
+        if matches!(sys::stat(p.as_bytes()), Ok(s) if s.executable()) {
+            return Some(p.to_string());
+        }
+    }
+    for p in ["/usr/bin/busybox", "/bin/busybox"] {
+        if matches!(sys::stat(p.as_bytes()), Ok(s) if s.executable()) {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+pub fn kind_char(kind: Kind) -> char {
+    match kind {
+        Kind::Daemon => 'd',
+        Kind::Oneshot => 'o',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(name: &str, needs: &[&str], after: &[&str], before: &[&str]) -> UnitCfg {
+        let mut u = UnitCfg::new(name, "t.gran");
+        u.exec = vec!["/bin/true".to_string()];
+        u.needs = needs.iter().map(|s| s.to_string()).collect();
+        u.after = after.iter().map(|s| s.to_string()).collect();
+        u.before = before.iter().map(|s| s.to_string()).collect();
+        u
+    }
+
+    fn pos(order: &[u32], name: &str, units: &[UnitCfg]) -> usize {
+        order.iter().position(|&i| units[i as usize].name == name).unwrap()
+    }
+
+    #[test]
+    fn dependencies_come_first() {
+        let units = vec![
+            unit("late", &["mid"], &[], &[]),
+            unit("mid", &[], &["early"], &[]),
+            unit("early", &[], &[], &[]),
+            unit("via-before", &[], &[], &["early"]),
+        ];
+        let mut units = units;
+        link_before(&mut units);
+        let mut e = Vec::new();
+        let (order, cyclic) = order(&units, &mut e);
+        assert!(e.is_empty());
+        assert!(cyclic.is_empty());
+        assert_eq!(order.len(), 4);
+        assert!(pos(&order, "early", &units) < pos(&order, "mid", &units));
+        assert!(pos(&order, "mid", &units) < pos(&order, "late", &units));
+        assert!(pos(&order, "via-before", &units) < pos(&order, "early", &units));
+    }
+
+    #[test]
+    fn cycles_and_unknown_names_are_isolated() {
+        let units = vec![
+            unit("a", &["b"], &[], &[]),
+            unit("b", &["a"], &[], &[]),
+            unit("c", &["ghost"], &[], &[]),
+            unit("d", &["a"], &[], &[]),
+            unit("ok", &[], &[], &[]),
+        ];
+        let mut e = Vec::new();
+        let (order, cyclic) = order(&units, &mut e);
+        assert_eq!(order, vec![4]);
+        assert_eq!(cyclic, vec![0, 1, 2, 3]);
+        assert!(e.iter().any(|x| x.contains("dependency cycle involving: a, b")), "{e:?}");
+        assert!(e.iter().any(|x| x.contains("unknown dependency 'ghost'")), "{e:?}");
+    }
+
+    #[test]
+    fn before_is_resolved_to_after() {
+        let mut units = vec![unit("x", &[], &[], &["y"]), unit("y", &[], &[], &[]), unit("z", &[], &[], &["ghost"])];
+        link_before(&mut units);
+        assert_eq!(units[1].after, vec!["x".to_string()]);
+        assert_eq!(units[2].unknown_before, vec!["ghost".to_string()]);
+    }
+
+    #[test]
+    fn getty_commands() {
+        let vc = getty_command("/usr/bin/agetty", "tty2", &[]);
+        assert_eq!(vc, vec!["/usr/bin/agetty", "--noclear", "tty2", "38400", "linux"]);
+        let ser = getty_command("/usr/bin/agetty", "ttyS0,115200", &[]);
+        assert_eq!(ser, vec!["/usr/bin/agetty", "-L", "-8", "ttyS0", "115200", "vt100"]);
+        let bb = getty_command("/bin/busybox", "ttyS1,9600,vt220", &[]);
+        assert_eq!(bb, vec!["/bin/busybox", "getty", "-L", "9600", "ttyS1", "vt220"]);
+        let custom = getty_command("/usr/bin/agetty", "tty1", &["--noclear".to_string(), "%d".to_string()]);
+        assert_eq!(custom, vec!["/usr/bin/agetty", "--noclear", "/dev/tty1"]);
+    }
+}

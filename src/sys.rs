@@ -1,0 +1,1234 @@
+//! Raw x86_64 Linux system calls and thin typed wrappers.
+//!
+//! graninit links against neither libc nor libstd, so every kernel interface it
+//! uses goes through this module. The `sc*` functions are the bare `syscall`
+//! instruction; the typed wrappers validate their arguments, add `O_CLOEXEC`
+//! wherever a descriptor must never leak into a service, and return [`Errno`]
+//! instead of `-1`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use core::arch::asm;
+
+pub type RawFd = i32;
+pub type Res<T> = core::result::Result<T, Errno>;
+
+// ---------------------------------------------------------------- syscall numbers
+
+pub mod nr {
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const CLOSE: usize = 3;
+    pub const FSTAT: usize = 5;
+    pub const RT_SIGPROCMASK: usize = 14;
+    pub const LSEEK: usize = 8;
+    pub const MMAP: usize = 9;
+    pub const MUNMAP: usize = 11;
+    pub const IOCTL: usize = 16;
+    pub const WRITEV: usize = 20;
+    pub const NANOSLEEP: usize = 35;
+    pub const GETPID: usize = 39;
+    pub const SOCKET: usize = 41;
+    pub const CONNECT: usize = 42;
+    pub const SENDTO: usize = 44;
+    pub const RECVFROM: usize = 45;
+    pub const BIND: usize = 49;
+    pub const LISTEN: usize = 50;
+    pub const SETSOCKOPT: usize = 54;
+    pub const GETSOCKOPT: usize = 55;
+    pub const SOCKETPAIR: usize = 53;
+    pub const CLONE: usize = 56;
+    pub const EXECVE: usize = 59;
+    pub const EXIT_GROUP: usize = 231;
+    pub const WAIT4: usize = 61;
+    pub const KILL: usize = 62;
+    pub const FCNTL: usize = 72;
+    pub const FCHMOD: usize = 91;
+    pub const FCHMODAT: usize = 268;
+    pub const GETDENTS64: usize = 217;
+    pub const CHDIR: usize = 80;
+    pub const RENAME: usize = 82;
+    pub const MKDIR: usize = 83;
+    pub const UMASK: usize = 95;
+    pub const SETUID: usize = 105;
+    pub const SETGID: usize = 106;
+    pub const GETEUID: usize = 107;
+    pub const SETPGID: usize = 109;
+    pub const GETPPID: usize = 110;
+    pub const GETPGID: usize = 121;
+    pub const SETSID: usize = 112;
+    pub const GETGROUPS: usize = 115;
+    pub const SETGROUPS: usize = 116;
+    pub const SETPRIORITY: usize = 141;
+    pub const SYNC: usize = 162;
+    pub const MOUNT: usize = 165;
+    pub const UMOUNT2: usize = 166;
+    pub const SWAPON: usize = 167;
+    pub const REBOOT: usize = 169;
+    pub const SETHOSTNAME: usize = 170;
+    pub const CLOCK_GETTIME: usize = 228;
+    pub const CLOCK_NANOSLEEP: usize = 230;
+    pub const EPOLL_WAIT: usize = 232;
+    pub const EPOLL_CTL: usize = 233;
+    pub const OPENAT: usize = 257;
+    pub const MKDIRAT: usize = 258;
+    pub const NEWFSTATAT: usize = 262;
+    pub const UNLINKAT: usize = 263;
+    pub const RENAMEAT: usize = 264;
+    pub const SYMLINKAT: usize = 266;
+    pub const READLINKAT: usize = 267;
+    pub const ACCEPT4: usize = 288;
+    pub const SIGNALFD4: usize = 289;
+    pub const EPOLL_CREATE1: usize = 291;
+    pub const DUP3: usize = 292;
+    pub const PIPE2: usize = 293;
+    pub const PRLIMIT64: usize = 302;
+    pub const SYNCFS: usize = 306;
+    pub const PRCTL: usize = 157;
+    pub const STATFS: usize = 137;
+}
+
+// The `syscall` instruction, one wrapper per arity. A result in
+// -4095..=-1 is the negative errno and is returned as-is; `ck` turns it into
+// a `Res`. `rcx` and `r11` are clobbered by the instruction itself.
+
+#[inline(always)]
+pub unsafe fn sc0(n: usize) -> isize {
+    let r: isize;
+    asm!("syscall", inlateout("rax") n as isize => r, lateout("rcx") _, lateout("r11") _, options(nostack));
+    r
+}
+
+#[inline(always)]
+pub unsafe fn sc1(n: usize, a1: usize) -> isize {
+    let r: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n as isize => r,
+        in("rdi") a1,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    r
+}
+
+#[inline(always)]
+pub unsafe fn sc2(n: usize, a1: usize, a2: usize) -> isize {
+    let r: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n as isize => r,
+        in("rdi") a1,
+        in("rsi") a2,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    r
+}
+
+#[inline(always)]
+pub unsafe fn sc3(n: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let r: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n as isize => r,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    r
+}
+
+#[inline(always)]
+pub unsafe fn sc4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let r: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n as isize => r,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    r
+}
+
+#[inline(always)]
+pub unsafe fn sc5(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
+    let r: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n as isize => r,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    r
+}
+
+#[inline(always)]
+pub unsafe fn sc6(n: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
+    let r: isize;
+    asm!(
+        "syscall",
+        inlateout("rax") n as isize => r,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        in("r9") a6,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    r
+}
+
+// ---------------------------------------------------------------------- errors
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct Errno(pub i32);
+
+#[rustfmt::skip]
+impl Errno {
+    pub const PERM: Errno = Errno(1);
+    pub const NOENT: Errno = Errno(2);
+    pub const SRCH: Errno = Errno(3);
+    pub const INTR: Errno = Errno(4);
+    pub const IO: Errno = Errno(5);
+    pub const NXIO: Errno = Errno(6);
+    pub const BADF: Errno = Errno(9);
+    pub const CHILD: Errno = Errno(10);
+    pub const AGAIN: Errno = Errno(11);
+    pub const NOMEM: Errno = Errno(12);
+    pub const ACCES: Errno = Errno(13);
+    pub const FAULT: Errno = Errno(14);
+    pub const BUSY: Errno = Errno(16);
+    pub const EXIST: Errno = Errno(17);
+    pub const ISDIR: Errno = Errno(21);
+    pub const INVAL: Errno = Errno(22);
+    pub const NFILE: Errno = Errno(23);
+    pub const NOTTY: Errno = Errno(25);
+    pub const NOSPC: Errno = Errno(28);
+    pub const PIPE: Errno = Errno(32);
+    pub const RANGE: Errno = Errno(34);
+    pub const NAMETOOLONG: Errno = Errno(36);
+    pub const NOSYS: Errno = Errno(38);
+    pub const NOTEMPTY: Errno = Errno(39);
+    pub const LOOP: Errno = Errno(40);
+    pub const OVERFLOW: Errno = Errno(75);
+    pub const NOTSUP: Errno = Errno(95);
+    pub const CONNREFUSED: Errno = Errno(111);
+    pub const TIMEDOUT: Errno = Errno(110);
+
+    /// Short uppercase name as used in errno(3).
+    pub fn name(self) -> &'static str {
+        match self {
+            Errno::PERM => "EPERM",
+            Errno::NOENT => "ENOENT",
+            Errno::SRCH => "ESRCH",
+            Errno::INTR => "EINTR",
+            Errno::IO => "EIO",
+            Errno::NXIO => "ENXIO",
+            Errno::BADF => "EBADF",
+            Errno::CHILD => "ECHILD",
+            Errno::AGAIN => "EAGAIN",
+            Errno::NOMEM => "ENOMEM",
+            Errno::ACCES => "EACCES",
+            Errno::FAULT => "EFAULT",
+            Errno::BUSY => "EBUSY",
+            Errno::EXIST => "EEXIST",
+            Errno::ISDIR => "EISDIR",
+            Errno::INVAL => "EINVAL",
+            Errno::NFILE => "ENFILE",
+            Errno::NOTTY => "ENOTTY",
+            Errno::NOSPC => "ENOSPC",
+            Errno::PIPE => "EPIPE",
+            Errno::RANGE => "ERANGE",
+            Errno::NAMETOOLONG => "ENAMETOOLONG",
+            Errno::NOSYS => "ENOSYS",
+            Errno::NOTEMPTY => "ENOTEMPTY",
+            Errno::LOOP => "ELOOP",
+            Errno::OVERFLOW => "EOVERFLOW",
+            Errno::NOTSUP => "EOPNOTSUPP",
+            Errno::CONNREFUSED => "ECONNREFUSED",
+            Errno::TIMEDOUT => "ETIMEDOUT",
+            Errno(_) => "E?",
+        }
+    }
+}
+
+impl core::fmt::Display for Errno {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} ({})", self.name(), self.0)
+    }
+}
+
+#[inline(always)]
+pub fn ck(r: isize) -> Res<usize> {
+    if (-4095..0).contains(&r) {
+        Err(Errno(-(r as i32)))
+    } else {
+        Ok(r as usize)
+    }
+}
+
+// -------------------------------------------------------------------- constants
+
+pub mod o {
+    pub const RDONLY: i32 = 0o0;
+    pub const WRONLY: i32 = 0o1;
+    pub const RDWR: i32 = 0o2;
+    pub const CREAT: i32 = 0o100;
+    pub const EXCL: i32 = 0o200;
+    pub const TRUNC: i32 = 0o1000;
+    pub const APPEND: i32 = 0o2000;
+    pub const NONBLOCK: i32 = 0o4000;
+    pub const NOCTTY: i32 = 0o400;
+    pub const DIRECTORY: i32 = 0o200000;
+    pub const NOFOLLOW: i32 = 0o400000;
+    pub const CLOEXEC: i32 = 0o2000000;
+}
+
+pub const AT_FDCWD: RawFd = i32::MIN as RawFd;
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+
+pub const SIGCHLD: i32 = 17;
+pub const SIGINT: i32 = 2;
+pub const SIGHUP: i32 = 1;
+pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+pub const SIGSTOP: i32 = 19;
+pub const SIGPWR: i32 = 30;
+
+pub const SIG_BLOCK: i32 = 0;
+pub const SIG_SETMASK: i32 = 2;
+
+pub const EPOLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLL_CTL_ADD: i32 = 1;
+pub const EPOLL_CTL_DEL: i32 = 2;
+pub const EPOLL_CLOEXEC: i32 = o::CLOEXEC;
+
+pub const AF_UNIX: i32 = 1;
+pub const AF_INET: i32 = 2;
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_SEQPACKET: i32 = 5;
+pub const SOCK_NONBLOCK: i32 = 0o4000;
+pub const SOL_SOCKET: i32 = 1;
+pub const SO_RCVBUF: i32 = 8;
+pub const SO_SNDBUF: i32 = 7;
+pub const SO_PEERCRED: i32 = 17;
+pub const SO_RCVTIMEO: i32 = 20;
+
+pub const CLONE_VM: usize = 0x100;
+pub const CLONE_VFORK: usize = 0x4000;
+
+pub const MS_RDONLY: usize = 1;
+pub const MS_NOSUID: usize = 2;
+pub const MS_NODEV: usize = 4;
+pub const MS_NOEXEC: usize = 8;
+pub const MS_SYNCHRONOUS: usize = 16;
+pub const MS_REMOUNT: usize = 32;
+pub const MS_NOATIME: usize = 1024;
+pub const MS_NODIRATIME: usize = 2048;
+pub const MS_BIND: usize = 4096;
+pub const MS_RELATIME: usize = 1 << 21;
+pub const MS_STRICTATIME: usize = 1 << 24;
+pub const MNT_DETACH: i32 = 2;
+
+pub const RLIMIT_CORE: usize = 4;
+pub const RLIMIT_NPROC: usize = 6;
+pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_MEMLOCK: usize = 8;
+pub const RLIMIT_AS: usize = 9;
+pub const RLIM_INFINITY: u64 = u64::MAX;
+
+pub const RB_AUTOBOOT: usize = 0x01234567;
+pub const RB_HALT_SYSTEM: usize = 0xcdef0123;
+pub const RB_POWER_OFF: usize = 0x4321fedc;
+pub const RB_KEXEC: usize = 0x45584543;
+const LINUX_REBOOT_MAGIC1: usize = 0xfee1dead;
+const LINUX_REBOOT_MAGIC2: usize = 672_274_793;
+
+pub const CLOCK_MONOTONIC: i32 = 1;
+pub const CLOCK_BOOTTIME: i32 = 7;
+pub const CLOCK_REALTIME: i32 = 0;
+
+pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+pub const SYSFS_MAGIC: u64 = 0x62656572;
+pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+pub const DEVTMPFS_MAGIC: u64 = 0x9fa2;
+pub const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+pub const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
+pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+
+pub const TIOCSCTTY: usize = 0x540e;
+pub const SIOCGIFFLAGS: usize = 0x8913;
+pub const SIOCSIFFLAGS: usize = 0x8914;
+pub const IFF_UP: u16 = 0x1;
+
+pub const PR_SET_NAME: i32 = 15;
+pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
+
+pub const WNOHANG: usize = 1;
+pub const __WALL: usize = 0x4000_0000;
+pub const MSG_NOSIGNAL: usize = 0x4000;
+pub const PROT_READ: usize = 1;
+pub const PROT_WRITE: usize = 2;
+pub const MAP_PRIVATE: usize = 2;
+pub const MAP_ANONYMOUS: usize = 0x20;
+pub const PRIO_PROCESS: usize = 0;
+pub const F_GETFD: usize = 1;
+pub const F_GETFL: usize = 3;
+pub const F_DUPFD_CLOEXEC: usize = 1030;
+pub const F_SETFL: usize = 4;
+pub const SFD_NONBLOCK: i32 = o::NONBLOCK;
+
+// Layout facts about x86_64 kernel ABIs that the code below relies on.
+// tests/check_sys_numbers.py verifies every constant in this file against the
+// C headers, including these sizes/offsets.
+pub const PATH_MAX: usize = 4096;
+pub const UNIX_PATH_MAX: usize = 108;
+pub const SIZEOF_SOCKADDR_UN: usize = 110;
+pub const SIZEOF_UCRED: usize = 12;
+pub const SIZEOF_EPOLL_EVENT: usize = 12;
+pub const SIZEOF_IFREQ: usize = 40;
+pub const SIZEOF_STAT: usize = 144;
+pub const SIZEOF_STATFS: usize = 120;
+pub const IFNAMSIZ: usize = 16;
+/// Byte offsets of fields in x86_64 `struct stat`.
+pub const STAT_OFF_MODE: usize = 24;
+pub const STAT_OFF_UID: usize = 28;
+pub const STAT_OFF_GID: usize = 32;
+pub const STAT_OFF_SIZE: usize = 48;
+/// Byte offsets of fields in `struct linux_dirent64`.
+pub const DIRENT64_OFF_RECLEN: usize = 16;
+pub const DIRENT64_OFF_TYPE: usize = 18;
+pub const DIRENT64_OFF_NAME: usize = 19;
+
+// ----------------------------------------------------------------- structures
+
+/// `struct epoll_event`: packed, 12 bytes.
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub data: u64,
+}
+
+#[repr(C)]
+pub struct SockAddrUn {
+    pub family: u16,
+    pub path: [u8; UNIX_PATH_MAX],
+}
+
+const _: () = assert!(core::mem::size_of::<SockAddrUn>() == SIZEOF_SOCKADDR_UN);
+const _: () = assert!(core::mem::size_of::<Ucred>() == SIZEOF_UCRED);
+const _: () = assert!(core::mem::size_of::<EpollEvent>() == SIZEOF_EPOLL_EVENT);
+const _: () = assert!(core::mem::size_of::<IfReq>() == SIZEOF_IFREQ);
+const _: () = assert!(core::mem::size_of::<Timespec>() == 16);
+
+impl SockAddrUn {
+    /// Fails if the path does not fit or contains a NUL byte.
+    pub fn new(path: &[u8]) -> Res<Self> {
+        if path.is_empty() || path.len() >= UNIX_PATH_MAX || path.contains(&0) {
+            return Err(Errno::INVAL);
+        }
+        let mut sa = SockAddrUn { family: AF_UNIX as u16, path: [0; UNIX_PATH_MAX] };
+        sa.path[..path.len()].copy_from_slice(path);
+        Ok(sa)
+    }
+    pub fn len(&self) -> u32 {
+        (2 + UNIX_PATH_MAX) as u32
+    }
+}
+
+#[repr(C)]
+pub struct Ucred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IoVec {
+    pub base: usize,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RLimit {
+    pub cur: u64,
+    pub max: u64,
+}
+
+/// `struct ifreq` (name + flags union) as used with SIOCGIFFLAGS/SIOCSIFFLAGS.
+#[repr(C)]
+pub struct IfReq {
+    pub name: [u8; IFNAMSIZ],
+    pub flags: u16,
+    pub pad: [u8; 22],
+}
+
+// --------------------------------------------------------------- file system
+
+/// NUL-terminates `path` on the stack and hands the pointer to `f`, which
+/// must make the syscall and return its result. Uses a small uninitialized
+/// stack buffer for the common case (< 256 bytes) to avoid zeroing 4 KiB per
+/// syscall.
+#[inline]
+pub fn with_path<T>(path: &[u8], f: impl FnOnce(*const u8) -> Res<T>) -> Res<T> {
+    if path.len() > PATH_MAX {
+        return Err(Errno::NAMETOOLONG);
+    }
+    if path.contains(&0) {
+        return Err(Errno::INVAL);
+    }
+    if path.len() < 256 {
+        let mut buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+        let ptr = buf.as_mut_ptr() as *mut u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(path.as_ptr(), ptr, path.len());
+            *ptr.add(path.len()) = 0;
+        }
+        return f(ptr as *const u8);
+    }
+    let mut buf = core::mem::MaybeUninit::<[u8; PATH_MAX + 1]>::uninit();
+    let ptr = buf.as_mut_ptr() as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(path.as_ptr(), ptr, path.len());
+        *ptr.add(path.len()) = 0;
+    }
+    f(ptr as *const u8)
+}
+
+#[inline]
+pub fn open(path: &[u8], flags: i32, mode: u32) -> Res<RawFd> {
+    with_path(path, |p| unsafe {
+        ck(sc4(nr::OPENAT, AT_FDCWD as usize, p as usize, (flags | o::CLOEXEC) as usize, mode as usize))
+    })
+    .map(|fd| fd as RawFd)
+}
+
+#[inline]
+pub fn read(fd: RawFd, buf: &mut [u8]) -> Res<usize> {
+    unsafe { ck(sc3(nr::READ, fd as usize, buf.as_mut_ptr() as usize, buf.len())) }
+}
+
+#[inline]
+pub fn write(fd: RawFd, buf: &[u8]) -> Res<usize> {
+    unsafe { ck(sc3(nr::WRITE, fd as usize, buf.as_ptr() as usize, buf.len())) }
+}
+
+/// Writes everything, retrying on short writes and EINTR.
+pub fn write_all(fd: RawFd, mut buf: &[u8]) -> Res<()> {
+    while !buf.is_empty() {
+        match write(fd, buf) {
+            Ok(0) => return Err(Errno::IO),
+            Ok(n) => buf = &buf[n..],
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub fn writev_all(fd: RawFd, iovs: &mut [IoVec]) -> Res<()> {
+    let mut done = 0usize;
+    while done < iovs.len() {
+        let n = match unsafe { ck(sc3(nr::WRITEV, fd as usize, iovs[done..].as_ptr() as usize, iovs.len() - done)) } {
+            Ok(0) => return Err(Errno::IO),
+            Ok(n) => n,
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e),
+        };
+        let mut left = n;
+        while done < iovs.len() {
+            if left >= iovs[done].len {
+                left -= iovs[done].len;
+                done += 1;
+            } else {
+                iovs[done].base += left;
+                iovs[done].len -= left;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn close(fd: RawFd) -> Res<()> {
+    unsafe { ck(sc1(nr::CLOSE, fd as usize)) }.map(|_| ())
+}
+
+/// Closes and forgets a descriptor, ignoring errors (best-effort cleanup paths).
+pub fn close_quiet(fd: RawFd) {
+    let _ = close(fd);
+}
+
+pub fn dup3(old: RawFd, new: RawFd) -> Res<()> {
+    unsafe { ck(sc3(nr::DUP3, old as usize, new as usize, 0)) }.map(|_| ())
+}
+
+pub fn pipe2() -> Res<[RawFd; 2]> {
+    let mut fds = [0i32; 2];
+    unsafe { ck(sc2(nr::PIPE2, fds.as_mut_ptr() as usize, (o::CLOEXEC | o::NONBLOCK) as usize))? };
+    Ok(fds)
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stat {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub ino: u64,
+    pub dev: u64,
+}
+
+impl Stat {
+    pub const DIR: u32 = 0o040000;
+    pub const LNK: u32 = 0o120000;
+    pub const REG: u32 = 0o100000;
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170000 == Self::DIR
+    }
+    pub fn is_symlink(&self) -> bool {
+        self.mode & 0o170000 == Self::LNK
+    }
+    pub fn is_regular(&self) -> bool {
+        self.mode & 0o170000 == Self::REG
+    }
+    pub fn executable(&self) -> bool {
+        self.is_regular() && self.mode & 0o111 != 0
+    }
+}
+
+fn fstatat(path: &[u8], flags: i32) -> Res<Stat> {
+    let mut b = [0u64; SIZEOF_STAT / 8];
+    with_path(path, |p| unsafe {
+        ck(sc4(nr::NEWFSTATAT, AT_FDCWD as usize, p as usize, b.as_mut_ptr() as usize, flags as usize))
+    })?;
+    let u32_at = |off: usize| {
+        let w = b[off / 8];
+        if off % 8 == 0 { w as u32 } else { (w >> 32) as u32 }
+    };
+    let u64_at = |off: usize| b[off / 8];
+    Ok(Stat {
+        mode: u32_at(STAT_OFF_MODE),
+        uid: u32_at(STAT_OFF_UID),
+        gid: u32_at(STAT_OFF_GID),
+        size: u64_at(STAT_OFF_SIZE),
+        ino: b[1],
+        dev: b[0],
+    })
+}
+
+pub fn stat(path: &[u8]) -> Res<Stat> {
+    fstatat(path, 0)
+}
+
+pub fn lstat(path: &[u8]) -> Res<Stat> {
+    fstatat(path, AT_SYMLINK_NOFOLLOW)
+}
+
+pub fn exists(path: &[u8]) -> bool {
+    stat(path).is_ok()
+}
+
+pub fn fs_type(path: &[u8]) -> Res<u64> {
+    // `struct statfs64`: f_type is the first long.
+    let mut b = [0u64; SIZEOF_STATFS / 8];
+    with_path(path, |p| unsafe { ck(sc2(nr::STATFS, p as usize, b.as_mut_ptr() as usize)) })?;
+    Ok(b[0])
+}
+
+/// `fstat(2)` of an open descriptor.
+pub fn fstat(fd: RawFd) -> Res<Stat> {
+    let mut b = [0u64; SIZEOF_STAT / 8];
+    unsafe { ck(sc2(nr::FSTAT, fd as usize, b.as_mut_ptr() as usize))? };
+    Ok(Stat { mode: b[3] as u32, uid: (b[3] >> 32) as u32, gid: b[4] as u32, size: b[6], ino: b[1], dev: b[0] })
+}
+
+pub struct DirEnt {
+    pub name: String,
+    pub dtype: u8,
+}
+
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+/// Visits every entry (except `.` and `..`) in `path` without heap allocation.
+pub fn read_dir_each(path: &[u8], mut f: impl FnMut(&[u8], u8) -> bool) -> Res<()> {
+    let fd = open(path, o::RDONLY | o::DIRECTORY, 0)?;
+    let mut raw = core::mem::MaybeUninit::<[u8; 8192]>::uninit();
+    let buf_ptr = raw.as_mut_ptr() as *mut u8;
+    let res = loop {
+        let n = match unsafe { ck(sc3(nr::GETDENTS64, fd as usize, buf_ptr as usize, 8192)) } {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(e) => break Err(e),
+        };
+        let buf = unsafe { core::slice::from_raw_parts(buf_ptr, n) };
+        let mut off = 0;
+        while off + DIRENT64_OFF_NAME <= n {
+            let reclen = u16::from_ne_bytes([buf[off + DIRENT64_OFF_RECLEN], buf[off + DIRENT64_OFF_RECLEN + 1]]) as usize;
+            if reclen < DIRENT64_OFF_NAME + 1 || off + reclen > n {
+                close_quiet(fd);
+                return Err(Errno::IO);
+            }
+            let name = &buf[off + DIRENT64_OFF_NAME..off + reclen];
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            let name = &name[..end];
+            if name != b"." && name != b".." {
+                if !f(name, buf[off + DIRENT64_OFF_TYPE]) {
+                    close_quiet(fd);
+                    return Ok(());
+                }
+            }
+            off += reclen;
+        }
+    };
+    close_quiet(fd);
+    res
+}
+
+/// Lists a directory in kernel order (callers sort).
+pub fn read_dir(path: &[u8]) -> Res<Vec<DirEnt>> {
+    let fd = open(path, o::RDONLY | o::DIRECTORY, 0)?;
+    let res = read_dir_fd(fd);
+    close_quiet(fd);
+    res
+}
+
+fn read_dir_fd(fd: RawFd) -> Res<Vec<DirEnt>> {
+    let mut out = Vec::new();
+    let mut raw = core::mem::MaybeUninit::<[u8; 8192]>::uninit();
+    let buf_ptr = raw.as_mut_ptr() as *mut u8;
+    loop {
+        let n = unsafe { ck(sc3(nr::GETDENTS64, fd as usize, buf_ptr as usize, 8192))? };
+        if n == 0 {
+            return Ok(out);
+        }
+        let buf = unsafe { core::slice::from_raw_parts(buf_ptr, n) };
+        let mut off = 0;
+        while off + DIRENT64_OFF_NAME <= n {
+            // linux_dirent64: ino(8) off(8) reclen(2) d_type(1) name[]
+            let reclen = u16::from_ne_bytes([buf[off + DIRENT64_OFF_RECLEN], buf[off + DIRENT64_OFF_RECLEN + 1]]) as usize;
+            if reclen < DIRENT64_OFF_NAME + 1 || off + reclen > n {
+                return Err(Errno::IO);
+            }
+            let name = &buf[off + DIRENT64_OFF_NAME..off + reclen];
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            let name = &name[..end];
+            if name == b"." || name == b".." {
+                off += reclen;
+                continue;
+            }
+            out.push(DirEnt { name: String::from_utf8_lossy(name).into_owned(), dtype: buf[off + DIRENT64_OFF_TYPE] });
+            off += reclen;
+        }
+    }
+}
+
+pub fn read_link(path: &[u8]) -> Res<Option<Vec<u8>>> {
+    let mut buf = [0u8; PATH_MAX];
+    let r = with_path(path, |p| unsafe { ck(sc4(nr::READLINKAT, AT_FDCWD as usize, p as usize, buf.as_mut_ptr() as usize, buf.len())) });
+    match r {
+        Ok(n) => Ok(Some(buf[..n].to_vec())),
+        // EINVAL: `path` is not a symlink.
+        Err(Errno::INVAL) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolves a path that may end in a chain of symlinks, returning the final
+/// target path (absolute or relative to the link's directory, not normalized).
+pub fn resolve_link(path: &[u8], max_depth: usize) -> Vec<u8> {
+    let mut cur = path.to_vec();
+    for _ in 0..max_depth {
+        match read_link(&cur) {
+            Ok(Some(target)) => {
+                if target.first() == Some(&b'/') {
+                    cur = target;
+                } else {
+                    let slash = cur.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                    let mut joined = cur[..slash + 1].to_vec();
+                    joined.extend_from_slice(&target);
+                    cur = joined;
+                }
+            }
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+pub fn read_file(path: &[u8], limit: usize) -> Res<Vec<u8>> {
+    let fd = open(path, o::RDONLY, 0)?;
+    let res = read_fd_all(fd, limit);
+    close_quiet(fd);
+    res
+}
+
+pub fn read_fd_all(fd: RawFd, limit: usize) -> Res<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut raw = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+    let ptr = raw.as_mut_ptr() as *mut u8;
+    loop {
+        let n = unsafe { ck(sc3(nr::READ, fd as usize, ptr as usize, 4096))? };
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len() + n > limit {
+            return Err(Errno::INVAL);
+        }
+        out.extend_from_slice(unsafe { core::slice::from_raw_parts(ptr, n) });
+    }
+}
+
+pub fn write_file(path: &[u8], data: &[u8], mode: u32) -> Res<()> {
+    let fd = open(path, o::WRONLY | o::CREAT | o::TRUNC, mode)?;
+    let res = write_all(fd, data);
+    close_quiet(fd);
+    res
+}
+
+pub fn mkdir(path: &[u8], mode: u32) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc3(nr::MKDIRAT, AT_FDCWD as usize, p as usize, mode as usize)) }).map(|_| ())
+}
+
+/// Creates every missing component of a directory path; an existing directory is fine.
+pub fn mkdirs(path: &[u8], mode: u32) -> Res<()> {
+    if path.is_empty() || path[0] != b'/' {
+        return Err(Errno::INVAL);
+    }
+    for i in 1..=path.len() {
+        if i == path.len() || path[i] == b'/' {
+            match mkdir(&path[..i], mode) {
+                Ok(()) => {}
+                Err(Errno::EXIST) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn unlink(path: &[u8]) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc3(nr::UNLINKAT, AT_FDCWD as usize, p as usize, 0)) }).map(|_| ())
+}
+
+pub fn rename(from: &[u8], to: &[u8]) -> Res<()> {
+    with_path(from, |a| {
+        with_path(to, |b| unsafe {
+            ck(sc5(nr::RENAMEAT, AT_FDCWD as usize, a as usize, AT_FDCWD as usize, b as usize, 0))
+        })
+    })
+    .map(|_| ())
+}
+
+pub fn symlink(target: &[u8], linkpath: &[u8]) -> Res<()> {
+    with_path(target, |a| {
+        with_path(linkpath, |l| unsafe {
+            ck(sc3(nr::SYMLINKAT, a as usize, AT_FDCWD as usize, l as usize))
+        })
+    })
+    .map(|_| ())
+}
+
+pub fn rmdir(path: &[u8]) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc3(nr::UNLINKAT, AT_FDCWD as usize, p as usize, 0x200 /* AT_REMOVEDIR */)) }).map(|_| ())
+}
+
+/// Changes a file's permission bits by path. (`fchmod` on a socket
+/// descriptor does not touch the socket's inode; this does.)
+pub fn chmod_path(path: &[u8], mode: u32) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc4(nr::FCHMODAT, AT_FDCWD as usize, p as usize, mode as usize, 0)) }).map(|_| ())
+}
+
+pub fn chdir(path: &[u8]) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc1(nr::CHDIR, p as usize)) }).map(|_| ())
+}
+
+pub fn chmod(fd: RawFd, mode: u32) -> Res<()> {
+    unsafe { ck(sc2(nr::FCHMOD, fd as usize, mode as usize)) }.map(|_| ())
+}
+
+pub fn fcntl(fd: RawFd, cmd: usize) -> Res<usize> {
+    unsafe { ck(sc2(nr::FCNTL, fd as usize, cmd)) }
+}
+
+/// `fcntl(2)` with an integer argument.
+pub fn fcntl_arg(fd: RawFd, cmd: usize, arg: usize) -> Res<usize> {
+    unsafe { ck(sc3(nr::FCNTL, fd as usize, cmd, arg)) }
+}
+
+pub const F_SETFD: usize = 2;
+pub const FD_CLOEXEC: usize = 1;
+
+pub fn set_nonblocking(fd: RawFd, on: bool) -> Res<()> {
+    let mut flags = fcntl(fd, F_GETFL)?;
+    let want = if on { flags | o::NONBLOCK as usize } else { flags & !(o::NONBLOCK as usize) };
+    if want != flags {
+        flags = want;
+        unsafe { ck(sc3(nr::FCNTL, fd as usize, F_SETFL, flags))? };
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------------- memory
+
+pub fn mmap_anon(len: usize) -> Res<usize> {
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
+    unsafe { ck(sc6(nr::MMAP, 0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, usize::MAX, 0)) }
+}
+
+pub fn munmap(addr: usize, len: usize) -> Res<()> {
+    unsafe { ck(sc2(nr::MUNMAP, addr, len)) }.map(|_| ())
+}
+
+// -------------------------------------------------------------------- process
+
+#[inline]
+pub fn getpid() -> i32 {
+    unsafe { sc0(nr::GETPID) as i32 }
+}
+
+#[inline]
+pub fn getppid() -> i32 {
+    unsafe { sc0(nr::GETPPID) as i32 }
+}
+
+#[inline]
+pub fn geteuid() -> u32 {
+    unsafe { sc0(nr::GETEUID) as u32 }
+}
+
+pub fn exit_group(code: i32) -> ! {
+    unsafe { sc1(nr::EXIT_GROUP, code as usize) };
+    unreachable!()
+}
+
+/// Reaps one child without blocking. `Ok(0)` means nothing left to reap right now.
+pub fn wait_any_nohang() -> Res<(i32, i32)> {
+    let mut status: i32 = 0;
+    let r = unsafe { ck(sc4(nr::WAIT4, usize::MAX, &mut status as *mut i32 as usize, WNOHANG | __WALL, 0))? };
+    Ok((r as i32, status))
+}
+
+/// Blocks until `pid` exits; returns its raw wait status.
+pub fn wait_pid(pid: i32) -> Res<(i32, i32)> {
+    let mut status: i32 = 0;
+    let r = unsafe { ck(sc4(nr::WAIT4, pid as usize, &mut status as *mut i32 as usize, __WALL, 0))? };
+    Ok((r as i32, status))
+}
+
+pub fn getpgid(pid: i32) -> Res<i32> {
+    unsafe { ck(sc1(nr::GETPGID, pid as usize)) }.map(|v| v as i32)
+}
+
+/// `execve(argv[0], argv, envp)` over NUL-terminated pointer arrays.
+///
+/// # Safety
+/// `argv` and `envp` must point to NUL-terminated arrays of pointers to
+/// NUL-terminated strings that stay valid for the call.
+pub unsafe fn execve(argv: *const *const u8, envp: *const *const u8) -> Res<()> {
+    let path = unsafe { *argv };
+    ck(sc3(nr::EXECVE, path as usize, argv as usize, envp as usize)).map(|_| ())
+}
+
+pub fn kill(pid: i32, sig: i32) -> Res<()> {
+    unsafe { ck(sc2(nr::KILL, pid as usize, sig as usize)) }.map(|_| ())
+}
+
+/// Signals a whole process group; negative `pgid` also accepts the process-group id 0.
+pub fn kill_group(pgid: i32, sig: i32) -> Res<()> {
+    kill(-pgid, sig)
+}
+
+pub fn setsid() -> Res<i32> {
+    unsafe { ck(sc0(nr::SETSID)) }.map(|v| v as i32)
+}
+
+pub fn setpgid(pid: i32, pgid: i32) -> Res<()> {
+    unsafe { ck(sc2(nr::SETPGID, pid as usize, pgid as usize)) }.map(|_| ())
+}
+
+pub fn getgroups(gids: &mut [u32]) -> Res<usize> {
+    unsafe { ck(sc3(nr::GETGROUPS, gids.len(), gids.as_mut_ptr() as usize, 0)) }
+}
+
+pub fn setgroups(gids: &[u32]) -> Res<()> {
+    unsafe { ck(sc3(nr::SETGROUPS, gids.len(), gids.as_ptr() as usize, 0)) }.map(|_| ())
+}
+
+pub fn setgid(gid: u32) -> Res<()> {
+    unsafe { ck(sc1(nr::SETGID, gid as usize)) }.map(|_| ())
+}
+
+pub fn setuid(uid: u32) -> Res<()> {
+    unsafe { ck(sc1(nr::SETUID, uid as usize)) }.map(|_| ())
+}
+
+pub fn setpriority(nice: i32) -> Res<()> {
+    unsafe { ck(sc3(nr::SETPRIORITY, PRIO_PROCESS, 0, nice as usize)) }.map(|_| ())
+}
+
+pub fn umask(mask: u32) -> u32 {
+    unsafe { sc1(nr::UMASK, mask as usize) as u32 }
+}
+
+pub fn setrlimit(resource: usize, cur: u64, max: u64) -> Res<()> {
+    let lim = RLimit { cur, max };
+    unsafe { ck(sc4(nr::PRLIMIT64, 0, resource, &lim as *const RLimit as usize, 0)) }.map(|_| ())
+}
+
+pub fn prctl(option: i32, arg: usize) -> Res<usize> {
+    unsafe { ck(sc5(nr::PRCTL, option as usize, arg, 0, 0, 0)) }
+}
+
+pub fn sethostname(name: &[u8]) -> Res<()> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(Errno::INVAL);
+    }
+    unsafe { ck(sc2(nr::SETHOSTNAME, name.as_ptr() as usize, name.len())) }.map(|_| ())
+}
+
+/// Replaces the signal mask (kernel `sigset_t` is one `u64` on x86_64) and returns the old one.
+pub fn sigprocmask(how: i32, set: u64) -> Res<u64> {
+    let mut old: u64 = 0;
+    unsafe { ck(sc4(nr::RT_SIGPROCMASK, how as usize, &set as *const u64 as usize, &mut old as *mut u64 as usize, 8))? };
+    Ok(old)
+}
+
+/// A pipe whose read end is non-blocking (for PID 1's event loop) while the
+/// write end blocks normally, so a service never sees EAGAIN on stdout.
+pub fn pipe_for_output() -> Res<[RawFd; 2]> {
+    let mut fds = [0i32; 2];
+    unsafe { ck(sc2(nr::PIPE2, fds.as_mut_ptr() as usize, o::CLOEXEC as usize))? };
+    // A freshly created pipe's read end has only O_RDONLY; setting O_NONBLOCK
+    // directly avoids an extra F_GETFL syscall on every service spawn.
+    if let Err(e) = unsafe { ck(sc3(nr::FCNTL, fds[0] as usize, F_SETFL, o::NONBLOCK as usize)) } {
+        close_quiet(fds[0]);
+        close_quiet(fds[1]);
+        return Err(e);
+    }
+    Ok(fds)
+}
+
+/// Creates a non-blocking, close-on-exec signalfd for the given signal set.
+pub fn signalfd(set: u64) -> Res<RawFd> {
+    unsafe { ck(sc4(nr::SIGNALFD4, usize::MAX, &set as *const u64 as usize, 8, (SFD_NONBLOCK | o::CLOEXEC) as usize)) }
+        .map(|fd| fd as RawFd)
+}
+
+#[inline(always)]
+pub const fn sigbit(sig: i32) -> u64 {
+    1u64 << (sig - 1)
+}
+
+pub fn clock_gettime_ns(clk: i32) -> Res<i64> {
+    let mut ts = Timespec::default();
+    unsafe { ck(sc2(nr::CLOCK_GETTIME, clk as usize, &mut ts as *mut Timespec as usize))? };
+    Ok(ts.sec * 1_000_000_000 + ts.nsec)
+}
+
+pub fn clock_nanosleep(clk: i32, ns: u64) {
+    let req = Timespec { sec: (ns / 1_000_000_000) as i64, nsec: (ns % 1_000_000_000) as i64 };
+    unsafe { sc4(nr::CLOCK_NANOSLEEP, clk as usize, 0, &req as *const Timespec as usize, 0) };
+}
+
+// ----------------------------------------------------------------- spawning
+
+/// Spawns a child sharing VM (`CLONE_VM | CLONE_VFORK | SIGCHLD`) on a
+/// dedicated stack (`stack_top`, 16-byte aligned). `child(ctx)` must never
+/// return (it must call `execve` or `exit_group`).
+///
+/// Using a dedicated child stack makes `vfork` completely immune to compiler
+/// stack-slot reuse while avoiding both page-table copying and error-pipe
+/// syscalls (the child writes any spawn error directly into shared memory).
+///
+/// # Safety
+/// `stack_top` must point to the top of a valid writable stack region large
+/// enough for `child` to run until `execve`/`exit_group`.
+#[inline(never)]
+pub unsafe fn clone_vfork(
+    stack_top: *mut u8,
+    child: unsafe extern "C" fn(*mut core::ffi::c_void) -> !,
+    ctx: *mut core::ffi::c_void,
+) -> Res<i32> {
+    let flags = CLONE_VM | CLONE_VFORK | SIGCHLD as usize;
+    let sp = (stack_top as usize & !15) - 16;
+    *(sp as *mut usize) = ctx as usize;
+    *((sp + 8) as *mut usize) = child as usize;
+    let r: isize;
+    asm!(
+        "syscall",
+        "test rax, rax",
+        "jnz 2f",
+        "pop rdi",
+        "pop rsi",
+        "call rsi",
+        "ud2",
+        "2:",
+        inlateout("rax") nr::CLONE as isize => r,
+        in("rdi") flags,
+        in("rsi") sp,
+        in("rdx") 0usize,
+        in("r10") 0usize,
+        in("r8") 0usize,
+        lateout("rcx") _,
+        lateout("r11") _,
+    );
+    ck(r).map(|p| p as i32)
+}
+
+// --------------------------------------------------------------------- epoll
+
+pub fn epoll_create() -> Res<RawFd> {
+    unsafe { ck(sc1(nr::EPOLL_CREATE1, EPOLL_CLOEXEC as usize)) }.map(|fd| fd as RawFd)
+}
+
+pub fn epoll_ctl(epfd: RawFd, op: i32, fd: RawFd, event: EpollEvent) -> Res<()> {
+    let ev = event;
+    unsafe { ck(sc4(nr::EPOLL_CTL, epfd as usize, op as usize, fd as usize, &ev as *const EpollEvent as usize)) }.map(|_| ())
+}
+
+/// Returns how many events were placed in `events`.
+pub fn epoll_wait(epfd: RawFd, events: &mut [EpollEvent], timeout_ms: i32) -> Res<usize> {
+    unsafe { ck(sc4(nr::EPOLL_WAIT, epfd as usize, events.as_mut_ptr() as usize, events.len(), timeout_ms as usize)) }
+}
+
+// -------------------------------------------------------------------- sockets
+
+pub fn socket(ty: i32) -> Res<RawFd> {
+    unsafe { ck(sc3(nr::SOCKET, AF_UNIX as usize, (ty | SOCK_NONBLOCK | o::CLOEXEC) as usize, 0)) }.map(|fd| fd as RawFd)
+}
+
+pub fn socket_raw(family: i32, ty: i32) -> Res<RawFd> {
+    unsafe { ck(sc3(nr::SOCKET, family as usize, (ty | o::CLOEXEC) as usize, 0)) }.map(|fd| fd as RawFd)
+}
+
+pub fn socketpair(ty: i32) -> Res<[RawFd; 2]> {
+    let mut fds = [0i32; 2];
+    unsafe { ck(sc4(nr::SOCKETPAIR, AF_UNIX as usize, (ty | o::CLOEXEC) as usize, 0, fds.as_mut_ptr() as usize))? };
+    Ok(fds)
+}
+
+pub fn bind(fd: RawFd, sa: &SockAddrUn) -> Res<()> {
+    unsafe { ck(sc3(nr::BIND, fd as usize, sa as *const SockAddrUn as usize, sa.len() as usize)) }.map(|_| ())
+}
+
+pub fn listen(fd: RawFd, backlog: i32) -> Res<()> {
+    unsafe { ck(sc2(nr::LISTEN, fd as usize, backlog as usize)) }.map(|_| ())
+}
+
+pub fn connect(fd: RawFd, sa: &SockAddrUn) -> Res<()> {
+    unsafe { ck(sc3(nr::CONNECT, fd as usize, sa as *const SockAddrUn as usize, sa.len() as usize)) }.map(|_| ())
+}
+
+pub fn accept4(fd: RawFd) -> Res<RawFd> {
+    unsafe { ck(sc4(nr::ACCEPT4, fd as usize, 0, 0, (SOCK_NONBLOCK | o::CLOEXEC) as usize)) }.map(|fd| fd as RawFd)
+}
+
+pub fn send(fd: RawFd, buf: &[u8]) -> Res<usize> {
+    unsafe { ck(sc6(nr::SENDTO, fd as usize, buf.as_ptr() as usize, buf.len(), MSG_NOSIGNAL, 0, 0)) }
+}
+
+pub fn recv(fd: RawFd, buf: &mut [u8]) -> Res<usize> {
+    unsafe { ck(sc6(nr::RECVFROM, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0)) }
+}
+
+pub fn setsockopt_int(fd: RawFd, level: i32, opt: i32, value: i32) -> Res<()> {
+    unsafe { ck(sc5(nr::SETSOCKOPT, fd as usize, level as usize, opt as usize, &value as *const i32 as usize, 4)) }.map(|_| ())
+}
+
+/// How long blocking receives on `fd` wait before failing with EAGAIN.
+pub fn set_recv_timeout(fd: RawFd, ms: u64) -> Res<()> {
+    let tv = Timespec { sec: (ms / 1000) as i64, nsec: ((ms % 1000) * 1_000_000) as i64 };
+    unsafe { ck(sc5(nr::SETSOCKOPT, fd as usize, SOL_SOCKET as usize, SO_RCVTIMEO as usize, &tv as *const Timespec as usize, 16)) }.map(|_| ())
+}
+
+pub fn peer_cred(fd: RawFd) -> Res<Ucred> {
+    let mut cred = Ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len: u32 = SIZEOF_UCRED as u32;
+    unsafe {
+        ck(sc5(nr::GETSOCKOPT, fd as usize, SOL_SOCKET as usize, SO_PEERCRED as usize, &mut cred as *mut Ucred as usize, &mut len as *mut u32 as usize))?;
+    }
+    Ok(cred)
+}
+
+// ----------------------------------------------------------- mounts and power
+
+pub fn mount(src: Option<&[u8]>, target: &[u8], fstype: Option<&[u8]>, flags: usize, data: Option<&[u8]>) -> Res<()> {
+    let opt = |p: Option<&[u8]>, f: &mut dyn FnMut(usize) -> Res<()>| -> Res<()> {
+        match p {
+            Some(b) => with_path(b, |ptr| f(ptr as usize)),
+            None => f(0),
+        }
+    };
+    opt(src, &mut |s| {
+        with_path(target, |t| {
+            opt(fstype, &mut |fs| {
+                opt(data, &mut |d| {
+                    unsafe { ck(sc6(nr::MOUNT, s, t as usize, fs, flags, d, 0)) }.map(|_| ())
+                })
+            })
+        })
+    })
+}
+
+pub fn swapon(path: &[u8], flags: i32) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc2(nr::SWAPON, p as usize, flags as usize)) }).map(|_| ())
+}
+
+pub fn umount2(target: &[u8], flags: i32) -> Res<()> {
+    with_path(target, |p| unsafe { ck(sc2(nr::UMOUNT2, p as usize, flags as usize)) }).map(|_| ())
+}
+
+pub fn sync() {
+    unsafe { sc0(nr::SYNC) };
+}
+
+pub fn syncfs(fd: RawFd) -> Res<()> {
+    unsafe { ck(sc1(nr::SYNCFS, fd as usize)) }.map(|_| ())
+}
+
+pub fn reboot(cmd: usize) -> Res<()> {
+    unsafe { ck(sc4(nr::REBOOT, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, cmd, 0)) }.map(|_| ())
+}
+
+pub fn ioctl_us(fd: RawFd, req: usize, arg: usize) -> Res<usize> {
+    unsafe { ck(sc3(nr::IOCTL, fd as usize, req, arg)) }
+}

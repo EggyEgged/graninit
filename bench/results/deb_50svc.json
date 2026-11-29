@@ -1,0 +1,52 @@
+[
+ {
+  "init": "systemd",
+  "services": 50,
+  "boot_to_ready_ns": "233629386",
+  "first_up_ns": "190540555",
+  "spread_ns": "43088831",
+  "processes": 52,
+  "rss_bytes": 35160064,
+  "pss_bytes": "19605504",
+  "pid1_rss_bytes": 12693504,
+  "idle_cpu_ms_per_s": "0.085",
+  "respawn_ns": "20228553",
+  "status_ns": "n/a",
+  "status_fails": 20,
+  "teardown_ns": "163952017",
+  "root": "debbench",
+  "rep": 0
+ },
+ {
+  "init": "systemd",
+  "services": 50,
+  "boot_to_ready_ns": "240029749",
+  "first_up_ns": "188984858",
+  "spread_ns": "51044891",
+  "processes": 52,
+  "rss_bytes": 34922496,
+  "pss_bytes": "19482624",
+  "pid1_rss_bytes": 12521472,
+  "idle_cpu_ms_per_s": "0.0",
+  "status_ns": "n/a",
+  "teardown_ns": "114042359",
+  "root": "debbench",
+  "rep": 1
+ },
+ {
+  "init": "systemd",
+  "services": 50,
+  "boot_to_ready_ns": "218521992",
+  "first_up_ns": "183300218",
+  "spread_ns": "35221774",
+  "processes": 52,
+  "rss_bytes": 35049472,
+  "pss_bytes": "19544064",
+  "pid1_rss_bytes": 12689408,
+  "idle_cpu_ms_per_s": "0.086",
+  "status_ns": "n/a",
+  "teardown_ns": "113829948",
+  "root": "debbench",
+  "rep": 2
+ }
+]

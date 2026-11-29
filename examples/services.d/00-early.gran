@@ -1,0 +1,20 @@
+# Early boot builtins — executed inline inside PID 1 with zero forks.
+
+[fstab]
+builtin = "fstab"
+rescue = true
+
+[hostname]
+builtin = "hostname"
+after = ["fstab"]
+rescue = true
+
+[sysctl]
+builtin = "sysctl"
+after = ["fstab"]
+rescue = true
+
+[lo]
+builtin = "linkup"
+device = "lo"
+rescue = true

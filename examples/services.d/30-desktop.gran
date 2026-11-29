@@ -1,0 +1,17 @@
+# Networking & desktop examples. Enable what matches your machine.
+
+[NetworkManager]
+exec = ["/usr/bin/NetworkManager", "--no-daemon"]
+needs = ["dbus"]
+after = ["lo", "udev-trigger"]
+
+[dhcpcd]
+exec = ["/usr/bin/dhcpcd", "-B", "-M"]
+after = ["lo", "udev-trigger"]
+boot = false
+
+[sddm]
+exec = ["/usr/bin/sddm"]
+needs = ["dbus", "elogind"]
+after = ["udev-trigger"]
+boot = false

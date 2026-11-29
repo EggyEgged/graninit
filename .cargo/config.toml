@@ -1,0 +1,11 @@
+# graninit is a freestanding Linux program: it is built for the bare-metal
+# x86_64 target so that neither libc nor libstd is linked in. The target's
+# default linker is rust-lld, which takes its own flags (not -Wl,...).
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "link-arg=--build-id=none",
+]

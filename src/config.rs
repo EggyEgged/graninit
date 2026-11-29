@@ -1,0 +1,1046 @@
+//! Configuration: a small TOML subset and the typed model built from it.
+//!
+//! Only what unit files need is supported: `[table]` headers, `key = value`
+//! with strings (basic/literal, single/multi-line), integers, booleans,
+//! arrays and inline tables, plus `#` comments. Unknown keys are rejected so
+//! a typo cannot silently disable a setting.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+// --------------------------------------------------------------- syntax tree
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Array(Vec<Value>),
+    Table(Table),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Table {
+    pub entries: Vec<(String, Value)>,
+}
+
+impl Table {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    pub fn take(&mut self, key: &str) -> Option<Value> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        Some(self.entries.remove(i).1)
+    }
+
+    fn insert(&mut self, key: String, value: Value) -> Result<(), String> {
+        if self.get(&key).is_some() {
+            return Err(format!("duplicate key '{key}'"));
+        }
+        self.entries.push((key, value));
+        Ok(())
+    }
+}
+
+pub type PResult<T> = Result<T, String>;
+
+/// Parses one document. Errors read `line:column: message`.
+pub fn parse(src: &[u8]) -> PResult<Table> {
+    Parser { src, pos: 0 }.document()
+}
+
+struct Parser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+fn is_bare_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+impl<'a> Parser<'a> {
+    fn fail<T>(&self, pos: usize, msg: &str) -> PResult<T> {
+        let mut line = 1;
+        let mut col = 1;
+        for &b in &self.src[..pos.min(self.src.len())] {
+            if b == b'\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        Err(format!("{line}:{col}: {msg}"))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn starts_with(&self, s: &[u8]) -> bool {
+        self.src[self.pos..].starts_with(s)
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn skip_blanks(&mut self) {
+        while matches!(self.peek(), Some(b' ') | Some(b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_comment(&mut self) {
+        if self.peek() == Some(b'#') {
+            while !matches!(self.peek(), None | Some(b'\n')) {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_trivia(&mut self) {
+        loop {
+            self.skip_blanks();
+            match self.peek() {
+                Some(b'\n') => self.pos += 1,
+                Some(b'\r') if self.src.get(self.pos + 1) == Some(&b'\n') => self.pos += 2,
+                Some(b'#') => self.skip_comment(),
+                _ => return,
+            }
+        }
+    }
+
+    /// Blanks, an optional comment, then a newline or end of input.
+    fn end_of_line(&mut self, after: &str) -> PResult<()> {
+        self.skip_blanks();
+        self.skip_comment();
+        match self.peek() {
+            None => Ok(()),
+            Some(b'\n') => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b'\r') if self.src.get(self.pos + 1) == Some(&b'\n') => {
+                self.pos += 2;
+                Ok(())
+            }
+            _ => self.fail(self.pos, &format!("expected end of line after {after}")),
+        }
+    }
+
+    fn document(&mut self) -> PResult<Table> {
+        let mut root = Table::default();
+        let mut section: Option<String> = None;
+        loop {
+            self.skip_trivia();
+            match self.peek() {
+                None => return Ok(root),
+                Some(b'[') => {
+                    let open = self.pos;
+                    self.pos += 1;
+                    if self.peek() == Some(b'[') {
+                        return self.fail(open, "arrays of tables ([[name]]) are not supported");
+                    }
+                    self.skip_blanks();
+                    let name = self.key()?;
+                    self.skip_blanks();
+                    if self.peek() != Some(b']') {
+                        return self.fail(self.pos, "expected ']' after table name");
+                    }
+                    self.pos += 1;
+                    self.end_of_line("table header")?;
+                    if root.get(&name).is_none() {
+                        root.entries.push((name.clone(), Value::Table(Table::default())));
+                    } else if !matches!(root.get(&name), Some(Value::Table(_))) {
+                        return self.fail(open, &format!("'{name}' is defined twice"));
+                    }
+                    section = Some(name);
+                }
+                Some(_) => {
+                    let key = self.key()?;
+                    self.skip_blanks();
+                    if self.peek() != Some(b'=') {
+                        return self.fail(self.pos, &format!("expected '=' after key '{key}'"));
+                    }
+                    self.pos += 1;
+                    self.skip_blanks();
+                    let value = self.value()?;
+                    self.end_of_line("value")?;
+                    let target = match &section {
+                        None => &mut root,
+                        Some(name) => match root.get_mut(name) {
+                            Some(Value::Table(t)) => t,
+                            _ => unreachable!("section was just inserted as a table"),
+                        },
+                    };
+                    if let Err(e) = target.insert(key, value) {
+                        return self.fail(self.pos, &e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn key(&mut self) -> PResult<String> {
+        match self.peek() {
+            Some(b'"') => self.string(),
+            Some(b'\'') => self.string(),
+            Some(b) if is_bare_key_byte(b) => {
+                let start = self.pos;
+                while matches!(self.peek(), Some(b) if is_bare_key_byte(b)) {
+                    self.pos += 1;
+                }
+                let k = core::str::from_utf8(&self.src[start..self.pos]).unwrap().to_string();
+                if self.peek() == Some(b'.') {
+                    return self.fail(self.pos, "dotted keys are not supported");
+                }
+                Ok(k)
+            }
+            _ => self.fail(self.pos, "expected a key"),
+        }
+    }
+
+    fn value(&mut self) -> PResult<Value> {
+        match self.peek() {
+            Some(b'"') | Some(b'\'') => self.string().map(Value::Str),
+            Some(b'[') => {
+                self.pos += 1;
+                self.array()
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.inline_table()
+            }
+            Some(b't') if self.starts_with(b"true") => {
+                self.pos += 4;
+                Ok(Value::Bool(true))
+            }
+            Some(b'f') if self.starts_with(b"false") => {
+                self.pos += 5;
+                Ok(Value::Bool(false))
+            }
+            Some(b) if b.is_ascii_digit() || b == b'+' || b == b'-' => self.number().map(Value::Int),
+            _ => self.fail(self.pos, "expected a value"),
+        }
+    }
+
+    fn array(&mut self) -> PResult<Value> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_trivia();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(Value::Array(items));
+            }
+            items.push(self.value()?);
+            self.skip_trivia();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Value::Array(items));
+                }
+                None => return self.fail(self.pos, "unterminated array"),
+                _ => return self.fail(self.pos, "expected ',' or ']' in array"),
+            }
+        }
+    }
+
+    fn inline_table(&mut self) -> PResult<Value> {
+        let mut table = Table::default();
+        self.skip_blanks();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Value::Table(table));
+        }
+        loop {
+            self.skip_blanks();
+            let key = self.key()?;
+            self.skip_blanks();
+            if self.peek() != Some(b'=') {
+                return self.fail(self.pos, "expected '=' in inline table");
+            }
+            self.pos += 1;
+            self.skip_blanks();
+            let value = self.value()?;
+            if let Err(e) = table.insert(key, value) {
+                return self.fail(self.pos, &e);
+            }
+            self.skip_blanks();
+            match self.bump() {
+                Some(b',') => {}
+                Some(b'}') => return Ok(Value::Table(table)),
+                _ => return self.fail(self.pos, "expected ',' or '}' in inline table"),
+            }
+        }
+    }
+
+    fn number(&mut self) -> PResult<i64> {
+        let start = self.pos;
+        let negative = self.peek() == Some(b'-');
+        if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b) if b.is_ascii_digit() || b == b'_') {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return self.fail(start, "expected a digit");
+        }
+        let mut v: i64 = 0;
+        for &b in &self.src[digits_start..self.pos] {
+            if b == b'_' {
+                continue;
+            }
+            let Some(next) = v.checked_mul(10).and_then(|v| {
+                if negative { v.checked_sub((b - b'0') as i64) } else { v.checked_add((b - b'0') as i64) }
+            }) else {
+                return self.fail(start, "integer out of range");
+            };
+            v = next;
+        }
+        Ok(v)
+    }
+
+    /// Basic or literal string, each in single-line or triple-quoted form.
+    fn string(&mut self) -> PResult<String> {
+        let quote = self.bump().unwrap();
+        let multi = self.starts_with(&[quote, quote]);
+        if multi {
+            self.pos += 2;
+            // A newline directly after the opening delimiter is trimmed.
+            if self.peek() == Some(b'\r') && self.src.get(self.pos + 1) == Some(&b'\n') {
+                self.pos += 2;
+            } else if self.peek() == Some(b'\n') {
+                self.pos += 1;
+            }
+        }
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            if self.pos >= self.src.len() {
+                return self.fail(self.pos, "unterminated string");
+            }
+            if multi && self.starts_with(&[quote, quote, quote]) {
+                self.pos += 3;
+                return decode(out, self, self.pos);
+            }
+            let b = self.bump().unwrap();
+            if b == quote {
+                if multi {
+                    out.push(b);
+                    continue;
+                }
+                return decode(out, self, self.pos);
+            }
+            if !multi && b == b'\n' {
+                return self.fail(self.pos - 1, "newline in single-line string (use \"\"\" \"\"\")");
+            }
+            if quote == b'"' && b == b'\\' {
+                let esc = self.pos;
+                match self.bump() {
+                    Some(b'b') => out.push(0x08),
+                    Some(b't') => out.push(b'\t'),
+                    Some(b'n') => out.push(b'\n'),
+                    Some(b'f') => out.push(0x0c),
+                    Some(b'r') => out.push(b'\r'),
+                    Some(b'"') => out.push(b'"'),
+                    Some(b'\\') => out.push(b'\\'),
+                    Some(b'u') => self.unicode(&mut out, 4, esc)?,
+                    Some(b'U') => self.unicode(&mut out, 8, esc)?,
+                    Some(c) if multi && (c == b' ' || c == b'\t' || c == b'\n' || c == b'\r') => {
+                        // Line-ending backslash: swallow the following whitespace.
+                        self.pos -= 1;
+                        self.skip_trivia();
+                    }
+                    _ => return self.fail(esc, "invalid escape sequence"),
+                }
+            } else {
+                out.push(b);
+            }
+        }
+    }
+
+    fn unicode(&mut self, out: &mut Vec<u8>, digits: usize, esc: usize) -> PResult<()> {
+        let mut cp: u32 = 0;
+        for _ in 0..digits {
+            let Some(b) = self.bump() else { return self.fail(esc, "invalid unicode escape") };
+            let Some(d) = (b as char).to_digit(16) else { return self.fail(esc, "invalid unicode escape") };
+            cp = cp * 16 + d;
+        }
+        match char::from_u32(cp) {
+            Some(c) => {
+                let mut tmp = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+                Ok(())
+            }
+            None => self.fail(esc, "invalid unicode escape"),
+        }
+    }
+}
+
+fn decode(out: Vec<u8>, p: &Parser, at: usize) -> PResult<String> {
+    String::from_utf8(out).map_err(|_| format!("{}:{}: string is not valid UTF-8", 1 + p.src[..at.min(p.src.len())].iter().filter(|&&b| b == b'\n').count(), 1))
+}
+
+// ---------------------------------------------------------------- typed model
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// A supervised process that is restarted when it exits.
+    Daemon,
+    /// Runs once; success is exit status 0.
+    Oneshot,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Restart {
+    Always,
+    OnFailure,
+    Never,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ready {
+    /// Active as soon as the process is running.
+    Spawn,
+    /// Active once the process reports readiness on its notification socket.
+    Notify,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Output {
+    /// `/var/log/graninit/<name>.log`, timestamped.
+    Log,
+    /// Straight to the console.
+    Console,
+    /// Discarded.
+    Null,
+    /// Wherever PID 1's own standard output goes.
+    Inherit,
+}
+
+/// Work done by PID 1 itself instead of a child process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    /// Set the hostname from `/etc/hostname`.
+    Hostname,
+    /// Apply `/etc/sysctl.d/*.conf` and `/etc/sysctl.conf`.
+    Sysctl,
+    /// Bring a network interface up.
+    LinkUp(String),
+    /// Remount `/` read-write (when booted with kernel `ro`).
+    RemountRw,
+    /// Remount `/` rw, mount local `/etc/fstab` filesystems, and enable swap.
+    Fstab,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnitCfg {
+    pub name: String,
+    /// File the unit was defined in, for diagnostics.
+    pub file: String,
+    pub kind: Kind,
+    pub exec: Vec<String>,
+    pub exec_stop: Option<Vec<String>>,
+    pub builtin: Option<Builtin>,
+    pub env: Vec<(String, String)>,
+    pub chdir: Option<String>,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub needs: Vec<String>,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+    /// Targets of `before` that no unit defines (filled in by the loader).
+    pub unknown_before: Vec<String>,
+    pub restart: Restart,
+    pub restart_delay_ms: u32,
+    /// An exit sooner than this after starting counts as a quick failure.
+    pub settle_ms: u32,
+    /// Quick failures tolerated before backoff kicks in.
+    pub burst: u32,
+    pub backoff_ms: u32,
+    pub max_backoff_ms: u32,
+    pub stop_signal: i32,
+    pub stop_timeout_ms: u32,
+    pub ready: Ready,
+    pub ready_timeout_ms: u32,
+    pub output: Output,
+    /// TTY the process gets as its controlling terminal and standard I/O.
+    pub tty: Option<String>,
+    pub oom_score_adj: Option<i32>,
+    pub nice: Option<i32>,
+    pub umask: Option<u32>,
+    /// `(RLIMIT_*, limit)` pairs applied before `execve`.
+    pub rlimits: Vec<(usize, u64)>,
+    /// Started at boot (false: only on request).
+    pub boot: bool,
+    /// Also started in rescue mode.
+    pub rescue: bool,
+}
+
+impl UnitCfg {
+    pub fn new(name: &str, file: &str) -> Self {
+        UnitCfg {
+            name: name.to_string(),
+            file: file.to_string(),
+            kind: Kind::Daemon,
+            exec: Vec::new(),
+            exec_stop: None,
+            builtin: None,
+            env: Vec::new(),
+            chdir: None,
+            user: None,
+            group: None,
+            needs: Vec::new(),
+            after: Vec::new(),
+            before: Vec::new(),
+            unknown_before: Vec::new(),
+            restart: Restart::Always,
+            restart_delay_ms: 0,
+            settle_ms: 1_000,
+            burst: 2,
+            backoff_ms: 50,
+            max_backoff_ms: 1_000,
+            stop_signal: crate::sys::SIGTERM,
+            stop_timeout_ms: 5_000,
+            ready: Ready::Spawn,
+            ready_timeout_ms: 10_000,
+            output: Output::Log,
+            tty: None,
+            oom_score_adj: None,
+            nice: None,
+            umask: None,
+            rlimits: Vec::new(),
+            boot: true,
+            rescue: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CtrlAltDel {
+    Reboot,
+    Poweroff,
+    Ignore,
+}
+
+#[derive(Clone, Debug)]
+pub struct GettyCfg {
+    /// Virtual consoles, e.g. `tty1`.
+    pub ttys: Vec<String>,
+    /// Serial specs: `ttyS0`, `ttyS0,115200`, `ttyS0,115200,vt100`.
+    pub serial: Vec<String>,
+    /// Command template; `%d` device path, `%n` device name, `%b` baud, `%T` term.
+    pub command: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalCfg {
+    pub log_dir: String,
+    pub log_max_bytes: u64,
+    pub ctrl_alt_del: CtrlAltDel,
+    pub shutdown_timeout_ms: u32,
+    pub final_timeout_ms: u32,
+    pub hook_timeout_ms: u32,
+    pub quiet: bool,
+    /// Log every spawn, exit, timer and shutdown step to graninit.log.
+    pub debug: bool,
+    pub cgroup2: bool,
+    pub mounts: bool,
+    pub services_dirs: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub getty: GettyCfg,
+}
+
+impl Default for GlobalCfg {
+    fn default() -> Self {
+        GlobalCfg {
+            log_dir: "/var/log/graninit".to_string(),
+            log_max_bytes: 8 << 20,
+            ctrl_alt_del: CtrlAltDel::Reboot,
+            shutdown_timeout_ms: 5_000,
+            final_timeout_ms: 1_000,
+            hook_timeout_ms: 15_000,
+            quiet: false,
+            debug: false,
+            cgroup2: true,
+            mounts: true,
+            services_dirs: vec!["/etc/graninit/services.d".to_string()],
+            env: Vec::new(),
+            getty: GettyCfg { ttys: (1..=6).map(|i| format!("tty{i}")).collect(), serial: Vec::new(), command: Vec::new() },
+        }
+    }
+}
+
+// ------------------------------------------------------------- extraction
+
+type CfgResult<T> = Result<T, String>;
+
+fn want_str<'a>(key: &str, v: &'a Value, where_: &str) -> CfgResult<&'a str> {
+    match v {
+        Value::Str(s) => Ok(s.as_str()),
+        _ => Err(format!("{where_}: '{key}' must be a string")),
+    }
+}
+
+fn want_ms(key: &str, v: &Value, where_: &str) -> CfgResult<u32> {
+    match v {
+        Value::Int(i) if (0..=86_400_000).contains(i) => Ok(*i as u32),
+        _ => Err(format!("{where_}: '{key}' must be an integer number of milliseconds (0..=86400000)")),
+    }
+}
+
+fn want_bool(key: &str, v: &Value, where_: &str) -> CfgResult<bool> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        _ => Err(format!("{where_}: '{key}' must be true or false")),
+    }
+}
+
+/// A string or an array of strings.
+fn want_names(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
+    let one = |x: &Value| match x {
+        Value::Str(s) => Ok(s.clone()),
+        _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
+    };
+    match v {
+        Value::Str(_) => Ok(vec![one(v)?]),
+        Value::Array(items) => items.iter().map(one).collect(),
+        _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
+    }
+}
+
+fn want_str_array(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
+    match v {
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|x| want_str(key, x, where_).map(|s| s.to_string()))
+            .collect(),
+        _ => Err(format!("{where_}: '{key}' must be a non-empty array of strings")),
+    }
+}
+
+fn want_rlimit(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
+    match v {
+        Value::Int(i) if *i >= 0 => Ok(*i as u64),
+        Value::Str(s) if s == "unlimited" || s == "infinity" => Ok(crate::sys::RLIM_INFINITY),
+        _ => Err(format!("{where_}: '{key}' must be a non-negative integer or \"unlimited\"")),
+    }
+}
+
+fn want_umask(v: &Value, where_: &str) -> CfgResult<u32> {
+    let s = want_str("umask", v, where_)?;
+    if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err(format!("{where_}: 'umask' must be an octal mode string like \"0022\""));
+    }
+    let mut mask = 0u32;
+    for b in s.bytes() {
+        mask = (mask << 3) | (b - b'0') as u32;
+    }
+    Ok(mask & 0o777)
+}
+
+fn want_env(v: &Value, where_: &str) -> CfgResult<Vec<(String, String)>> {
+    match v {
+        Value::Table(t) => t
+            .entries
+            .iter()
+            .map(|(k, x)| Ok((k.clone(), want_str(k, x, where_)?.to_string())))
+            .collect(),
+        _ => Err(format!("{where_}: 'env' must be an inline table of strings")),
+    }
+}
+
+/// `HUP` or `1` to signal number, for the signals an admin may reasonably send.
+pub fn signal_from_name(s: &str) -> Option<i32> {
+    Some(match s {
+        "HUP" | "1" => 1,
+        "INT" | "2" => 2,
+        "QUIT" | "3" => 3,
+        "KILL" | "9" => 9,
+        "USR1" | "10" => 10,
+        "USR2" | "12" => 12,
+        "TERM" | "15" => 15,
+        _ => return None,
+    })
+}
+
+/// Valid unit names: short and free of separators, so they are safe as file
+/// names and as whitespace-separated arguments on the control socket.
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'-' | b'+'))
+        && !name.starts_with('.')
+}
+
+impl GlobalCfg {
+    pub fn from_table(root: Table, file: &str) -> CfgResult<GlobalCfg> {
+        let mut cfg = GlobalCfg::default();
+        let mut root = root;
+        for (section, value) in core::mem::take(&mut root.entries) {
+            let where_ = || format!("{file}:[{section}]");
+            let Value::Table(mut t) = value else {
+                return Err(format!("{file}: top-level keys are not allowed; put settings in [graninit] and units in services.d"));
+            };
+            match section.as_str() {
+                "graninit" => {
+                    while let Some((key, v)) = t.entries.pop() {
+                        let w = where_();
+                        match key.as_str() {
+                            "log_dir" => cfg.log_dir = want_str(&key, &v, &w)?.to_string(),
+                            "log_max_bytes" => match v {
+                                Value::Int(i) if (4096..=1 << 40).contains(&i) => cfg.log_max_bytes = i as u64,
+                                _ => return Err(format!("{w}: 'log_max_bytes' must be an integer number of bytes")),
+                            },
+                            "ctrl_alt_del" => {
+                                cfg.ctrl_alt_del = match want_str(&key, &v, &w)? {
+                                    "reboot" => CtrlAltDel::Reboot,
+                                    "poweroff" => CtrlAltDel::Poweroff,
+                                    "ignore" => CtrlAltDel::Ignore,
+                                    _ => return Err(format!("{w}: 'ctrl_alt_del' must be reboot, poweroff or ignore")),
+                                }
+                            }
+                            "shutdown_timeout_ms" => cfg.shutdown_timeout_ms = want_ms(&key, &v, &w)?,
+                            "final_timeout_ms" => cfg.final_timeout_ms = want_ms(&key, &v, &w)?,
+                            "hook_timeout_ms" => cfg.hook_timeout_ms = want_ms(&key, &v, &w)?,
+                            "quiet" => cfg.quiet = want_bool(&key, &v, &w)?,
+                            "debug" => cfg.debug = want_bool(&key, &v, &w)?,
+                            "cgroup2" => cfg.cgroup2 = want_bool(&key, &v, &w)?,
+                            "mounts" => cfg.mounts = want_bool(&key, &v, &w)?,
+                            "services_dir" => cfg.services_dirs = want_names(&key, &v, &w)?,
+                            _ => return Err(format!("{w}: unknown key '{key}'")),
+                        }
+                    }
+                }
+                "getty" => {
+                    while let Some((key, v)) = t.entries.pop() {
+                        let w = where_();
+                        match key.as_str() {
+                            "ttys" => cfg.getty.ttys = want_names(&key, &v, &w)?,
+                            "serial" => cfg.getty.serial = want_names(&key, &v, &w)?,
+                            "command" => cfg.getty.command = want_str_array(&key, &v, &w)?,
+                            _ => return Err(format!("{w}: unknown key '{key}'")),
+                        }
+                    }
+                }
+                "env" => cfg.env = want_env(&Value::Table(t), file)?,
+                _ => return Err(format!("{file}: unknown section [{section}]; units belong in services.d/*.gran")),
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+impl UnitCfg {
+    /// Validates one unit's table. Unknown keys are errors so that a typo
+    /// cannot silently leave a setting at its default.
+    pub fn from_table(name: &str, t: Table, file: &str) -> CfgResult<UnitCfg> {
+        if !is_valid_name(name) {
+            return Err(format!("{file}: invalid unit name '{name}'"));
+        }
+        let mut u = UnitCfg::new(name, file);
+        let mut t = t;
+        // Keys are processed in reverse order of appearance, so related keys
+        // are collected first and combined afterwards.
+        let mut device: Option<String> = None;
+        while let Some((key, v)) = t.entries.pop() {
+            let w = || format!("{file}:[{name}]");
+            match key.as_str() {
+                "type" => {
+                    u.kind = match want_str(&key, &v, &w())? {
+                        "daemon" => Kind::Daemon,
+                        "oneshot" => Kind::Oneshot,
+                        _ => return Err(format!("{}: 'type' must be daemon or oneshot", w())),
+                    }
+                }
+                "exec" => u.exec = want_str_array(&key, &v, &w())?,
+                "exec_stop" => u.exec_stop = Some(want_str_array(&key, &v, &w())?),
+                "builtin" => {
+                    u.builtin = Some(match want_str(&key, &v, &w())? {
+                        "hostname" => Builtin::Hostname,
+                        "sysctl" => Builtin::Sysctl,
+                        "linkup" => Builtin::LinkUp(String::new()),
+                        "remount-rw" => Builtin::RemountRw,
+                        "fstab" => Builtin::Fstab,
+                        other => return Err(format!("{}: unknown builtin '{other}'", w())),
+                    })
+                }
+                "device" => device = Some(want_str(&key, &v, &w())?.to_string()),
+                "env" => u.env = want_env(&v, &w())?,
+                "chdir" => u.chdir = Some(want_str(&key, &v, &w())?.to_string()),
+                "user" => u.user = Some(want_str(&key, &v, &w())?.to_string()),
+                "group" => u.group = Some(want_str(&key, &v, &w())?.to_string()),
+                "needs" => u.needs = want_names(&key, &v, &w())?,
+                "after" => u.after = want_names(&key, &v, &w())?,
+                "before" => u.before = want_names(&key, &v, &w())?,
+                "restart" => {
+                    u.restart = match want_str(&key, &v, &w())? {
+                        "always" => Restart::Always,
+                        "on-failure" => Restart::OnFailure,
+                        "never" => Restart::Never,
+                        _ => return Err(format!("{}: 'restart' must be always, on-failure or never", w())),
+                    }
+                }
+                "restart_delay_ms" => u.restart_delay_ms = want_ms(&key, &v, &w())?,
+                "settle_ms" => u.settle_ms = want_ms(&key, &v, &w())?,
+                "burst" => match v {
+                    Value::Int(i) if (0..=100).contains(&i) => u.burst = i as u32,
+                    _ => return Err(format!("{}: 'burst' must be an integer 0..=100", w())),
+                },
+                "backoff_ms" => u.backoff_ms = want_ms(&key, &v, &w())?,
+                "max_backoff_ms" => u.max_backoff_ms = want_ms(&key, &v, &w())?,
+                "stop_signal" => {
+                    // KILL is what the supervisor escalates to after the
+                    // timeout, so it is not a valid stop signal itself.
+                    let s = want_str(&key, &v, &w())?;
+                    u.stop_signal = match s {
+                        "KILL" | "9" => {
+                            return Err(format!("{}: 'stop_signal' must not be KILL: the supervisor sends SIGKILL after stop_timeout_ms", w()))
+                        }
+                        _ => signal_from_name(s).ok_or_else(|| format!("{}: 'stop_signal' must be one of HUP, INT, QUIT, USR1, USR2, TERM", w()))?,
+                    };
+                }
+                "stop_timeout_ms" => u.stop_timeout_ms = want_ms(&key, &v, &w())?,
+                "ready" => {
+                    u.ready = match want_str(&key, &v, &w())? {
+                        "spawn" => Ready::Spawn,
+                        "notify" => Ready::Notify,
+                        _ => return Err(format!("{}: 'ready' must be spawn or notify", w())),
+                    }
+                }
+                "ready_timeout_ms" => u.ready_timeout_ms = want_ms(&key, &v, &w())?,
+                "output" => {
+                    u.output = match want_str(&key, &v, &w())? {
+                        "log" => Output::Log,
+                        "console" => Output::Console,
+                        "null" => Output::Null,
+                        "inherit" => Output::Inherit,
+                        _ => return Err(format!("{}: 'output' must be log, console, null or inherit", w())),
+                    }
+                }
+                "tty" => u.tty = Some(want_str(&key, &v, &w())?.to_string()),
+                "oom_score_adj" => match v {
+                    Value::Int(i) if (-1000..=1000).contains(&i) => u.oom_score_adj = Some(i as i32),
+                    _ => return Err(format!("{}: 'oom_score_adj' must be an integer -1000..=1000", w())),
+                },
+                "nice" => match v {
+                    Value::Int(i) if (-20..=19).contains(&i) => u.nice = Some(i as i32),
+                    _ => return Err(format!("{}: 'nice' must be an integer -20..=19", w())),
+                },
+                "umask" => u.umask = Some(want_umask(&v, &w())?),
+                "limit_nofile" => u.rlimits.push((crate::sys::RLIMIT_NOFILE, want_rlimit(&key, &v, &w())?)),
+                "limit_nproc" => u.rlimits.push((crate::sys::RLIMIT_NPROC, want_rlimit(&key, &v, &w())?)),
+                "limit_memlock" => u.rlimits.push((crate::sys::RLIMIT_MEMLOCK, want_rlimit(&key, &v, &w())?)),
+                "limit_core" => u.rlimits.push((crate::sys::RLIMIT_CORE, want_rlimit(&key, &v, &w())?)),
+                "limit_as" => u.rlimits.push((crate::sys::RLIMIT_AS, want_rlimit(&key, &v, &w())?)),
+                "boot" => u.boot = want_bool(&key, &v, &w())?,
+                "rescue" => u.rescue = want_bool(&key, &v, &w())?,
+                _ => return Err(format!("{}: unknown key '{key}'", w())),
+            }
+        }
+        let w = || format!("{file}:[{name}]");
+
+        if u.builtin == Some(Builtin::LinkUp(String::new())) {
+            match device {
+                Some(d) => u.builtin = Some(Builtin::LinkUp(d)),
+                None => return Err(format!("{}: builtin \"linkup\" needs device = \"...\"", w())),
+            }
+        }
+
+        match (&u.builtin, u.tty.is_none(), u.exec.is_empty()) {
+            // Built-ins run inside PID 1: no process to supervise.
+            (Some(_), true, true) => u.kind = Kind::Oneshot,
+            (Some(_), ..) => return Err(format!("{}: 'builtin' cannot be combined with exec or tty", w())),
+            // A bare `tty` gets a getty; the supervisor fills in the command.
+            (None, false, true) => {}
+            (None, _, true) => return Err(format!("{}: needs 'exec', 'builtin' or 'tty'", w())),
+            (None, _, false) => {}
+        }
+        if u.max_backoff_ms < u.backoff_ms {
+            u.max_backoff_ms = u.backoff_ms;
+        }
+        if u.user.is_some() && u.tty.is_some() {
+            return Err(format!("{}: 'user' is not supported for tty units", w()));
+        }
+        Ok(u)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_unit_file() {
+        let src = br#"
+# a comment
+[sshd]
+exec = [ "/usr/bin/sshd",      # trailing comment
+         "-D",
+]
+after = "net"
+needs = [ "a", "b" ]
+env = { OPTS = "-o UseDNS=no", HOME = "/nonexistent \u00e9" }
+stop_signal = 'HUP'
+restart = "on-failure"
+ready = "notify"
+"#;
+        let doc = parse(src).unwrap();
+        assert_eq!(doc.entries.len(), 1);
+        let t = match &doc.entries[0].1 {
+            Value::Table(t) => t,
+            _ => panic!(),
+        };
+        assert_eq!(t.get("after"), Some(&Value::Str("net".to_string())));
+        assert_eq!(t.get("stop_signal"), Some(&Value::Str("HUP".to_string())));
+        let Value::Table(env) = t.get("env").unwrap() else { panic!() };
+        assert_eq!(env.get("HOME"), Some(&Value::Str("/nonexistent é".to_string())));
+        let u = UnitCfg::from_table("sshd", t.clone(), "x.gran").unwrap();
+        assert_eq!(u.exec, vec!["/usr/bin/sshd", "-D"]);
+        assert_eq!(u.needs, vec!["a", "b"]);
+        assert_eq!(u.restart, Restart::OnFailure);
+        assert_eq!(u.ready, Ready::Notify);
+        assert_eq!(u.stop_signal, 1);
+    }
+
+    #[test]
+    fn multiline_and_escapes() {
+        let doc = parse(br#"[a]
+script = """
+#!/bin/sh
+echo "hi"
+"""
+raw = 'C:\path'
+lit = '''it's fine'''
+bad = "tab\there"
+"#)
+        .unwrap();
+        let Value::Table(t) = &doc.entries[0].1 else { panic!() };
+        assert_eq!(t.get("script"), Some(&Value::Str("#!/bin/sh\necho \"hi\"\n".to_string())));
+        assert_eq!(t.get("raw"), Some(&Value::Str("C:\\path".to_string())));
+        assert_eq!(t.get("lit"), Some(&Value::Str("it's fine".to_string())));
+        assert_eq!(t.get("bad"), Some(&Value::Str("tab\there".to_string())));
+    }
+
+    #[test]
+    fn rejects_malformed_input() {
+        for (src, needle) in [
+            (&b"[a]\nx = "[..], "expected a value"),
+            (b"[a\nx = 1", "expected ']'"),
+            (b"[a]\nx = 1\nx = 2", "duplicate key"),
+            (b"[a]\nx 1", "expected '='"),
+            (b"[a]\nx = [1,", "expected a value"),
+            (b"[a]\nx = \"unterminated", "unterminated string"),
+            (b"[a]\nx = 9223372036854775808", "out of range"),
+            (b"[a]\nx = 1 y = 2", "expected end of line"),
+            (b"[a]\nx = \"a\nb\"", "newline in single-line string"),
+            (b"[[a]]", "not supported"),
+            (b"[a]\nx.y = 1", "dotted keys"),
+        ] {
+            let err = parse(src).unwrap_err();
+            assert!(err.contains(needle), "{src:?}: got {err}");
+            assert!(err.split(':').next().unwrap().parse::<usize>().is_ok(), "error has a line number: {err}");
+        }
+    }
+
+    #[test]
+    fn unit_validation() {
+        let bad = |src: &[u8]| {
+            let doc = parse(src).unwrap();
+            UnitCfg::from_table("u", match &doc.entries[0].1 {
+                Value::Table(t) => t.clone(),
+                _ => panic!(),
+            }, "f")
+            .unwrap_err()
+        };
+        assert!(bad(b"[u]\nexec = [\"x\"]\nexec2 = 1").contains("unknown key 'exec2'"));
+        assert!(bad(b"[u]\nenv = 1").contains("must be an inline table"));
+        assert!(bad(b"[u]\ntype = \"banner\"").contains("'type' must be"));
+        assert!(bad(b"[u]\nstop_timeout_ms = -1").contains("must be an integer number"));
+        assert!(bad(b"[u]\nstop_timeout_ms = 99999999999").contains("must be an integer number"));
+        assert!(bad(b"[u]\nrestart = \"sometimes\"").contains("'restart' must be"));
+        assert!(bad(b"[u]\nready = \"maybe\"").contains("'ready' must be"));
+        assert!(bad(b"[u]\noutput = \"file\"").contains("'output' must be"));
+        assert!(bad(b"[u]\nnice = 40").contains("'nice' must be"));
+        assert!(bad(b"[u]\nice = 40").contains("unknown key 'ice'"));
+        assert!(bad(b"[u]\nbuiltin = \"linkup\"").contains("needs device"));
+        assert!(bad(b"[u]").contains("needs 'exec'"));
+        // KILL is the escalation the supervisor itself performs.
+        assert!(bad(b"[u]\nexec = [\"/bin/true\"]\nstop_signal = \"KILL\"").contains("'stop_signal' must not be KILL"));
+        let doc = parse(b"[u]\nexec = [\"/bin/true\"]\nstop_signal = \"HUP\"\numask = \"0027\"\nlimit_nofile = 65536\nlimit_memlock = \"unlimited\"\n").unwrap();
+        let u = UnitCfg::from_table("u", match &doc.entries[0].1 {
+            Value::Table(t) => t.clone(),
+            _ => panic!(),
+        }, "f")
+        .unwrap();
+        assert_eq!(u.stop_signal, crate::sys::SIGHUP);
+        assert_eq!(u.umask, Some(0o027));
+        assert!(u.rlimits.contains(&(crate::sys::RLIMIT_NOFILE, 65536)));
+        assert!(u.rlimits.contains(&(crate::sys::RLIMIT_MEMLOCK, crate::sys::RLIM_INFINITY)));
+        assert!(bad(b"[u]\nexec = [\"x\"]\numask = \"0899\"").contains("'umask' must be"));
+        assert!(bad(b"[u]\nexec = [\"x\"]\nlimit_nofile = -5").contains("'limit_nofile' must be"));
+        let doc = parse(b"[fs]\nbuiltin = \"fstab\"\n").unwrap();
+        let fs = UnitCfg::from_table("fs", match &doc.entries[0].1 {
+            Value::Table(t) => t.clone(),
+            _ => panic!(),
+        }, "f").unwrap();
+        assert_eq!(fs.builtin, Some(Builtin::Fstab));
+        assert_eq!(fs.kind, Kind::Oneshot);
+    }
+
+    #[test]
+    fn empty_lists_and_sections_in_any_order() {
+        // The shape of a real graninit.conf, including empty arrays.
+        let text = b"\n[graninit]\nlog_dir = \"/var/log/graninit\"\ndebug = true\n[getty]\nttys = []\nserial = []\n";
+        let doc = parse(text).unwrap();
+        let g = GlobalCfg::from_table(doc, "c").unwrap();
+        assert!(g.getty.ttys.is_empty(), "ttys: {:?}", g.getty.ttys);
+        assert!(g.getty.serial.is_empty());
+        assert!(g.debug);
+        assert_eq!(g.log_dir, "/var/log/graninit");
+        // Sections in the other order must give the same result.
+        let doc = parse(b"[getty]\nttys = []\nserial = []\n[graninit]\nlog_dir = \"/x\"\n").unwrap();
+        let g = GlobalCfg::from_table(doc, "c").unwrap();
+        assert!(g.getty.ttys.is_empty());
+        assert_eq!(g.log_dir, "/x");
+    }
+
+    #[test]
+    fn global_config() {
+        let doc = parse(
+            br#"[graninit]
+quiet = true
+shutdown_timeout_ms = 1500
+[getty]
+ttys = []
+serial = ["ttyS0,115200"]
+[env]
+LANG = "en_US.UTF-8"
+"#,
+        )
+        .unwrap();
+        let g = GlobalCfg::from_table(doc, "graninit.conf").unwrap();
+        assert!(g.quiet);
+        assert_eq!(g.shutdown_timeout_ms, 1500);
+        assert!(g.getty.ttys.is_empty());
+        assert_eq!(g.getty.serial, vec!["ttyS0,115200"]);
+        assert_eq!(g.env, vec![("LANG".to_string(), "en_US.UTF-8".to_string())]);
+
+        let doc = parse(b"[granit]\nquiet = true\n").unwrap();
+        assert!(GlobalCfg::from_table(doc, "c").unwrap_err().contains("unknown section"));
+        let doc = parse(b"quiet = true\n").unwrap();
+        assert!(GlobalCfg::from_table(doc, "c").unwrap_err().contains("top-level keys"));
+    }
+}

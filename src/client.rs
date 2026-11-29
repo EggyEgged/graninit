@@ -1,0 +1,350 @@
+//! The command-line client: `graninit <verb>` whenever it is not PID 1.
+//!
+//! Also answers to `poweroff`, `reboot`, `halt` and `kexec` when installed
+//! under those names. Everything here is short-lived, so it allocates freely.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::fmt::Out;
+use crate::manager::VERSION;
+use crate::sys::{self, SockAddrUn};
+use crate::time;
+
+const PATH: &[u8] = b"/run/graninit/control";
+const PACKET: usize = 60 << 10;
+
+const USAGE: &str = "\
+graninit - control the graninit service manager
+
+usage: graninit COMMAND
+  status [NAME...]      show units and their state (default command)
+  start NAME...         start units (and stopped needs dependencies)
+  stop NAME...          stop units
+  restart NAME...       restart units
+  reload NAME...        send SIGHUP to running units
+  signal NAME SIG       send a signal
+  daemon-reload         reload config and unit files without stopping services
+  analyze               show boot timing breakdown per unit
+  deps [NAME...]        show unit dependency edges
+  logs NAME [-n N]      show recent log lines for a unit (or 'graninit')
+  poweroff | reboot | halt | kexec
+  reopen-logs           close log files (for log rotation)
+  stats                 internal counters
+  check                 validate the configuration without contacting PID 1
+  selftest              exercise the kernel interfaces graninit relies on
+  version | help
+
+Options:
+  --tsv   print replies verbatim (tab separated values) instead of a table
+";
+
+fn print(fd: sys::RawFd, bytes: &[u8]) {
+    let _ = sys::write_all(fd, bytes);
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn complain(msg: &str) -> i32 {
+    print(2, format!("graninit: {msg}\n").as_bytes());
+    1
+}
+
+/// Maps symlinked power-command invocations (`poweroff`, `reboot`, `halt`,
+/// `kexec`, `shutdown`) and their standard POSIX/SysV/elogind flags into a
+/// graninit control verb. Returns `None` if invoked as `graninit`/`graninitctl`.
+fn power_verb(name: &str, args: &[&str]) -> Option<&'static str> {
+    match name {
+        "poweroff" => Some("poweroff"),
+        "reboot" => Some("reboot"),
+        "kexec" => Some("kexec"),
+        "halt" => {
+            if args.iter().any(|&a| a == "-p" || a == "--poweroff") {
+                Some("poweroff")
+            } else if args.iter().any(|&a| a == "--reboot") {
+                Some("reboot")
+            } else {
+                Some("halt")
+            }
+        }
+        "shutdown" => {
+            if args.iter().any(|&a| a == "-r" || a == "--reboot") {
+                Some("reboot")
+            } else if args.iter().any(|&a| a == "-H" || a == "--halt") {
+                Some("halt")
+            } else {
+                // `-h`, `-P`, `--poweroff`, `now`, or bare `shutdown`
+                Some("poweroff")
+            }
+        }
+        _ => None,
+    }
+}
+
+/// If invoked as `poweroff`/`reboot`/`halt` while booted under a fallback init
+/// (e.g. runit, where `/run/graninit/control` does not exist), hand off to
+/// `/usr/bin/halt.runit` if present so fallback boots can still shut down cleanly.
+fn fallback_runit_power(argv: &[String]) -> Option<i32> {
+    const FALLBACK: &str = "/usr/bin/halt.runit";
+    if !matches!(sys::stat(FALLBACK.as_bytes()), Ok(s) if s.executable()) {
+        return None;
+    }
+    let mut path_c = FALLBACK.as_bytes().to_vec();
+    path_c.push(0);
+    let mut arg_bufs: Vec<Vec<u8>> = argv
+        .iter()
+        .map(|s| {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            b
+        })
+        .collect();
+    if arg_bufs.is_empty() {
+        arg_bufs.push(b"halt\0".to_vec());
+    }
+    let mut ptrs: Vec<*const u8> = arg_bufs.iter().map(|b| b.as_ptr()).collect();
+    ptrs.push(core::ptr::null());
+    let env_c = b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0";
+    let envp = [env_c.as_ptr(), core::ptr::null()];
+    let _ = unsafe {
+        sys::ck(sys::sc3(
+            sys::nr::EXECVE,
+            path_c.as_ptr() as usize,
+            ptrs.as_ptr() as usize,
+            envp.as_ptr() as usize,
+        ))
+    };
+    None
+}
+
+pub fn run(argv: &[String]) -> i32 {
+    let name = argv.first().map(|s| basename(s)).unwrap_or("graninit");
+    // `--tsv` anywhere prints replies verbatim (tab separated) instead of
+    // as a table; it is for scripts and is not sent to PID 1.
+    let tsv = argv.iter().skip(1).any(|s| s == "--tsv");
+    let args: Vec<&str> = argv.iter().skip(1).filter(|s| s.as_str() != "--tsv").map(|s| s.as_str()).collect();
+
+    let power = power_verb(name, &args);
+    if power.is_none() {
+        match args.first().copied() {
+            Some("help") | Some("--help") | Some("-h") => {
+                print(1, USAGE.as_bytes());
+                return 0;
+            }
+            Some("version") | Some("--version") | Some("-V") => {
+                print(1, format!("graninit {VERSION}\n").as_bytes());
+                return 0;
+            }
+            Some("check") => return crate::tools::check(),
+            Some("selftest") => return crate::tools::selftest(),
+            Some("logs") => return crate::tools::logs(&args[1..]),
+            Some("bench") => return crate::tools::bench(&args[1..]),
+            _ => {}
+        }
+    } else if args.iter().any(|&a| a == "-h" && name != "shutdown" || a == "--help") {
+        print(1, USAGE.as_bytes());
+        return 0;
+    }
+
+    let (verb, extra_args): (String, &[&str]) = match power {
+        Some(v) => (v.to_string(), &[]),
+        None => match args.first() {
+            Some(v) => (v.to_string(), &args[1..]),
+            None => ("status".to_string(), &[]),
+        },
+    };
+
+    // The protocol is whitespace-separated text; reject anything that would
+    // smuggle in extra arguments.
+    let mut request = String::from(&verb);
+    for arg in extra_args {
+        if arg.len() > 512 || arg.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return complain("invalid argument");
+        }
+        request.push(' ');
+        request.push_str(arg);
+    }
+    if request.len() >= 16 << 10 {
+        return complain("request too long");
+    }
+
+    let reply = match ask(&request) {
+        Ok(reply) => reply,
+        Err(sys::Errno::NOENT) => {
+            if power.is_some() && matches!(name, "poweroff" | "reboot" | "halt") {
+                if let Some(code) = fallback_runit_power(argv) {
+                    return code;
+                }
+            }
+            return complain("graninit is not running (no /run/graninit/control)");
+        }
+        Err(sys::Errno::CONNREFUSED) => return complain("graninit is not listening on /run/graninit/control"),
+        Err(sys::Errno::TIMEDOUT) => return complain("graninit did not answer within 10 seconds"),
+        Err(e) => return complain(&format!("cannot talk to graninit: {e}")),
+    };
+
+    let header_end = reply.find('\n').unwrap_or(reply.len());
+    let payload = if reply.len() > header_end + 1 { &reply[header_end + 1..] } else { "" };
+    let mut header = reply[..header_end].split(' ');
+    let ok = header.next() == Some("ok");
+    let code: i32 = header.next().and_then(|c| c.parse().ok()).unwrap_or(1);
+    let now: u64 = header.next().and_then(|c| c.parse().ok()).unwrap_or(0);
+
+    if verb == "status" && ok && !tsv {
+        print(1, status_table(payload, now).as_bytes());
+    } else if verb == "analyze" && ok && !tsv {
+        print(1, analyze_table(payload).as_bytes());
+    } else if verb == "deps" && ok && !tsv {
+        print(1, deps_table(payload).as_bytes());
+    } else if ok {
+        print(1, payload.as_bytes());
+    } else {
+        for line in payload.lines().filter(|l| !l.is_empty()) {
+            print(2, format!("graninit: {line}\n").as_bytes());
+        }
+    }
+    code
+}
+
+/// One round trip over the control socket.
+fn ask(request: &str) -> Result<String, sys::Errno> {
+    // Blocking socket: the reply arrives when PID 1 gets around to it.
+    let fd = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET)?;
+    sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_RCVBUF, 256 << 10)?;
+    sys::set_recv_timeout(fd, 10_000)?;
+    sys::connect(fd, &SockAddrUn::new(PATH)?)?;
+    sys::send(fd, request.as_bytes())?;
+    let mut text = Vec::new();
+    let mut buf = crate::heap::MmapBuf::new(PACKET)?;
+    // An empty packet (or EOF) ends the reply. EAGAIN means the timeout hit.
+    let mut timed_out = false;
+    loop {
+        match sys::recv(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => text.extend_from_slice(&buf[..n]),
+            Err(sys::Errno::AGAIN) => {
+                timed_out = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    sys::close_quiet(fd);
+    if text.is_empty() && timed_out {
+        return Err(sys::Errno::TIMEDOUT);
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+fn duration(ns: u64) -> String {
+    let mut buf = [0u8; 32];
+    let mut out = Out::new(&mut buf);
+    time::format_duration(ns, &mut out);
+    out.as_str().to_string()
+}
+
+/// Renders the TSV rows of a status reply as an aligned table.
+fn status_table(payload: &str, now: u64) -> String {
+    let rows: Vec<Vec<&str>> = payload.lines().filter(|l| !l.is_empty()).map(|l| l.split('\t').collect()).collect();
+    if rows.is_empty() {
+        return "no units\n".to_string();
+    }
+    let width = rows.iter().map(|r| r[0].len()).max().unwrap_or(4).max(4);
+    let mut out = format!("{:<width$}  {:<8} {:>6}  {:<8} {:>8}  {}\n", "UNIT", "STATE", "PID", "UPTIME", "RESTARTS", "LAST");
+    for r in &rows {
+        if r.len() < 7 {
+            continue;
+        }
+        let pid: i64 = r[3].parse().unwrap_or(0);
+        let started: u64 = r[4].parse().unwrap_or(0);
+        let uptime = if pid > 0 && now > started { duration(now - started) } else { "-".to_string() };
+        out.push_str(&format!("{:<width$}  {:<8} {:>6}  {:<8} {:>8}  {}\n", r[0], r[1], r[3], uptime, r[5], r[6]));
+    }
+    out
+}
+
+/// Renders the TSV rows of an `analyze` reply as a boot-timeline table.
+fn analyze_table(payload: &str) -> String {
+    let mut boot_ns = 0u64;
+    let mut rows: Vec<(&str, &str, u64, u64, u64)> = Vec::new();
+    for line in payload.lines().filter(|l| !l.is_empty()) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() == 2 && cols[0] == "boot" {
+            boot_ns = cols[1].parse().unwrap_or(0);
+        } else if cols.len() >= 5 {
+            rows.push((
+                cols[0],
+                cols[1],
+                cols[2].parse().unwrap_or(0),
+                cols[3].parse().unwrap_or(0),
+                cols[4].parse().unwrap_or(0),
+            ));
+        }
+    }
+    rows.sort_by_key(|r| r.2);
+    let mut out = format!("Boot completed in {} ({} units)\n", duration(boot_ns), rows.len());
+    if rows.is_empty() {
+        return out;
+    }
+    let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(4).max(4);
+    out.push_str(&format!("{:<width$}  {:<8} {:>10} {:>10} {:>10}\n", "UNIT", "STATE", "START", "READY", "DURATION"));
+    for (name, state, start, ready, dur) in rows {
+        out.push_str(&format!(
+            "{:<width$}  {:<8} {:>10} {:>10} {:>10}\n",
+            name,
+            state,
+            duration(start),
+            duration(ready),
+            duration(dur)
+        ));
+    }
+    out
+}
+
+fn deps_table(payload: &str) -> String {
+    let rows: Vec<Vec<&str>> = payload.lines().filter(|l| !l.is_empty()).map(|l| l.split('\t').collect()).collect();
+    if rows.is_empty() {
+        return "no units\n".to_string();
+    }
+    let width = rows.iter().map(|r| r[0].len()).max().unwrap_or(4).max(4);
+    let mut out = format!("{:<width$}  {:<24} {}\n", "UNIT", "NEEDS", "AFTER");
+    for r in rows {
+        let needs = r.get(1).copied().filter(|s| !s.is_empty()).unwrap_or("-");
+        let after = r.get(2).copied().filter(|s| !s.is_empty()).unwrap_or("-");
+        out.push_str(&format!("{:<width$}  {:<24} {}\n", r[0], needs, after));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_layout() {
+        let payload = "sshd\trunning\td\t812\t1000\t0\t-\t1\nmountall\tdone\to\t0\t0\t0\texit 0\t1\nweb\tfailed\td\t0\t0\t2\tcannot execute /bin/web: ENOENT (2)\t1\n";
+        let table = status_table(payload, 1000 + 3_655_000_000_000);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].starts_with("sshd") && lines[1].contains("running"), "{}", lines[1]);
+        assert!(lines[1].contains("  1h0m55s  "), "{}", lines[1]);
+        assert!(lines[2].contains("done      ") && lines[2].contains(" exit 0"), "{}", lines[2]);
+        assert!(lines[3].contains("cannot execute /bin/web: ENOENT (2)"), "{}", lines[3]);
+    }
+
+    #[test]
+    fn names_and_escaping() {
+        assert_eq!(basename("/usr/bin/poweroff"), "poweroff");
+        assert_eq!(basename("graninit"), "graninit");
+        assert_eq!(power_verb("poweroff", &["-f"]), Some("poweroff"));
+        assert_eq!(power_verb("reboot", &["--force"]), Some("reboot"));
+        assert_eq!(power_verb("halt", &[]), Some("halt"));
+        assert_eq!(power_verb("halt", &["-p"]), Some("poweroff"));
+        assert_eq!(power_verb("shutdown", &["-r", "now"]), Some("reboot"));
+        assert_eq!(power_verb("shutdown", &["-h", "now"]), Some("poweroff"));
+        assert_eq!(power_verb("shutdown", &["-H", "now"]), Some("halt"));
+        assert_eq!(power_verb("graninit", &["status"]), None);
+    }
+}
