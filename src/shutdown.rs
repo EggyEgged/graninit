@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::exec::ExecSetup;
-use crate::heap::MmapRegion;
+use crate::heap::MmapBuf;
 use crate::manager::{dbg, ms, say, Manager};
 use crate::sys::{self};
 use crate::time;
@@ -117,11 +117,16 @@ fn octal_byte(digits: &[u8]) -> Option<u8> {
     Some(((digits[0] - b'0') << 6) | ((digits[1] - b'0') << 3) | (digits[2] - b'0'))
 }
 
-/// Undoes the octal escapes of `/proc/mounts` (`\040` for a space, ...).
-fn unescape(src: &[u8], dst: &mut [u8]) -> usize {
+/// Undoes the octal escapes of `/proc/mounts` and `/proc/swaps` (`\040` for
+/// a space, ...). `None` if the result does not fit in `dst`: a truncated
+/// path names some other file.
+fn unescape(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     let mut n = 0;
     let mut i = 0;
-    while i < src.len() && n < dst.len() {
+    while i < src.len() {
+        if n == dst.len() {
+            return None;
+        }
         if src[i] == b'\\' && i + 3 < src.len() {
             if let Some(v) = octal_byte(&src[i + 1..i + 4]) {
                 dst[n] = v;
@@ -134,7 +139,148 @@ fn unescape(src: &[u8], dst: &mut [u8]) -> usize {
         n += 1;
         i += 1;
     }
-    n
+    Some(n)
+}
+
+/// The complete lines of `text` (a partial last line is dropped).
+fn whole_lines(text: &[u8]) -> &[u8] {
+    match text.iter().rposition(|&b| b == b'\n') {
+        Some(end) => &text[..=end],
+        None => &[],
+    }
+}
+
+/// Calls `f` with the (unescaped) mount point of every filesystem in a
+/// `/proc/self/mounts` text that has to be unmounted at shutdown, last
+/// mounted first: not `/`, not a kernel filesystem.
+pub(crate) fn for_each_unmount_target(text: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut point = [0u8; sys::PATH_MAX];
+    for line in whole_lines(text).split(|&b| b == b'\n').rev() {
+        // Fields: source mountpoint type options dump pass.
+        let mut fields = line.split(|&b| b == b' ');
+        let (Some(target), Some(kind)) = (fields.nth(1), fields.next()) else { continue };
+        if target == b"/" || VIRTUAL_FS.contains(&kind) {
+            continue;
+        }
+        if let Some(n) = unescape(target, &mut point).filter(|&n| n > 0) {
+            f(&point[..n]);
+        }
+    }
+}
+
+/// Calls `f` with every active swap area in a `/proc/swaps` text, last
+/// activated first.
+pub(crate) fn for_each_swap(text: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut path = [0u8; sys::PATH_MAX];
+    // The first line is the column header ("Filename Type Size ...").
+    let body = whole_lines(text);
+    let body = body.iter().position(|&b| b == b'\n').map_or(&[][..], |h| &body[h + 1..]);
+    for line in body.split(|&b| b == b'\n').rev() {
+        let Some(name) = line.split(|b| b.is_ascii_whitespace()).find(|w| !w.is_empty()) else { continue };
+        if let Some(n) = unescape(name, &mut path).filter(|&n| n > 0) {
+            f(&path[..n]);
+        }
+    }
+}
+
+/// What the last step of a shutdown does to the machine. [`teardown`] runs
+/// the steps; the trait lets tests check their order.
+pub(crate) trait Teardown {
+    /// Closes every descriptor PID 1 holds open for writing on a disk
+    /// filesystem (log files, output pipes): any one of them makes the
+    /// kernel refuse to remount its filesystem read-only (EBUSY).
+    fn release_writers(&mut self);
+    fn sync(&mut self);
+    fn swapoff(&mut self, path: &[u8]) -> sys::Res<()>;
+    fn umount(&mut self, target: &[u8], flags: i32) -> sys::Res<()>;
+    fn remount_ro(&mut self, target: &[u8]) -> sys::Res<()>;
+    fn note(&mut self, msg: &[u8]);
+}
+
+/// Leaves every filesystem clean: closes PID 1's own writers, turns swap
+/// off (an active swap file is held open read-write), unmounts in reverse
+/// mount order (a busy filesystem is at least remounted read-only before it
+/// is detached) and finally remounts `/` read-only. Returns how that last
+/// remount went.
+pub(crate) fn teardown(ops: &mut impl Teardown, swaps: &[u8], mounts: &[u8]) -> sys::Res<()> {
+    ops.release_writers();
+    ops.sync();
+    for_each_swap(swaps, |path| {
+        if let Err(e) = ops.swapoff(path) {
+            let mut buf = [0u8; 320];
+            let mut out = crate::fmt::Out::new(&mut buf);
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!("swapoff {}: {e}", crate::fmt::Bytes(path)));
+            ops.note(out.as_bytes());
+        }
+    });
+    for_each_unmount_target(mounts, |target| {
+        if let Err(e) = ops.umount(target, 0) {
+            // Still in use: at least nothing more gets written to it.
+            if e == sys::Errno::BUSY {
+                let _ = ops.remount_ro(target);
+            }
+            let _ = ops.umount(target, sys::MNT_DETACH);
+        }
+    });
+    ops.sync();
+    let root = ops.remount_ro(b"/");
+    ops.sync();
+    root
+}
+
+/// The kernel files [`teardown`] works from, read in full however long they
+/// are (hosts with containers have thousands of mounts). Lands in its own
+/// mapping, not on the heap: this is the last thing PID 1 does.
+fn read_proc_file(path: &[u8]) -> Option<(MmapBuf, usize)> {
+    let mut cap = 64 << 10;
+    loop {
+        let mut buf = MmapBuf::new(cap).ok()?;
+        let fd = sys::open(path, sys::o::RDONLY, 0).ok()?;
+        let mut total = 0;
+        while total < cap {
+            match sys::read(fd, &mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(sys::Errno::INTR) => {}
+                Err(_) => break,
+            }
+        }
+        sys::close_quiet(fd);
+        // Filled up: there may be more. Read it again into a bigger buffer.
+        if total < cap || cap >= 64 << 20 {
+            return Some((buf, total));
+        }
+        cap *= 4;
+    }
+}
+
+fn proc_text(file: &Option<(MmapBuf, usize)>) -> &[u8] {
+    file.as_ref().map_or(&[], |(b, n)| &b[..*n])
+}
+
+struct LiveTeardown<'a> {
+    mgr: &'a mut Manager,
+}
+
+impl Teardown for LiveTeardown<'_> {
+    fn release_writers(&mut self) {
+        self.mgr.release_writers();
+    }
+    fn sync(&mut self) {
+        sys::sync();
+    }
+    fn swapoff(&mut self, path: &[u8]) -> sys::Res<()> {
+        sys::swapoff(path)
+    }
+    fn umount(&mut self, target: &[u8], flags: i32) -> sys::Res<()> {
+        sys::umount2(target, flags)
+    }
+    fn remount_ro(&mut self, target: &[u8]) -> sys::Res<()> {
+        sys::mount(None, target, None, sys::MS_REMOUNT | sys::MS_RDONLY, None)
+    }
+    fn note(&mut self, msg: &[u8]) {
+        final_note(self.mgr.console, msg);
+    }
 }
 
 impl Manager {
@@ -407,72 +553,51 @@ impl Manager {
         found
     }
 
-    /// Unmounts everything that is not a kernel filesystem, last mounted first.
-    fn unmount_all(&mut self) {
-        let mut buf = core::mem::replace(&mut self.inbuf, MmapRegion::empty());
-        let mut total = 0usize;
-        if let Ok(fd) = sys::open(b"/proc/self/mounts", sys::o::RDONLY, 0) {
-            loop {
-                if total >= buf.len() {
-                    break;
-                }
-                match sys::read(fd, &mut buf[total..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => total += n,
-                }
+    /// Closes everything PID 1 has open for writing on a disk filesystem:
+    /// every unit's log file and output pipe, and graninit.log. Nothing is
+    /// reopened afterwards (see `open_selflog`).
+    pub(crate) fn release_writers(&mut self) {
+        for idx in 0..self.units.len() as u32 {
+            if let Some(log) = self.units[idx as usize].log.take() {
+                sys::close_quiet(log.fd);
             }
-            sys::close_quiet(fd);
+            self.close_output(idx);
         }
-        let text = &buf[..total];
-        let mut point = [0u8; 1024];
-        let mut end = text.len();
-        loop {
-            if end > 0 && text[end - 1] == b'\n' {
-                end -= 1;
-            }
-            if end == 0 {
-                break;
-            }
-            let start = text[..end].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-            // Fields: source mountpoint type options dump pass.
-            let mut fields = text[start..end].split(|&b| b == b' ');
-            let target = fields.nth(1);
-            let kind = fields.next();
-            if let (Some(target), Some(kind)) = (target, kind) {
-                if target != b"/" && !VIRTUAL_FS.contains(&kind) {
-                    let n = unescape(target, &mut point);
-                    if n > 0 && sys::umount2(&point[..n], 0).is_err() {
-                        let _ = sys::umount2(&point[..n], sys::MNT_DETACH);
-                    }
-                }
-            }
-            if start == 0 {
-                break;
-            }
-            end = start - 1;
-        }
-        self.inbuf = buf;
-    }
-
-    /// sync, unmount, read-only root, reboot(2). Never returns, and never
-    /// exits the global init: that would panic the kernel ("Attempted to kill
-    /// init!"). See [`reboot_or_park`] for what happens if reboot(2) fails.
-    #[cold]
-    #[inline(never)]
-    fn finalize(&mut self) -> ! {
-        say!(self, info, "syncing disks");
-        sys::sync();
-        self.unmount_all();
-        let _ = sys::mount(None, b"/", None, sys::MS_REMOUNT | sys::MS_RDONLY, None);
-        sys::sync();
         if let Some(fd) = self.selflog.take() {
             sys::close_quiet(fd);
         }
+    }
+
+    /// sync, swapoff, unmount, read-only root, reboot(2). Never returns, and
+    /// never exits the global init: that would panic the kernel ("Attempted
+    /// to kill init!"). See [`reboot_or_park`] for what happens if reboot(2)
+    /// fails.
+    #[cold]
+    #[inline(never)]
+    fn finalize(&mut self) -> ! {
+        // The last line graninit.log gets: it is closed next.
+        say!(self, info, "syncing disks");
+        let swaps = read_proc_file(b"/proc/swaps");
+        let mounts = read_proc_file(b"/proc/self/mounts");
+        let root = teardown(&mut LiveTeardown { mgr: self }, proc_text(&swaps), proc_text(&mounts));
+        drop((swaps, mounts));
         let action = self.shutdown.as_ref().map_or(sys::RB_POWER_OFF, |s| s.action);
         let console = self.console;
         // From here on, report to the console and the kernel log only: the
         // root filesystem is read-only.
         let mut note = |msg: &[u8]| final_note(console, msg);
+        match root {
+            Ok(()) if !self.cfg.quiet => note(b"/ remounted read-only"),
+            Ok(()) => {}
+            // A container or a chroot: "/" is not this init's to remount.
+            Err(sys::Errno::PERM | sys::Errno::INVAL | sys::Errno::ACCES) => {}
+            Err(e) => {
+                let mut buf = [0u8; 96];
+                let mut out = crate::fmt::Out::new(&mut buf);
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("cannot remount / read-only: {e}"));
+                note(out.as_bytes());
+            }
+        }
         match reboot_or_park(action, kexec_loaded(), in_root_pid_ns(), sys::reboot, &mut note) {
             // Only a PID namespace's init gets here: exiting it ends the
             // namespace, which is the only way out once reboot(2) is refused.
@@ -619,6 +744,173 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("graninit-shutdown-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
+    }
+
+    /// Records what [`teardown`] does, and fails `umount` for chosen targets.
+    #[derive(Default)]
+    struct Recorder {
+        log: Vec<String>,
+        busy: Vec<&'static str>,
+    }
+
+    impl Teardown for Recorder {
+        fn release_writers(&mut self) {
+            self.log.push("release".into());
+        }
+        fn sync(&mut self) {
+            self.log.push("sync".into());
+        }
+        fn swapoff(&mut self, path: &[u8]) -> sys::Res<()> {
+            self.log.push(format!("swapoff {}", String::from_utf8_lossy(path)));
+            Ok(())
+        }
+        fn umount(&mut self, target: &[u8], flags: i32) -> sys::Res<()> {
+            let t = String::from_utf8_lossy(target).into_owned();
+            self.log.push(format!("umount {t}{}", if flags == sys::MNT_DETACH { " detach" } else { "" }));
+            if flags == 0 && self.busy.contains(&t.as_str()) { Err(sys::Errno::BUSY) } else { Ok(()) }
+        }
+        fn remount_ro(&mut self, target: &[u8]) -> sys::Res<()> {
+            self.log.push(format!("ro {}", String::from_utf8_lossy(target)));
+            Ok(())
+        }
+        fn note(&mut self, msg: &[u8]) {
+            self.log.push(format!("note {}", String::from_utf8_lossy(msg)));
+        }
+    }
+
+    const SWAPS: &str = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+        /dev/vda2                               partition\t1048572\t\t0\t\t-2\n\
+        /var/swap\\040file                       file\t\t524284\t\t0\t\t-3\n";
+
+    #[test]
+    fn teardown_releases_writers_and_swap_before_anything_goes_read_only() {
+        let mounts = "/dev/vda1 / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/vda3 /var ext4 rw 0 0\n\
+                      tmpfs /run tmpfs rw 0 0\n/dev/vdb1 /var/lib/data xfs rw 0 0\n";
+        let mut r = Recorder { busy: vec!["/var"], ..Default::default() };
+        assert_eq!(teardown(&mut r, SWAPS.as_bytes(), mounts.as_bytes()), Ok(()));
+        assert_eq!(
+            r.log,
+            [
+                // PID 1's own log files and pipes first: while any is open
+                // for writing, no remount read-only can succeed.
+                "release",
+                "sync",
+                // An active swap file is held open read-write too.
+                "swapoff /var/swap file",
+                "swapoff /dev/vda2",
+                // Last mounted first, kernel filesystems and / left alone.
+                "umount /var/lib/data",
+                "umount /var",
+                // Busy: at least read-only before it is detached.
+                "ro /var",
+                "umount /var detach",
+                "sync",
+                "ro /",
+                "sync",
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_tables_larger_than_64_kib_are_walked_in_full() {
+        // ~150 KiB: the old fixed 64 KiB buffer dropped the newest (deepest)
+        // mounts, which must be the first to go.
+        let mut text = String::from("/dev/vda1 / ext4 rw 0 0\n");
+        for i in 0..3000 {
+            text.push_str(&format!("/dev/loop{i} /srv/vol{i}/deep\\040dir ext4 rw,relatime 0 0\n"));
+            text.push_str(&format!("shm /srv/vol{i}/shm tmpfs rw 0 0\n"));
+        }
+        assert!(text.len() > 128 << 10);
+        let mut seen = Vec::new();
+        for_each_unmount_target(text.as_bytes(), |t| seen.push(String::from_utf8(t.to_vec()).unwrap()));
+        assert_eq!(seen.len(), 3000);
+        assert_eq!(seen[0], "/srv/vol2999/deep dir");
+        assert_eq!(seen[2999], "/srv/vol0/deep dir");
+        // A cut-off last line is never taken for a mount point.
+        let mut cut = Vec::new();
+        for_each_unmount_target(b"/dev/a /mnt/a ext4 rw 0 0\n/dev/b /mnt/bb ext4 r", |t| cut.push(t.to_vec()));
+        assert_eq!(cut, [b"/mnt/a".to_vec()]);
+        // Nor is a path too long to unescape whole.
+        let long = format!("/dev/x /{} ext4 rw 0 0\n", "a".repeat(sys::PATH_MAX + 10));
+        for_each_unmount_target(long.as_bytes(), |_| panic!("truncated mount point"));
+    }
+
+    #[test]
+    fn swaps_are_read_from_proc_swaps() {
+        let mut seen = Vec::new();
+        for_each_swap(SWAPS.as_bytes(), |p| seen.push(String::from_utf8(p.to_vec()).unwrap()));
+        assert_eq!(seen, ["/var/swap file", "/dev/vda2"]);
+        for_each_swap(b"Filename Type Size Used Priority\n", |_| panic!("header taken for a swap area"));
+        for_each_swap(b"", |_| panic!("nothing to turn off"));
+    }
+
+    #[test]
+    fn proc_files_are_read_whole_however_long() {
+        let path = scratch("big-mounts");
+        let body: String = (0..12_000).map(|i| format!("/dev/x{i} /mnt/{i} ext4 rw 0 0\n")).collect();
+        assert!(body.len() > 256 << 10);
+        std::fs::write(&path, &body).unwrap();
+        let file = read_proc_file(path.to_str().unwrap().as_bytes());
+        assert_eq!(proc_text(&file), body.as_bytes());
+        assert!(read_proc_file(b"/nonexistent/graninit").is_none());
+        // The real thing (short, but read through the same loop).
+        let mounts = read_proc_file(b"/proc/self/mounts");
+        assert!(proc_text(&mounts).ends_with(b"\n"));
+    }
+
+    #[test]
+    fn release_writers_closes_every_log_and_pipe_and_nothing_reopens_them() {
+        let dir = scratch("release");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.log_dir = dir.join("log").to_str().unwrap().to_string();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        let mut fds = Vec::new();
+        for i in 0..3 {
+            let mut u = crate::unit::Unit::new(crate::config::UnitCfg::new(&format!("u{i}"), "t"));
+            let fd = sys::open(dir.join(format!("u{i}.log")).to_str().unwrap().as_bytes(), sys::o::WRONLY | sys::o::CREAT, 0o600).unwrap();
+            u.log = Some(crate::unit::LogSink { fd, written: 0 });
+            fds.push(fd);
+            m.units.push(u);
+        }
+        let [r, w] = sys::pipe_for_output().unwrap();
+        m.fd_register(r, crate::manager::FD_OUTPUT, 1, sys::EPOLIN).unwrap();
+        m.units[1].out_fd = Some(r);
+        fds.push(r);
+        m.open_selflog();
+        let selflog = m.selflog.expect("graninit.log opened");
+        fds.push(selflog);
+
+        m.shutdown = Some(Shutdown {
+            action: sys::RB_POWER_OFF,
+            at: 0,
+            kill_at: 0,
+            final_at: 0,
+            phase: Phase::Final,
+            exec_stops: Vec::new(),
+            hooks: Vec::new(),
+            killed_services: true,
+            wait_pid: 0,
+            wait_deadline: 0,
+            killed_all: true,
+            strays_termed_until: 0,
+        });
+        m.release_writers();
+        for fd in fds {
+            assert_eq!(sys::fcntl(fd, sys::F_GETFD), Err(sys::Errno::BADF), "fd {fd} still open");
+        }
+        assert!(m.units.iter().all(|u| u.log.is_none() && u.out_fd.is_none()));
+        assert!(m.selflog.is_none());
+        // An error reported after this point (as reboot failures are) must
+        // not quietly reopen graninit.log for writing.
+        m.error(b"late message");
+        assert!(m.selflog.is_none(), "graninit.log was reopened during the final step");
+        sys::close_quiet(w);
+        sys::close_quiet(m.sigfd);
+        sys::close_quiet(m.epfd);
+        sys::close_quiet(m.devnull);
     }
 
     #[test]

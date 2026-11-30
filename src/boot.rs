@@ -53,11 +53,18 @@ pub fn ensure_stdio() -> sys::Res<()> {
     Ok(())
 }
 
-/// Names PID 1 in listings and makes it the reaper of orphans.
+/// Names PID 1 in listings, makes it the reaper of orphans, and traps
+/// Ctrl-Alt-Del.
 pub fn name_pid1() {
     let mut name = *b"graninit\0\0\0\0\0\0\0\0";
     let _ = sys::prctl(sys::PR_SET_NAME, name.as_mut_ptr() as usize);
     let _ = sys::prctl(sys::PR_SET_CHILD_SUBREAPER, 1);
+    // Out of the box the kernel answers Ctrl-Alt-Del with an immediate
+    // reset: no sync, no unmount, and `ctrl_alt_del` in graninit.conf never
+    // consulted. With this it sends PID 1 SIGINT instead, handled in
+    // supervise.rs. Inside a PID namespace the kernel refuses it (EINVAL),
+    // and there is no console keyboard to trap anyway.
+    let _ = sys::reboot(sys::LINUX_REBOOT_CMD_CAD_OFF);
 }
 
 /// `oom_score_adj` of PID 1 itself: the OOM killer never picks it.

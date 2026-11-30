@@ -16,8 +16,8 @@ GRANINIT_VM_PROBE_END and then runs `graninit poweroff`. The runner adds what
 only the outside can see: QEMU's exit status, the kernel's "Power down", and
 the absence of panics. Serial logs go to tests/vm/logs/<distro>.log.
 
-Checks are "core" (graninit's own job: PID 1, OOM, mounts, lo, hostname,
-status, poweroff) or "compat" (whether the distribution's own services ran
+Checks are "core" (graninit's own job: PID 1, OOM, Ctrl-Alt-Del trapped,
+mounts, lo, hostname, status, a read-only root at poweroff) or "compat" (whether the distribution's own services ran
 under graninit). A core failure fails the run; compat failures are listed as
 compatibility gaps and fail it only with --strict.
 
@@ -221,6 +221,12 @@ def evaluate(distro, run):
     ok = run["code"] == 0 and not run["timed_out"] and powered and not panics
     detail = f"qemu exit={run['code']} timed_out={run['timed_out']} power_down={powered} panics={panics or 'none'} ({run['elapsed']:.1f}s)"
     checks.append(("clean_poweroff", "core", ok, detail))
+    # PID 1 closes its own log files and turns swap off first; while any of
+    # them stays open the kernel refuses the final remount (EBUSY) and the
+    # root filesystem is left dirty for the next boot.
+    ro = "graninit: / remounted read-only" in text
+    refused = re.search(r"graninit: cannot remount / read-only: .*", text)
+    checks.append(("root_ro_at_shutdown", "core", ro, refused.group(0) if refused else ("/ remounted read-only" if ro else "no remount report on the console")))
     return {"checks": checks, "units": units, "failed": failed, "logs": logs, "info": info}
 
 

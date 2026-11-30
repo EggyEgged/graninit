@@ -73,7 +73,15 @@ impl Manager {
         }
     }
 
-    fn handle_event(&mut self, fd: RawFd, kind: crate::manager::FdKind, _bits: u32) {
+    pub(crate) fn handle_event(&mut self, fd: RawFd, kind: crate::manager::FdKind, _bits: u32) {
+        // A descriptor that names a unit that does not exist (any more) has
+        // no owner: retire it rather than index past the end of `units` and
+        // panic PID 1. Level-triggered epoll would report it forever if it
+        // were merely skipped.
+        if matches!(kind.kind, FD_OUTPUT | FD_NOTIFY) && kind.unit as usize >= self.units.len() {
+            self.fd_close(fd);
+            return;
+        }
         match kind.kind {
             FD_SIGNAL => self.handle_signals(),
             FD_LISTENER => self.ctl_accept(),
@@ -570,6 +578,39 @@ impl Manager {
                 sys::close_quiet(log.fd);
                 let _ = sys::rename(&a[..la], &b[..lb]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_for_units_that_no_longer_exist_are_retired_not_a_panic() {
+        // What a `daemon-reload` that shrank the unit list used to leave
+        // behind: a live output pipe (and notify socket) still mapped to the
+        // old, now out-of-range, unit index.
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("only", "t")));
+        let [r, w] = sys::pipe_for_output().unwrap();
+        let [n1, n2] = sys::socketpair(sys::SOCK_DGRAM).unwrap();
+        m.fd_register(r, FD_OUTPUT, 7, sys::EPOLIN).unwrap();
+        m.fd_register(n1, FD_NOTIFY, 7, sys::EPOLIN).unwrap();
+        sys::write_all(w, b"output of a background process\n").unwrap();
+        sys::send(n2, b"READY=1").unwrap();
+        for fd in [r, n1] {
+            let kind = m.fd_kind(fd);
+            assert_eq!(kind.unit, 7);
+            m.handle_event(fd, kind, sys::EPOLIN);
+            assert_eq!(m.fd_kind(fd).kind, FD_FREE, "fd {fd} still registered");
+            assert_eq!(sys::fcntl(fd, sys::F_GETFD), Err(sys::Errno::BADF), "fd {fd} still open");
+        }
+        for fd in [w, n2, m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
         }
     }
 }

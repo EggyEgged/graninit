@@ -488,7 +488,15 @@ pub fn bench(args: &[&str]) -> i32 {
                 return 1;
             }
             let mut events = [sys::EpollEvent { events: 0, data: 0 }; 1];
-            let _ = sys::epoll_wait(ep, &mut events, -1);
+            let mut info = [0u8; 128];
+            loop {
+                let _ = sys::epoll_wait(ep, &mut events, -1);
+                // Only a SIGTERM actually received counts: epoll_wait also
+                // returns early (EINTR), e.g. when a cgroup freeze is undone.
+                if matches!(sys::read(fd, &mut info), Ok(n) if n >= 4 && i32::from_ne_bytes([info[0], info[1], info[2], info[3]]) == sys::SIGTERM) {
+                    break;
+                }
+            }
             let _ = sys::write_file(format!("{path}.term").as_bytes(), b"terminated\n", 0o644);
             0
         }

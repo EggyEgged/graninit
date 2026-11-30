@@ -91,6 +91,13 @@ run_probe() {
     [ "$p1" = -1000 ] && [ "$me" = 0 ]
     check oom_score_adj core $? "pid1=$p1 probe=$me"
 
+    # Ctrl-Alt-Del trapped: the kernel's C_A_D is 1 (immediate reset, no
+    # sync) until PID 1 calls reboot(LINUX_REBOOT_CMD_CAD_OFF); 0 means it
+    # sends PID 1 SIGINT instead.
+    cad=$(cat /proc/sys/kernel/ctrl-alt-del 2>/dev/null)
+    [ "$cad" = 0 ]
+    check cad_trapped core $? "kernel.ctrl-alt-del=$cad"
+
     # 3. Kernel filesystems and a writable root
     missing=""
     for m in /proc /sys /dev /run /sys/fs/cgroup; do

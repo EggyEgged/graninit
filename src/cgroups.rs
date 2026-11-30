@@ -155,67 +155,148 @@ pub fn join_self(procs_nul: *const u8) -> sys::Res<()> {
     r
 }
 
-/// Signals every process inside unit `name`'s cgroup subtree. Returns `true`
-/// if `cgroup.kill` or `cgroup.procs` handled the request.
-pub fn kill_unit(name: &str, sig: i32) -> bool {
-    let mut path = [0u8; 160];
-    if sig == sys::SIGKILL {
-        let mut out = Out::new(&mut path);
-        out.push_str(SLICE);
-        out.byte(b'/');
-        out.push_str(name);
-        out.push_str("/cgroup.kill");
-        if let Ok(fd) = sys::open(out.as_bytes(), sys::o::WRONLY, 0) {
-            let ok = sys::write_all(fd, b"1\n").is_ok();
-            sys::close_quiet(fd);
-            if ok {
-                return true;
-            }
-        }
+/// Parses one `cgroup.procs` line: a decimal PID and nothing else.
+fn parse_pid(line: &[u8]) -> Option<i32> {
+    if line.is_empty() || line.len() > 10 || !line.iter().all(u8::is_ascii_digit) {
+        return None;
     }
+    line.iter().try_fold(0i32, |v, &b| v.checked_mul(10)?.checked_add((b - b'0') as i32))
+}
 
-    let mut signaled = false;
-    for suffix in ["/cgroup.procs", "/service/cgroup.procs"] {
-        let mut out = Out::new(&mut path);
-        out.push_str(SLICE);
-        out.byte(b'/');
-        out.push_str(name);
-        out.push_str(suffix);
-        let Ok(fd) = sys::open(out.as_bytes(), sys::o::RDONLY, 0) else { continue };
-        let mut buf = [0u8; 4096];
-        let mut len = 0usize;
-        loop {
-            match sys::read(fd, &mut buf[len..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    len += n;
-                    if len == buf.len() {
-                        break;
-                    }
-                }
-            }
+/// Streams the PIDs of a `cgroup.procs` file, read through `read` in chunks
+/// of any size, to `f`. Only newline-terminated lines count: a line cut off
+/// by the end of the data (or by a reader error) is never taken for a PID,
+/// since its digits so far are those of some other process's PID.
+/// Allocation-free.
+pub(crate) fn for_each_pid(mut read: impl FnMut(&mut [u8]) -> sys::Res<usize>, mut f: impl FnMut(i32)) {
+    let mut buf = [0u8; 4096];
+    // Bytes of an unfinished line at the start of `buf`.
+    let mut have = 0;
+    // A line longer than the buffer (never a PID) is skipped to its end.
+    let mut skipping = false;
+    loop {
+        if have == buf.len() {
+            have = 0;
+            skipping = true;
         }
-        sys::close_quiet(fd);
-        for line in buf[..len].split(|&b| b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            let mut pid: i32 = 0;
-            let mut valid = true;
-            for &b in line {
-                if !b.is_ascii_digit() {
-                    valid = false;
-                    break;
+        let end = match read(&mut buf[have..]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => have + n,
+        };
+        let mut start = 0;
+        while let Some(nl) = buf[start..end].iter().position(|&b| b == b'\n') {
+            if !skipping {
+                if let Some(pid) = parse_pid(&buf[start..start + nl]) {
+                    f(pid);
                 }
-                pid = pid.saturating_mul(10).saturating_add((b - b'0') as i32);
             }
-            if valid && pid > 1 {
-                if sys::kill(pid, sig).is_ok() {
+            skipping = false;
+            start += nl + 1;
+        }
+        buf.copy_within(start..end, 0);
+        have = end - start;
+    }
+}
+
+/// Deepest cgroup nesting [`kill_unit`] descends into below a unit.
+const MAX_DEPTH: u32 = 16;
+
+/// Sends `sig` to every process in the cgroup open as `dir` and in all its
+/// descendants (a delegated unit puts its processes in `service/` and may
+/// make further cgroups of its own). Returns whether any signal was sent.
+fn signal_subtree(dir: RawFd, sig: i32, depth: u32) -> bool {
+    let mut signaled = false;
+    if let Ok(fd) = sys::openat(dir, b"cgroup.procs", sys::o::RDONLY, 0) {
+        for_each_pid(
+            |buf| sys::read(fd, buf),
+            |pid| {
+                if pid > 1 && sys::kill(pid, sig).is_ok() {
                     signaled = true;
                 }
-            }
-        }
+            },
+        );
+        sys::close_quiet(fd);
     }
+    if depth < MAX_DEPTH {
+        let _ = sys::read_dir_each_fd(dir, |name, dtype| {
+            if matches!(dtype, sys::DT_DIR | sys::DT_UNKNOWN) {
+                if let Ok(sub) = sys::openat(dir, name, sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW, 0) {
+                    signaled |= signal_subtree(sub, sig, depth + 1);
+                    sys::close_quiet(sub);
+                }
+            }
+            true
+        });
+    }
+    signaled
+}
+
+/// Whether `cgroup.events` of the cgroup open as `dir` says `frozen 1`.
+fn is_frozen(dir: RawFd) -> bool {
+    let Ok(fd) = sys::openat(dir, b"cgroup.events", sys::o::RDONLY, 0) else { return false };
+    let mut buf = [0u8; 256];
+    let n = sys::read(fd, &mut buf).unwrap_or(0);
+    sys::close_quiet(fd);
+    buf[..n].split(|&b| b == b'\n').any(|l| l == b"frozen 1")
+}
+
+/// Writes `value` to `name` inside the cgroup open as `dir`.
+fn write_in(dir: RawFd, name: &[u8], value: &[u8]) -> sys::Res<()> {
+    let fd = sys::openat(dir, name, sys::o::WRONLY, 0)?;
+    let r = sys::write_all(fd, value);
+    sys::close_quiet(fd);
+    r
+}
+
+/// Freezes the cgroup subtree open as `dir` unless something else already
+/// has (that freeze is left alone). Returns whether we froze it, and so must
+/// thaw it. Waits a little for the freeze to complete: a frozen process
+/// cannot exit, so its PID cannot be handed to some other process between
+/// reading `cgroup.procs` and `kill()`.
+fn freeze(dir: RawFd) -> bool {
+    let mut cur = [0u8; 8];
+    let Ok(fd) = sys::openat(dir, b"cgroup.freeze", sys::o::RDONLY, 0) else { return false }; // kernel < 5.2
+    let n = sys::read(fd, &mut cur).unwrap_or(0);
+    sys::close_quiet(fd);
+    if cur[..n].trim_ascii() != b"0" || write_in(dir, b"cgroup.freeze", b"1\n").is_err() {
+        return false;
+    }
+    // Normally a matter of microseconds; a process stuck in the kernel can
+    // hold it up, and PID 1 does not wait on it for more than ~20 ms.
+    for _ in 0..20 {
+        if is_frozen(dir) {
+            break;
+        }
+        sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000);
+    }
+    true
+}
+
+/// Signals every process inside unit `name`'s cgroup subtree (nested
+/// cgroups included). Returns `true` if `cgroup.kill` or `cgroup.procs`
+/// handled the request. Allocation-free: it runs on every stop.
+pub fn kill_unit(name: &str, sig: i32) -> bool {
+    let mut path = [0u8; 160];
+    let mut out = Out::new(&mut path);
+    out.push_str(SLICE);
+    out.byte(b'/');
+    out.push_str(name);
+    if out.truncated() {
+        return false;
+    }
+    let Ok(dir) = sys::open(out.as_bytes(), sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW, 0) else { return false };
+    // cgroup.kill (Linux 5.14) is atomic and covers the whole subtree.
+    if sig == sys::SIGKILL && write_in(dir, b"cgroup.kill", b"1\n").is_ok() {
+        sys::close_quiet(dir);
+        return true;
+    }
+    let thaw = freeze(dir);
+    let signaled = signal_subtree(dir, sig, 0);
+    if thaw {
+        // Signals sent while frozen are delivered now.
+        let _ = write_in(dir, b"cgroup.freeze", b"0\n");
+    }
+    sys::close_quiet(dir);
     signaled
 }
 
@@ -240,6 +321,63 @@ pub fn remove_unit(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `cgroup.procs` reader that hands out `text` in chunks of the given
+    /// sizes (cycled), then optionally fails instead of reporting EOF.
+    fn chunked<'a>(text: &'a [u8], sizes: &'a [usize], fail_at_end: bool) -> impl FnMut(&mut [u8]) -> sys::Res<usize> + 'a {
+        let (mut off, mut k) = (0usize, 0usize);
+        move |buf: &mut [u8]| {
+            if off == text.len() {
+                return if fail_at_end { Err(sys::Errno::IO) } else { Ok(0) };
+            }
+            let n = sizes[k % sizes.len()].min(buf.len()).min(text.len() - off);
+            k += 1;
+            buf[..n].copy_from_slice(&text[off..off + n]);
+            off += n;
+            Ok(n)
+        }
+    }
+
+    fn pids_of(text: &[u8], sizes: &[usize], fail_at_end: bool) -> Vec<i32> {
+        let mut out = Vec::new();
+        for_each_pid(chunked(text, sizes, fail_at_end), |p| out.push(p));
+        out
+    }
+
+    #[test]
+    fn cgroup_procs_beyond_4_kib_are_all_read_and_never_truncated() {
+        // ~3000 PIDs of 1..7 digits: well past the 4 KiB the old reader
+        // stopped at, with lines straddling every chunk boundary.
+        let want: Vec<i32> = (0..3000).map(|i| [7, 42, 913, 4096, 31337, 271828, 4194303][i % 7] + i as i32).collect();
+        let text: String = want.iter().map(|p| format!("{p}\n")).collect();
+        assert!(text.len() > 3 * 4096);
+        for sizes in [&[4096usize][..], &[1], &[3, 7, 1], &[4095, 2, 4096], &[13, 4096, 5]] {
+            assert_eq!(pids_of(text.as_bytes(), sizes, false), want, "chunk sizes {sizes:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_off_line_is_never_taken_for_a_pid() {
+        // The old reader parsed "12" out of a truncated "12345": some other
+        // process entirely. Without its newline a line is not a PID.
+        assert_eq!(pids_of(b"100\n200\n12345", &[4096], false), [100, 200]);
+        assert_eq!(pids_of(b"100\n200\n123", &[5, 1], true), [100, 200]);
+        assert_eq!(pids_of(b"100\n2", &[4], true), [100]);
+        // Exactly 4096 bytes up to a line cut by the end of the buffer.
+        let mut text = "9\n".repeat(2047).into_bytes();
+        text.extend_from_slice(b"77");
+        assert_eq!(text.len(), 4096);
+        assert_eq!(pids_of(&text, &[4096], false).len(), 2047);
+    }
+
+    #[test]
+    fn junk_in_cgroup_procs_is_skipped() {
+        let mut text = b"abc\n\n-5\n99999999999\n".to_vec();
+        text.extend_from_slice(&[b'1'; 5000]);
+        text.extend_from_slice(b"\n4242\n");
+        assert_eq!(pids_of(&text, &[4096], false), [4242]);
+        assert_eq!(pids_of(&text, &[1000, 9], false), [4242]);
+    }
 
     #[test]
     fn limit_formatting() {

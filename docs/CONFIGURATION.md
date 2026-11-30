@@ -14,7 +14,7 @@ The syntax is a strict subset of TOML (`[section]`, `key = value`, basic/literal
 | --- | --- | --- | --- |
 | `log_dir` | string | `"/var/log/graninit"` | Directory for `graninit.log` and per-unit `<name>.log` files |
 | `log_max_bytes` | int | `8388608` (8 MiB) | Maximum log file size before rotating to `<name>.log.1` |
-| `ctrl_alt_del` | string | `"reboot"` | Action on `SIGINT` (Ctrl-Alt-Del): `"reboot"`, `"poweroff"`, or `"ignore"` |
+| `ctrl_alt_del` | string | `"reboot"` | Action on `SIGINT` (Ctrl-Alt-Del): `"reboot"`, `"poweroff"`, or `"ignore"`. PID 1 turns off the kernel's own immediate reset at boot, so the key always comes here (an orderly shutdown) |
 | `shutdown_timeout_ms` | int | `5000` | Grace period after `SIGTERM` before `SIGKILL` during shutdown |
 | `final_timeout_ms` | int | `1000` | After the ordered steps (services, `exec_stop`, hooks): how long the processes left get after `SIGTERM`, and then after the final `kill(-1, SIGKILL)` |
 | `hook_timeout_ms` | int | `15000` | Per-hook timeout for executables in `/etc/graninit/shutdown.d` |
@@ -54,7 +54,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `env` | inline table | `{}` | Per-unit environment variables (override `[env]` and `env_file`) |
 | `env_file` | string \| array | `[]` | Environment file(s) (`KEY=VALUE`); prefix `-` to ignore missing files |
 | `chdir` | string | — | Working directory for the service |
-| `create_dirs` | string \| array | `[]` | Absolute directories created (mode 0755, owned by `user`) before every start, like systemd's `RuntimeDirectory=` |
+| `create_dirs` | string \| array | `[]` | Absolute directories created (mode 0755, owned by `user`) before every start, like systemd's `RuntimeDirectory=`. No component may be a symlink (use `/run/x`, not `/var/run/x`): a path through one is refused and logged, so a service user cannot redirect the ownership change |
 | `user` | string | — | Run as user from `/etc/passwd` (also loads supplementary groups from `/etc/group`) |
 | `group` | string | — | Override primary group from `/etc/group` |
 | `umask` | string | — | Octal file mode creation mask, e.g. `"0022"` or `"0077"` |
@@ -76,7 +76,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `max_backoff_ms` | int | `1000` | Maximum exponential backoff delay |
 | `stop_signal` | string | `"TERM"` | Stop signal (`HUP`, `INT`, `QUIT`, `USR1`, `USR2`, `TERM`) |
 | `stop_timeout_ms` | int | `5000` | Time after `stop_signal` before escalating to `SIGKILL` |
-| `kill_mode` | string | `"group"` | `"group"` (`-pgid`), `"process"` (main PID only), `"cgroup"` (whole subtree), or `"mixed"` |
+| `kill_mode` | string | `"group"` | `"group"` (`-pgid`), `"process"` (main PID only), `"cgroup"` (whole subtree, nested cgroups included; `SIGKILL` through `cgroup.kill`, other signals with the cgroup briefly frozen so no PID can be reused in between), or `"mixed"` |
 | `cgroup` | bool | *(auto)* | Isolate unit in `/sys/fs/cgroup/graninit.slice/<unit>` (auto-enabled when limits/cgroup kill are set) |
 | `cgroup_delegate` | bool | `false` | Delegate subtree controllers under `<unit>` (e.g. for `dockerd`/`containerd`) |
 | `memory_max` | int \| string | — | Cgroup v2 hard memory cap (e.g. `"512M"`, `"4G"`, `"max"`) |

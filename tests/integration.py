@@ -1107,6 +1107,169 @@ def oom_score_adj_and_kexec(t):
     m.wait_gone()
 
 
+def create_dirs_refuse_symlinks(t):
+    """H1: a service user that owns a parent of one of its create_dirs can
+    swap the next component for a symlink. PID 1 (root) must neither chown
+    the symlink's target nor create directories through it."""
+    units = {
+        "app.gran": unit("app", 'exec = ["/bin/graninit", "bench", "oneshot", "app", "/marks"]\ntype = "oneshot"\nuser = "svc"\n'
+                         'create_dirs = ["/srv/app", "/srv/app/data", "/srv/app/link/sub", "/srv/app/ok/deep"]'),
+    }
+    rfs = Rootfs("cdirs", CONF, units)
+    # State after an earlier start: svc owns /srv/app, so it could replace
+    # data with a symlink to a root-owned directory, and add link -> /victim2.
+    os.makedirs(rfs.path("srv/app"))
+    os.chown(rfs.path("srv/app"), 991, 991)
+    for v in ("victim", "victim2"):
+        os.makedirs(rfs.path(v))
+        os.chmod(rfs.path(v), 0o700)
+    os.symlink("/victim", rfs.path("srv/app/data"))
+    os.symlink("/victim2", rfs.path("srv/app/link"))
+    m = Machine(rfs)
+    rfs.marks(["app"])
+    m.wait_state("app", {"done"})
+    st = os.stat(rfs.path("victim"))
+    check((st.st_uid, st.st_gid, st.st_mode & 0o777) == (0, 0, 0o700), f"create_dirs followed the symlink: /victim is now {st.st_uid}:{st.st_gid} {st.st_mode & 0o777:o}")
+    check(not os.path.exists(rfs.path("victim2/sub")), "create_dirs created a directory through a symlinked parent")
+    check(os.stat(rfs.path("victim2")).st_uid == 0, "the symlinked parent's target changed owner")
+    ok = os.stat(rfs.path("srv/app/ok/deep"))
+    check(ok.st_uid == 991, f"a normal create_dirs entry must still be made and given to the user: uid {ok.st_uid}")
+    log = selflog(rfs)
+    for bad in ("/srv/app/data", "/srv/app/link/sub"):
+        check(f"cannot create {bad}" in log and "symlink" in log, f"no error logged for {bad}: {log!r}")
+    t.info("create_dirs never follows a symlink: /victim keeps 0:0 700, nothing made through /srv/app/link")
+
+
+def mountinfo_super_opts(mountpoint):
+    """Superblock options of the mount at `mountpoint`, as the host sees them."""
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            fields = line.split()
+            if fields[4] == mountpoint:
+                return fields[-1].split(",")
+    return []
+
+
+def readonly_root_at_shutdown(t):
+    """H2: PID 1's own log files kept "/" from going read-only (EBUSY).
+
+    The root filesystem here is a tmpfs of its own, so that PID 1's final
+    remount is real; the host sees the superblock's flags afterwards."""
+    d = os.path.join(WORK, "rofs")
+    os.makedirs(d, exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=64m,mode=0755", "graninit-itest-rofs", d], check=True)
+    try:
+        units = {
+            "svc.gran": daemon("svc"),
+            # Its log file stays open in PID 1 after it is done.
+            "talker.gran": unit("talker", 'exec = ["/bin/graninit", "bench", "print", "20"]\ntype = "oneshot"'),
+        }
+        rfs = Rootfs("rofs", CONF, units)
+        m = Machine(rfs)
+        rfs.marks(["svc"])
+        m.wait_state("talker", {"done"})
+        check("line 19" in open(rfs.path("var/log/graninit/talker.log")).read(), "talker output not logged")
+        check(os.path.exists(rfs.path("var/log/graninit/graninit.log")), "graninit.log missing (debug = true)")
+        check("rw" in mountinfo_super_opts(d), "test setup: the root tmpfs is not read-write to begin with")
+        check(m.ctl("poweroff").returncode == 0, "poweroff")
+        m.wait_gone()
+        opts = mountinfo_super_opts(d)
+        check("ro" in opts, f"/ was not remounted read-only at shutdown (superblock options {opts}): a writer was still open")
+        t.info("log files closed before the final remount: / ends read-only")
+    finally:
+        while MACHINES:
+            MACHINES.pop().stop()
+        subprocess.run(["umount", "-l", d], check=False)
+
+
+def cgroup_kill_reaches_every_process(t):
+    """H6: kill_mode = "cgroup" read only the first 4 KiB of cgroup.procs
+    (about 680 five-digit PIDs) and no nested cgroups.
+
+    Every worker runs in a session of its own (as daemons do), so the unit's
+    process group does not reach it: only the cgroup does."""
+    n = 1000
+    many = (
+        "echo 9999 > /proc/sys/kernel/ns_last_pid; i=0; "
+        f"while [ $i -lt {n} ]; do /bin/busybox setsid /bin/graninit bench term w$i /marks & i=$((i+1)); done; wait"
+    )
+    nested = (
+        "/bin/busybox setsid /bin/graninit bench term nested /marks & child=$!; "
+        "/bin/busybox mkdir -p /sys/fs/cgroup/graninit.slice/nested/sub && "
+        "echo $child > /sys/fs/cgroup/graninit.slice/nested/sub/cgroup.procs && /bin/graninit bench mark moved /marks; wait"
+    )
+    rfs = Rootfs("cgkill", CONF, {
+        "many.gran": unit("many", 'exec = ["/bin/sh", "-c", "%s"]\nkill_mode = "cgroup"\nstop_timeout_ms = 20000' % many),
+        "nested.gran": unit("nested", 'exec = ["/bin/sh", "-c", "%s"]\nkill_mode = "cgroup"\ncgroup_delegate = true\nstop_timeout_ms = 20000' % nested),
+    })
+    m = Machine(rfs, cgroup=True)
+    rfs.marks([f"w{i}" for i in range(n)] + ["nested", "moved"], timeout=60)
+    procs = f"{m.cg_host_dir}/graninit.slice/many/cgroup.procs"
+    size = os.path.getsize(procs) or len(open(procs).read())
+    check(size > 4096, f"test setup: cgroup.procs is only {size} bytes")
+
+    check(m.ctl("stop", "many").returncode == 0, "stop many")
+    missing = []
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        missing = [i for i in range(n) if not os.path.exists(rfs.mark(f"w{i}.term"))]
+        if not missing:
+            break
+        time.sleep(0.05)
+    check(not missing, f"{len(missing)} of {n} processes never got SIGTERM (cgroup.procs was {size} bytes), e.g. w{missing[:3]}")
+
+    check(m.ctl("stop", "nested").returncode == 0, "stop nested")
+    rfs.marks(["nested.term"], timeout=5)
+    for unit_name in ("many", "nested"):
+        with open(f"{m.cg_host_dir}/graninit.slice/{unit_name}/cgroup.freeze") as f:
+            check(f.read().strip() == "0", f"{unit_name}'s cgroup was left frozen")
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone(timeout=30)
+    t.info(f"SIGTERM reached all {n} processes ({size} bytes of cgroup.procs) and one in a nested cgroup; cgroups thawed")
+
+
+def reload_with_live_background_output(t):
+    """H8: daemon-reload dropped the output pipe of a unit whose new config
+    was broken while a background process still wrote to it; with the unit
+    list shrunk, PID 1 then indexed past its end and panicked. A reload
+    during a shutdown must be refused."""
+    units = {f"a{i}.gran": oneshot(f"a{i}") for i in range(8)}
+    units["zz-bg.gran"] = unit("zz-bg", 'exec = ["/bin/sh", "-c", "(while :; do echo tick; /bin/busybox sleep 0.05; done) & exit 0"]\ntype = "oneshot"')
+    units["stubborn.gran"] = unit("stubborn", STUBBORN("stubborn-ready") + "\nstop_timeout_ms = 4000")
+    rfs = Rootfs("reload-bg", CONF, units)
+    m = Machine(rfs)
+    rfs.marks([f"a{i}" for i in range(8)] + ["stubborn-ready"])
+    m.wait_state("zz-bg", {"done"})
+    log = rfs.path("var/log/graninit/zz-bg.log")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (os.path.exists(log) and "tick" in open(log).read()):
+        time.sleep(0.02)
+    check("tick" in open(log).read(), "background output never logged")
+
+    # Shrink the unit list and break zz-bg in a way only building the unit
+    # notices (it parses fine, its env_file is missing).
+    for i in range(8):
+        os.remove(rfs.path(f"etc/graninit/services.d/a{i}.gran"))
+    write(rfs.path("etc/graninit/services.d/zz-bg.gran"), units["zz-bg.gran"] + 'env_file = ["/nonexistent.env"]\n')
+    r = m.ctl("daemon-reload")
+    check(r.returncode == 1 and "nonexistent.env" in r.stdout + r.stderr, f"daemon-reload should report the broken unit: rc={r.returncode} {r.stdout!r} {r.stderr!r}")
+    before = os.path.getsize(log)
+    time.sleep(0.6)
+    check(not m.dead(), f"PID 1 died after daemon-reload: {m.collect_stderr()}")
+    check(m.ctl("ping").returncode == 0, "PID 1 stopped answering after daemon-reload")
+    check("panic" not in selflog(rfs), f"PID 1 panicked: {selflog(rfs)[-500:]!r}")
+    check(os.path.getsize(log) > before, "background output after the reload is no longer logged to zz-bg.log")
+    s = m.status("zz-bg")
+    check(s["state"] == "failed" and "invalid configuration" in s["last"], f"zz-bg after reload: {s}")
+
+    # A reload in the middle of a shutdown (stubborn holds it up for 4 s).
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    r = m.ctl("daemon-reload")
+    check(r.returncode == 1 and "shutdown is in progress" in r.stdout + r.stderr, f"daemon-reload during shutdown must be refused: rc={r.returncode} {r.stdout!r} {r.stderr!r}")
+    m.wait_gone(timeout=15)
+    t.info("live background output survives a reload that shrinks the unit list; reload refused during shutdown")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -1125,6 +1288,10 @@ SCENARIOS = [
     cgroup_limits_and_kill_mode,
     oom_score_adj_and_kexec,
     early_boot_universal,
+    create_dirs_refuse_symlinks,
+    readonly_root_at_shutdown,
+    cgroup_kill_reaches_every_process,
+    reload_with_live_background_output,
 ]
 
 

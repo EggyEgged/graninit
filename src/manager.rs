@@ -311,6 +311,11 @@ impl Manager {
         if self.selflog.is_some() || self.silent {
             return;
         }
+        // The final shutdown step has closed it so that the filesystem can go
+        // read-only; reopening it (as `error` would) brings back the EBUSY.
+        if self.shutdown.as_ref().is_some_and(|s| s.phase == crate::shutdown::Phase::Final) {
+            return;
+        }
         let mut path_buf = [0u8; 512];
         let mut out = Out::new(&mut path_buf);
         out.push_str(self.cfg.log_dir.trim_end_matches('/'));
@@ -1161,22 +1166,21 @@ impl Manager {
 
     /// Creates the unit's `create_dirs` (owned by its user) before a start.
     /// Allocation-free: it runs on every restart, after the heap is sealed.
+    ///
+    /// The service user may own a parent of one of these directories (it
+    /// owned the previous one on the list, say), so it could replace a
+    /// component with a symlink: nothing here follows symlinks, and the
+    /// owner is set through the directory's descriptor, never its path.
     fn make_unit_dirs(&mut self, idx: u32) {
-        let u = &self.units[idx as usize];
-        let owner = u.setup.as_ref().and_then(|s| s.user.as_ref()).map(|(uid, gid, _)| (*uid, *gid));
-        let mut failed: Option<sys::Errno> = None;
-        for dir in u.cfg.create_dirs() {
-            let dir = dir.as_bytes();
-            let r = sys::mkdirs(dir, 0o755).and_then(|_| match owner {
-                Some((uid, gid)) => sys::chown(dir, uid, gid),
-                None => Ok(()),
-            });
+        let owner = self.units[idx as usize].setup.as_ref().and_then(|s| s.user.as_ref()).map(|(uid, gid, _)| (*uid, *gid));
+        let n = self.units[idx as usize].cfg.create_dirs().len();
+        for k in 0..n {
+            let r = sys::mkdirs_nofollow(self.units[idx as usize].cfg.create_dirs()[k].as_bytes(), 0o755, owner);
             if let Err(e) = r {
-                failed = Some(e);
+                let u = &self.units[idx as usize];
+                let why = if e == sys::Errno::LOOP { " (a path component is a symlink; symlinks are not followed)" } else { "" };
+                say!(self, error, "{}: cannot create {}: {e}{why}", u.cfg.name, u.cfg.create_dirs()[k]);
             }
-        }
-        if let Some(e) = failed {
-            say!(self, error, "{}: cannot create its create_dirs: {e}", self.units[idx as usize].cfg.name);
         }
     }
 
@@ -1229,6 +1233,9 @@ impl Manager {
     #[cold]
     #[inline(never)]
     pub fn reload_config(&mut self) -> (usize, usize, usize, Vec<String>) {
+        // Callers refuse it during a shutdown: the shutdown holds unit
+        // indices (`exec_stops`) that a reload would reshuffle.
+        debug_assert!(self.shutdown.is_none());
         crate::heap::unseal_heap();
         let res = self.reload_config_inner();
         crate::heap::seal_heap();
@@ -1319,8 +1326,21 @@ impl Manager {
                     dst.restart_after_stop = old.restart_after_stop;
                     dst.completed = old.completed;
                     dst.has_cgroup = old.has_cgroup;
-                } else if let Some(log) = old.log.take() {
-                    sys::close_quiet(log.fd);
+                } else {
+                    // The new configuration is broken and nothing runs. Yet a
+                    // process the old one started in the background may still
+                    // write to the unit's output pipe (or notify socket): the
+                    // placeholder keeps them, and the log they go to. Dropped
+                    // here, they would stay in epoll mapped to the unit's old
+                    // index, which after the reload is some other unit's, or
+                    // past the end of the list.
+                    dst.out_fd = old.out_fd.take();
+                    dst.notify = old.notify.take();
+                    dst.log = old.log.take();
+                    dst.log_path = old.log_path.take();
+                    dst.log_rotated = old.log_rotated.take();
+                    dst.log_warned = old.log_warned;
+                    dst.cfg.output = old.cfg.output;
                 }
             } else if old.pid != 0 || old.out_fd.is_some() || old.notify.is_some() {
                 // Keep live deleted units supervised until stopped.

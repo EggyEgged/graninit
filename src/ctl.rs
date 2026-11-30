@@ -253,6 +253,10 @@ impl Manager {
                 if !privileged {
                     return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
                 }
+                // The shutdown works from unit indices that a reload reshuffles.
+                if self.shutdown.is_some() {
+                    return refuse(out, EXIT_ERROR, verb, ": a shutdown is in progress", "");
+                }
                 let (added, updated, removed, errors) = self.reload_config();
                 kv(out, "units", self.units.len() as u64);
                 kv(out, "added", added as u64);

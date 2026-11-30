@@ -65,6 +65,7 @@ pub mod nr {
     pub const MOUNT: usize = 165;
     pub const UMOUNT2: usize = 166;
     pub const SWAPON: usize = 167;
+    pub const SWAPOFF: usize = 168;
     pub const REBOOT: usize = 169;
     pub const SETHOSTNAME: usize = 170;
     pub const FUTEX: usize = 202;
@@ -80,6 +81,7 @@ pub mod nr {
     pub const SYMLINKAT: usize = 266;
     pub const READLINKAT: usize = 267;
     pub const FCHOWNAT: usize = 260;
+    pub const FCHOWN: usize = 93;
     pub const ACCEPT4: usize = 288;
     pub const SIGNALFD4: usize = 289;
     pub const EPOLL_CREATE1: usize = 291;
@@ -233,6 +235,7 @@ impl Errno {
     pub const NAMETOOLONG: Errno = Errno(36);
     pub const NOSYS: Errno = Errno(38);
     pub const NOTEMPTY: Errno = Errno(39);
+    pub const NOTDIR: Errno = Errno(20);
     pub const LOOP: Errno = Errno(40);
     pub const OVERFLOW: Errno = Errno(75);
     pub const NOTSUP: Errno = Errno(95);
@@ -266,6 +269,7 @@ impl Errno {
             Errno::NAMETOOLONG => "ENAMETOOLONG",
             Errno::NOSYS => "ENOSYS",
             Errno::NOTEMPTY => "ENOTEMPTY",
+            Errno::NOTDIR => "ENOTDIR",
             Errno::LOOP => "ELOOP",
             Errno::OVERFLOW => "EOVERFLOW",
             Errno::NOTSUP => "EOPNOTSUPP",
@@ -305,6 +309,7 @@ pub mod o {
     pub const NOCTTY: i32 = 0o400;
     pub const DIRECTORY: i32 = 0o200000;
     pub const NOFOLLOW: i32 = 0o400000;
+    pub const PATH: i32 = 0o10000000;
     pub const CLOEXEC: i32 = 0o2000000;
 }
 
@@ -372,6 +377,9 @@ pub const RB_AUTOBOOT: usize = 0x01234567;
 pub const RB_HALT_SYSTEM: usize = 0xcdef0123;
 pub const RB_POWER_OFF: usize = 0x4321fedc;
 pub const RB_KEXEC: usize = 0x45584543;
+/// reboot(2) command that makes Ctrl-Alt-Del send SIGINT to PID 1 instead of
+/// resetting the machine on the spot (the kernel's default, `C_A_D = 1`).
+pub const LINUX_REBOOT_CMD_CAD_OFF: usize = 0;
 const LINUX_REBOOT_MAGIC1: usize = 0xfee1dead;
 const LINUX_REBOOT_MAGIC2: usize = 672_274_793;
 
@@ -660,9 +668,13 @@ impl Stat {
 }
 
 fn fstatat(path: &[u8], flags: i32) -> Res<Stat> {
+    fstatat_in(AT_FDCWD, path, flags)
+}
+
+fn fstatat_in(dirfd: RawFd, path: &[u8], flags: i32) -> Res<Stat> {
     let mut b = [0u64; SIZEOF_STAT / 8];
     with_path(path, |p| unsafe {
-        ck(sc4(nr::NEWFSTATAT, AT_FDCWD as usize, p as usize, b.as_mut_ptr() as usize, flags as usize))
+        ck(sc4(nr::NEWFSTATAT, dirfd as usize, p as usize, b.as_mut_ptr() as usize, flags as usize))
     })?;
     let u32_at = |off: usize| {
         let w = b[off / 8];
@@ -723,8 +735,15 @@ pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
 
 /// Visits every entry (except `.` and `..`) in `path` without heap allocation.
-pub fn read_dir_each(path: &[u8], mut f: impl FnMut(&[u8], u8) -> bool) -> Res<()> {
+pub fn read_dir_each(path: &[u8], f: impl FnMut(&[u8], u8) -> bool) -> Res<()> {
     let fd = open(path, o::RDONLY | o::DIRECTORY, 0)?;
+    let res = read_dir_each_fd(fd, f);
+    close_quiet(fd);
+    res
+}
+
+/// [`read_dir_each`] on a directory that is already open (left open).
+pub fn read_dir_each_fd(fd: RawFd, mut f: impl FnMut(&[u8], u8) -> bool) -> Res<()> {
     let mut raw = core::mem::MaybeUninit::<[u8; 8192]>::uninit();
     let buf_ptr = raw.as_mut_ptr() as *mut u8;
     let res = loop {
@@ -738,7 +757,6 @@ pub fn read_dir_each(path: &[u8], mut f: impl FnMut(&[u8], u8) -> bool) -> Res<(
         while off + DIRENT64_OFF_NAME <= n {
             let reclen = u16::from_ne_bytes([buf[off + DIRENT64_OFF_RECLEN], buf[off + DIRENT64_OFF_RECLEN + 1]]) as usize;
             if reclen < DIRENT64_OFF_NAME + 1 || off + reclen > n {
-                close_quiet(fd);
                 return Err(Errno::IO);
             }
             let name = &buf[off + DIRENT64_OFF_NAME..off + reclen];
@@ -746,14 +764,12 @@ pub fn read_dir_each(path: &[u8], mut f: impl FnMut(&[u8], u8) -> bool) -> Res<(
             let name = &name[..end];
             if name != b"." && name != b".." {
                 if !f(name, buf[off + DIRENT64_OFF_TYPE]) {
-                    close_quiet(fd);
                     return Ok(());
                 }
             }
             off += reclen;
         }
     };
-    close_quiet(fd);
     res
 }
 
@@ -933,6 +949,93 @@ pub fn symlink(target: &[u8], linkpath: &[u8]) -> Res<()> {
 /// Changes a path's owner (follows symlinks).
 pub fn chown(path: &[u8], uid: u32, gid: u32) -> Res<()> {
     with_path(path, |p| unsafe { ck(sc5(nr::FCHOWNAT, AT_FDCWD as usize, p as usize, uid as usize, gid as usize, 0)) }).map(|_| ())
+}
+
+/// `openat(2)` relative to `dirfd`; `O_CLOEXEC` is always added.
+pub fn openat(dirfd: RawFd, name: &[u8], flags: i32, mode: u32) -> Res<RawFd> {
+    with_path(name, |p| unsafe {
+        ck(sc4(nr::OPENAT, dirfd as usize, p as usize, (flags | o::CLOEXEC) as usize, mode as usize))
+    })
+    .map(|fd| fd as RawFd)
+}
+
+pub fn mkdirat(dirfd: RawFd, name: &[u8], mode: u32) -> Res<()> {
+    with_path(name, |p| unsafe { ck(sc3(nr::MKDIRAT, dirfd as usize, p as usize, mode as usize)) }).map(|_| ())
+}
+
+/// Changes the owner of an open file. The descriptor must not be `O_PATH`
+/// (the kernel answers EBADF for those).
+pub fn fchown(fd: RawFd, uid: u32, gid: u32) -> Res<()> {
+    unsafe { ck(sc3(nr::FCHOWN, fd as usize, uid as usize, gid as usize)) }.map(|_| ())
+}
+
+/// Opens directory `name` inside `dirfd` without following a symlink there.
+/// A symlink is reported as `ELOOP` whatever the open mode: with `O_PATH`
+/// the kernel says `ENOTDIR` for it, which also covers plain files.
+fn open_dir_nofollow(dirfd: RawFd, name: &[u8], flags: i32) -> Res<RawFd> {
+    match openat(dirfd, name, flags | o::DIRECTORY | o::NOFOLLOW, 0) {
+        Err(Errno::NOTDIR) | Err(Errno::LOOP) => match fstatat_in(dirfd, name, AT_SYMLINK_NOFOLLOW) {
+            Ok(st) if st.is_symlink() => Err(Errno::LOOP),
+            _ => Err(Errno::NOTDIR),
+        },
+        r => r,
+    }
+}
+
+/// Like [`mkdirs`], but safe on paths that other users can write to: every
+/// component is opened relative to its parent's descriptor and never through
+/// a symlink, so nobody can redirect it elsewhere between two steps. Missing
+/// directories are created with `mode`; the last one is then given to
+/// `owner` through its own descriptor (`fchown`, never a path).
+///
+/// Fails with `ELOOP` if any component is a symlink (even one that exists
+/// legitimately, such as `/var/run`: the real path must be used) and
+/// `ENOTDIR` if one is not a directory; nothing is created beyond that point
+/// and nothing is chowned. Allocation-free: it runs on every service start.
+pub fn mkdirs_nofollow(path: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Res<()> {
+    if path.first() != Some(&b'/') {
+        return Err(Errno::INVAL);
+    }
+    let mut dir = open(b"/", o::PATH | o::DIRECTORY, 0)?;
+    let mut comps = path.split(|&b| b == b'/').filter(|c| !c.is_empty() && *c != b".").peekable();
+    // Stays EINVAL for a path without components ("/").
+    let mut res = Err(Errno::INVAL);
+    while let Some(comp) = comps.next() {
+        if comp == b".." {
+            res = Err(Errno::INVAL);
+            break;
+        }
+        let last = comps.peek().is_none();
+        // The last directory is opened readable: fchown() needs a real
+        // descriptor, not an O_PATH one.
+        let flags = if last { o::RDONLY } else { o::PATH };
+        let next = match open_dir_nofollow(dir, comp, flags) {
+            Err(Errno::NOENT) => match mkdirat(dir, comp, mode) {
+                // Created by someone else meanwhile: still checked below.
+                Ok(()) | Err(Errno::EXIST) => open_dir_nofollow(dir, comp, flags),
+                Err(e) => Err(e),
+            },
+            r => r,
+        };
+        match next {
+            Ok(fd) => {
+                close_quiet(dir);
+                dir = fd;
+            }
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        }
+        if last {
+            res = match owner {
+                Some((uid, gid)) => fchown(dir, uid, gid),
+                None => Ok(()),
+            };
+        }
+    }
+    close_quiet(dir);
+    res
 }
 
 pub fn rmdir(path: &[u8]) -> Res<()> {
@@ -1330,6 +1433,10 @@ pub fn swapon(path: &[u8], flags: i32) -> Res<()> {
     with_path(path, |p| unsafe { ck(sc2(nr::SWAPON, p as usize, flags as usize)) }).map(|_| ())
 }
 
+pub fn swapoff(path: &[u8]) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc1(nr::SWAPOFF, p as usize)) }).map(|_| ())
+}
+
 pub fn umount2(target: &[u8], flags: i32) -> Res<()> {
     with_path(target, |p| unsafe { ck(sc2(nr::UMOUNT2, p as usize, flags as usize)) }).map(|_| ())
 }
@@ -1348,4 +1455,97 @@ pub fn reboot(cmd: usize) -> Res<()> {
 
 pub fn ioctl_us(fd: RawFd, req: usize, arg: usize) -> Res<usize> {
     unsafe { ck(sc3(nr::IOCTL, fd as usize, req, arg)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    fn scratch(name: &str) -> String {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("graninit-sys-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The walk refuses symlinks anywhere, so resolve the scratch path itself.
+        std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_string()
+    }
+
+    /// (uid, primary gid, another group this user is in, if any): chgrp to a
+    /// group of our own is the only ownership change an unprivileged test can
+    /// make, and therefore observe.
+    fn ids() -> (u32, u32, Option<u32>) {
+        let uid = unsafe { sc0(nr::GETEUID) } as u32;
+        let gid = std::fs::metadata("/proc/self").unwrap().gid();
+        let mut groups = [0u32; 64];
+        let n = getgroups(&mut groups).unwrap_or(0);
+        (uid, gid, groups[..n].iter().copied().find(|&g| g != gid))
+    }
+
+    #[test]
+    fn mkdirs_nofollow_creates_and_owns_through_the_descriptor() {
+        let base = scratch("mk");
+        let (uid, gid, other) = ids();
+        let want_gid = other.unwrap_or(gid);
+        let path = format!("{base}/a/b/c");
+        // O_PATH descriptors make fchown() fail with EBADF: Ok here means the
+        // leaf was opened for real.
+        mkdirs_nofollow(path.as_bytes(), 0o755, Some((uid, want_gid))).unwrap();
+        let md = std::fs::metadata(&path).unwrap();
+        assert!(md.is_dir());
+        assert_eq!((md.uid(), md.gid()), (uid, want_gid));
+        // Only the last directory changes owner; an existing tree is fine.
+        assert_eq!(std::fs::metadata(format!("{base}/a/b")).unwrap().gid(), gid);
+        mkdirs_nofollow(path.as_bytes(), 0o755, None).unwrap();
+        mkdirs_nofollow(format!("{base}//a/./b/").as_bytes(), 0o755, None).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mkdirs_nofollow_refuses_a_symlinked_leaf() {
+        // The H1 attack: the service user owns /var/lib/app (its previous
+        // create_dirs entry) and swaps /var/lib/app/data for a symlink to
+        // something it wants PID 1 to chown to it.
+        let base = scratch("leaf");
+        let (uid, gid, other) = ids();
+        std::fs::create_dir(format!("{base}/victim")).unwrap();
+        std::fs::create_dir(format!("{base}/app")).unwrap();
+        symlink(format!("{base}/victim"), format!("{base}/app/data")).unwrap();
+        let before = std::fs::metadata(format!("{base}/victim")).unwrap();
+        let r = mkdirs_nofollow(format!("{base}/app/data").as_bytes(), 0o755, Some((uid, other.unwrap_or(gid))));
+        assert_eq!(r, Err(Errno::LOOP));
+        let after = std::fs::metadata(format!("{base}/victim")).unwrap();
+        assert_eq!((after.uid(), after.gid(), after.mode()), (before.uid(), before.gid(), before.mode()), "the symlink target was changed");
+        // A symlink to a file is refused the same way (not as "not a directory").
+        std::fs::write(format!("{base}/secret"), "x").unwrap();
+        symlink(format!("{base}/secret"), format!("{base}/app/file")).unwrap();
+        assert_eq!(mkdirs_nofollow(format!("{base}/app/file").as_bytes(), 0o755, Some((uid, gid))), Err(Errno::LOOP));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mkdirs_nofollow_never_creates_through_a_symlinked_parent() {
+        let base = scratch("mid");
+        std::fs::create_dir(format!("{base}/real")).unwrap();
+        symlink("real", format!("{base}/link")).unwrap();
+        let r = mkdirs_nofollow(format!("{base}/link/sub/deeper").as_bytes(), 0o755, None);
+        assert_eq!(r, Err(Errno::LOOP));
+        // A path-based mkdirs would have created real/sub/deeper.
+        assert!(!std::path::Path::new(&format!("{base}/real/sub")).exists(), "created a directory through the symlink");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mkdirs_nofollow_rejects_odd_paths() {
+        let base = scratch("odd");
+        std::fs::write(format!("{base}/file"), "x").unwrap();
+        assert_eq!(mkdirs_nofollow(format!("{base}/file/sub").as_bytes(), 0o755, None), Err(Errno::NOTDIR));
+        assert_eq!(mkdirs_nofollow(format!("{base}/x/../y").as_bytes(), 0o755, None), Err(Errno::INVAL));
+        assert!(!std::path::Path::new(&format!("{base}/y")).exists());
+        assert_eq!(mkdirs_nofollow(b"relative/dir", 0o755, None), Err(Errno::INVAL));
+        assert_eq!(mkdirs_nofollow(b"/", 0o755, None), Err(Errno::INVAL));
+        assert_eq!(mkdirs_nofollow(b"", 0o755, None), Err(Errno::INVAL));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
