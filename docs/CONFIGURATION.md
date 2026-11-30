@@ -54,7 +54,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `env` | inline table | `{}` | Per-unit environment variables (override `[env]` and `env_file`) |
 | `env_file` | string \| array | `[]` | Environment file(s) (`KEY=VALUE`); prefix `-` to ignore missing files |
 | `chdir` | string | — | Working directory for the service |
-| `create_dirs` | string \| array | `[]` | Absolute directories created (mode 0755, owned by `user`) before every start, like systemd's `RuntimeDirectory=`. No component may be a symlink (use `/run/x`, not `/var/run/x`): a path through one is refused and logged, so a service user cannot redirect the ownership change |
+| `create_dirs` | string \| array | `[]` | Absolute directories created (mode 0755, owned by `user`) before every start, like systemd's `RuntimeDirectory=`. Entries under `/var/run` and `/var/lock` are made in `/run` and `/run/lock` when those are the usual symlinks. No other component may be a symlink: a path through one is refused and logged, so a service user cannot redirect the ownership change |
 | `user` | string | — | Run as user from `/etc/passwd` (also loads supplementary groups from `/etc/group`) |
 | `group` | string | — | Override primary group from `/etc/group` |
 | `umask` | string | — | Octal file mode creation mask, e.g. `"0022"` or `"0077"` |
@@ -76,7 +76,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `max_backoff_ms` | int | `1000` | Maximum exponential backoff delay |
 | `stop_signal` | string | `"TERM"` | Stop signal (`HUP`, `INT`, `QUIT`, `USR1`, `USR2`, `TERM`) |
 | `stop_timeout_ms` | int | `5000` | Time after `stop_signal` before escalating to `SIGKILL` |
-| `kill_mode` | string | `"group"` | `"group"` (`-pgid`), `"process"` (main PID only), `"cgroup"` (whole subtree, nested cgroups included; `SIGKILL` through `cgroup.kill`, other signals with the cgroup briefly frozen so no PID can be reused in between), or `"mixed"` |
+| `kill_mode` | string | `"group"` | `"group"` (`-pgid`; members of the group that outlive the main process get until `stop_timeout_ms`, then `SIGKILL`), `"process"` (main PID only), `"cgroup"` (whole subtree, nested cgroups included; `SIGKILL` through `cgroup.kill`, other signals with the cgroup briefly frozen so no PID can be reused in between), or `"mixed"` |
 | `cgroup` | bool | *(auto)* | Isolate unit in `/sys/fs/cgroup/graninit.slice/<unit>` (auto-enabled when limits/cgroup kill are set) |
 | `cgroup_delegate` | bool | `false` | Delegate subtree controllers under `<unit>` (e.g. for `dockerd`/`containerd`) |
 | `memory_max` | int \| string | — | Cgroup v2 hard memory cap (e.g. `"512M"`, `"4G"`, `"max"`) |

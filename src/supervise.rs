@@ -1,7 +1,7 @@
 //! The event loop: how exits, output, readiness notifications and timers
 //! reach the state machine.
 
-use crate::config::{CtrlAltDel, Kind, Output, Restart};
+use crate::config::{CtrlAltDel, KillMode, Kind, Output, Restart};
 use crate::fmt::Out;
 use crate::heap::{MmapBuf, MmapRegion};
 use crate::manager::{
@@ -20,6 +20,11 @@ use crate::manager::{
 use crate::sys::{self, RawFd};
 use crate::time;
 use crate::unit::{Last, LogSink, State, Timer};
+
+/// Most work one readable descriptor gets per event-loop tick (see
+/// `drain_output`): 4 x 64 KiB of service output, 16 notify datagrams.
+const OUTPUT_READS_PER_TICK: u32 = 4;
+const NOTIFY_READS_PER_TICK: u32 = 16;
 
 /// Formats a raw wait status as `exit 0`, `signal 15` or `stopped`.
 struct StatusText(i32);
@@ -86,7 +91,7 @@ impl Manager {
             FD_SIGNAL => self.handle_signals(),
             FD_LISTENER => self.ctl_accept(),
             FD_CONN => self.ctl_readable(fd),
-            FD_OUTPUT => self.drain_output(kind.unit, fd),
+            FD_OUTPUT => self.drain_output(kind.unit, fd, OUTPUT_READS_PER_TICK),
             FD_NOTIFY => self.drain_notify(kind.unit, fd),
             _ => {}
         }
@@ -127,8 +132,10 @@ impl Manager {
     pub(crate) fn reap(&mut self) {
         loop {
             match sys::wait_any_nohang() {
-                Ok((0, _)) => return,
+                Ok((0, _)) => break,
                 Ok((pid, status)) => {
+                    // A spawn that timed out kept its memory until now.
+                    crate::exec::reaped(pid);
                     // Low byte 0x7f means stopped and 0xffff means continued;
                     // neither is an exit.
                     if status & 0xff == 0x7f || status as u32 == 0xffff {
@@ -147,9 +154,10 @@ impl Manager {
                         }
                     }
                 }
-                Err(_) => return,
+                Err(_) => break,
             }
         }
+        self.check_stopping_groups();
     }
 
     fn on_exit(&mut self, idx: u32, status: i32) {
@@ -157,30 +165,38 @@ impl Manager {
         let signal = status & 0x7f;
         let exited = signal == 0;
         let code = status >> 8;
-        {
+        let (old_pid, kill_timer) = {
             let u = &mut self.units[idx as usize];
+            let old = (u.pid, u.timer.filter(|(t, _)| *t == Timer::Kill));
             u.pid = 0;
             u.timer = None;
             u.last = if exited { Last::Code(code) } else { Last::Signal(signal) };
-        }
+            old
+        };
         self.live = self.live.saturating_sub(1);
         dbg!(self, "exit {}: {} ({status:#x}), live -> {}", self.units[idx as usize].cfg.name, StatusText(status), self.live);
-        // The writer is gone, so this drains the pipe to EOF and closes it.
+        // The writer is gone, so this normally drains the pipe to EOF and
+        // closes it (a pipe holds at most 1 MiB); output still flowing from
+        // processes it left behind is read on later ticks.
         if let Some(fd) = self.units[idx as usize].out_fd {
-            self.drain_output(idx, fd);
+            self.drain_output(idx, fd, 16);
         }
         self.close_notify(idx);
 
         match self.units[idx as usize].state {
             State::Stopping => {
-                let again = self.units[idx as usize].restart_after_stop;
-                self.units[idx as usize].restart_after_stop = false;
-                if again {
-                    self.set_state(idx, State::Waiting);
-                    self.pending.push(idx);
+                // The main process is gone, but the stop signal went to its
+                // whole process group: members that ignore it must not just
+                // carry on unsupervised. The stop goes on until they exit or
+                // the kill deadline SIGKILLs them.
+                let group = self.units[idx as usize].cfg.kill_mode == KillMode::Group;
+                if group && old_pid > 0 && sys::kill_group(old_pid, 0).is_ok() {
+                    let u = &mut self.units[idx as usize];
+                    u.stop_pgid = old_pid;
+                    u.timer = Some(kill_timer.unwrap_or((Timer::Kill, now + ms(u.cfg.stop_timeout_ms))));
+                    self.groups_stopping += 1;
                 } else {
-                    self.units[idx as usize].want = false;
-                    self.set_state(idx, State::Dead);
+                    self.finish_stop(idx);
                 }
             }
             // Stopped while the process was in fact already gone.
@@ -198,6 +214,38 @@ impl Manager {
                 Kind::Daemon => self.plan_restart(idx, now, exited, code),
             },
             _ => {}
+        }
+    }
+
+    /// The end of a stop: down for good, or up again for a restart.
+    pub(crate) fn finish_stop(&mut self, idx: u32) {
+        if self.units[idx as usize].stop_pgid != 0 {
+            self.units[idx as usize].stop_pgid = 0;
+            self.groups_stopping = self.groups_stopping.saturating_sub(1);
+        }
+        let again = self.units[idx as usize].restart_after_stop;
+        self.units[idx as usize].restart_after_stop = false;
+        if again {
+            self.set_state(idx, State::Waiting);
+            self.pending.push(idx);
+        } else {
+            self.units[idx as usize].want = false;
+            self.set_state(idx, State::Dead);
+        }
+    }
+
+    /// Finishes the stops whose process group has emptied (called after
+    /// reaping, which is when its last members disappear).
+    fn check_stopping_groups(&mut self) {
+        if self.groups_stopping == 0 {
+            return;
+        }
+        for idx in 0..self.units.len() as u32 {
+            let pgid = self.units[idx as usize].stop_pgid;
+            if pgid != 0 && sys::kill_group(pgid, 0) == Err(sys::Errno::SRCH) {
+                self.units[idx as usize].timer = None;
+                self.finish_stop(idx);
+            }
         }
     }
 
@@ -273,6 +321,10 @@ impl Manager {
                 None => {}
             }
         }
+        if let Some(at) = self.ctl_deadline() {
+            let ms_left = at.saturating_sub(now) / 1_000_000;
+            earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+        }
         if let Some(s) = &self.shutdown {
             let mut consider = |at: u64| {
                 let ms_left = at.saturating_sub(now) / 1_000_000;
@@ -294,6 +346,7 @@ impl Manager {
     }
 
     fn fire_timers(&mut self, now: u64) {
+        self.ctl_expire(now);
         let mut real_cache: Option<u64> = None;
         for idx in 0..self.units.len() as u32 {
             let due = match self.units[idx as usize].timer {
@@ -319,11 +372,22 @@ impl Manager {
                         self.set_state(idx, State::Waiting);
                         self.pending.push(idx);
                     } else if self.units[idx as usize].want {
-                        // Non-overlapping: skip this trigger if previous run is still live.
-                        self.arm_schedule(idx, now);
+                        // Non-overlapping: skip this trigger while the previous
+                        // run is live. Only the timer moves: the unit stays
+                        // what it is (running), so `stop` still signals it.
+                        self.rearm_schedule(idx, now);
                     }
                 }
-                Timer::Kill => self.signal_unit(idx, sys::SIGKILL),
+                Timer::Kill => {
+                    let pgid = self.units[idx as usize].stop_pgid;
+                    if pgid != 0 {
+                        // The main process exited; its group outstayed the deadline.
+                        let _ = sys::kill_group(pgid, sys::SIGKILL);
+                        self.finish_stop(idx);
+                    } else {
+                        self.signal_unit(idx, sys::SIGKILL);
+                    }
+                }
                 Timer::Ready => {
                     say!(
                         self,
@@ -348,7 +412,8 @@ impl Manager {
     fn drain_notify(&mut self, idx: u32, fd: RawFd) {
         let mut buf = [0u8; 4096];
         let mut at_eof = false;
-        loop {
+        // Level-triggered: whatever is left is reported again next tick.
+        for _ in 0..NOTIFY_READS_PER_TICK {
             match sys::read(fd, &mut buf) {
                 Ok(0) => {
                     at_eof = true;
@@ -384,12 +449,16 @@ impl Manager {
         let _ = sys::write_all(self.console, bytes);
     }
 
-    /// Reads everything currently in the pipe. At EOF the pipe is closed,
-    /// which is also how a stopped service's last words get logged.
-    fn drain_output(&mut self, idx: u32, fd: RawFd) {
+    /// Reads what is in the pipe, at most `reads` chunks of 64 KiB: a
+    /// service writing as fast as it can must not keep PID 1 here (reaping,
+    /// signals and the control socket wait meanwhile). The pipe stays
+    /// readable, so level-triggered epoll brings PID 1 back next tick. At EOF
+    /// the pipe is closed, which is also how a stopped service's last words
+    /// get logged.
+    fn drain_output(&mut self, idx: u32, fd: RawFd, reads: u32) {
         let mut buf = core::mem::replace(&mut self.inbuf, MmapRegion::empty());
         let mut eof = false;
-        loop {
+        for _ in 0..reads {
             match sys::read(fd, &mut buf) {
                 Ok(0) => {
                     eof = true;
@@ -397,7 +466,7 @@ impl Manager {
                 }
                 Ok(n) => self.write_output(idx, &buf[..n]),
                 Err(sys::Errno::AGAIN) => break,
-                Err(sys::Errno::INTR) => continue,
+                Err(sys::Errno::INTR) => {}
                 Err(_) => {
                     eof = true;
                     break;
@@ -587,6 +656,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_running_scheduled_job_is_signalled_on_stop_even_after_its_timer_fired() {
+        // Today a schedule is re-armed only when its job exits, so its timer
+        // cannot fire mid-run; if it ever does, the job must stay a running
+        // job: `stop` used to mark it stopped without signalling it.
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        let mut ucfg = crate::config::UnitCfg::new("job", "t");
+        ucfg.kind = Kind::Oneshot;
+        ucfg.every_ns = Some(200_000_000);
+        ucfg.kill_mode = crate::config::KillMode::Process;
+        let mut u = crate::unit::Unit::new(ucfg);
+        let mut child = std::process::Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        u.pid = child.id() as i32;
+        u.want = true;
+        m.units.push(u);
+        m.set_state(0, State::Starting);
+        m.units[0].timer = Some((Timer::Scheduled, 0));
+        m.fire_timers(1);
+        assert_eq!(m.units[0].state, State::Starting, "a running job's state was overwritten by its timer");
+        assert!(matches!(m.units[0].timer, Some((Timer::Scheduled, _))), "next trigger not armed");
+        m.request_stop(0, false);
+        assert_eq!(m.units[0].state, State::Stopping);
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(sys::SIGTERM), "the running job was not signalled");
+        for fd in [m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
+    }
+
+    #[test]
     fn events_for_units_that_no_longer_exist_are_retired_not_a_panic() {
         // What a `daemon-reload` that shrank the unit list used to leave
         // behind: a live output pipe (and notify socket) still mapped to the
@@ -605,9 +707,10 @@ mod tests {
         for fd in [r, n1] {
             let kind = m.fd_kind(fd);
             assert_eq!(kind.unit, 7);
+            let was = sys::fstat(fd).unwrap();
             m.handle_event(fd, kind, sys::EPOLIN);
             assert_eq!(m.fd_kind(fd).kind, FD_FREE, "fd {fd} still registered");
-            assert_eq!(sys::fcntl(fd, sys::F_GETFD), Err(sys::Errno::BADF), "fd {fd} still open");
+            assert!(!sys::still_open(fd, &was), "fd {fd} still open");
         }
         for fd in [w, n2, m.sigfd, m.epfd, m.devnull] {
             sys::close_quiet(fd);

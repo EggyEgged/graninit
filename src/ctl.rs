@@ -19,6 +19,16 @@ use crate::unit::State;
 
 const PATH: &[u8] = b"/run/graninit/control";
 const MAX_CONNS: usize = 128;
+/// Of `MAX_CONNS`, the slots only root (or the uid PID 1 runs as) may use:
+/// other users can never lock it out of its own init.
+const RESERVED: usize = 8;
+/// Connections one unprivileged uid may hold at once.
+const PER_UID: usize = 4;
+/// A client that has sent nothing for this long is disconnected (a request
+/// is one packet, sent right after connecting).
+pub const IDLE_NS: u64 = 2_000_000_000;
+/// Connections accepted per event-loop tick (see `drain_output`).
+const ACCEPTS_PER_TICK: usize = 16;
 /// Maximum size of a request packet.
 const REQUEST_MAX: usize = 16 << 10;
 /// Largest payload sent in one packet.
@@ -31,8 +41,46 @@ pub const EXIT_FAILED: u32 = 4;
 
 pub struct Ctl {
     pub fd: RawFd,
-    /// (descriptor, peer uid) of connected clients.
-    pub conns: Vec<(RawFd, u32)>,
+    /// Connected clients; preallocated for `MAX_CONNS`, never grows.
+    pub conns: Vec<Conn>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Conn {
+    pub fd: RawFd,
+    /// The peer's uid (SO_PEERCRED, at connect time).
+    pub uid: u32,
+    pub privileged: bool,
+    /// Boot clock when it was accepted.
+    pub since: u64,
+}
+
+/// What to do with a new connection, given those already open.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Admit {
+    Accept,
+    Refuse,
+    /// Accept after closing `conns[i]`, the oldest unprivileged client.
+    Evict(usize),
+}
+
+pub(crate) fn admit(conns: &[Conn], uid: u32, privileged: bool) -> Admit {
+    if privileged {
+        if conns.len() < MAX_CONNS {
+            return Admit::Accept;
+        }
+        return match conns.iter().enumerate().filter(|(_, c)| !c.privileged).min_by_key(|(_, c)| c.since) {
+            Some((i, _)) => Admit::Evict(i),
+            None => Admit::Refuse,
+        };
+    }
+    let unprivileged = conns.iter().filter(|c| !c.privileged).count();
+    let mine = conns.iter().filter(|c| !c.privileged && c.uid == uid).count();
+    if mine >= PER_UID || unprivileged >= MAX_CONNS - RESERVED || conns.len() >= MAX_CONNS {
+        Admit::Refuse
+    } else {
+        Admit::Accept
+    }
 }
 
 const HELP: &str = "\
@@ -106,16 +154,27 @@ impl Manager {
 
     pub(crate) fn ctl_accept(&mut self) {
         let Some(listener) = self.ctl.as_ref().map(|c| c.fd) else { return };
-        loop {
+        // Level-triggered: connections still queued are reported again.
+        for _ in 0..ACCEPTS_PER_TICK {
             let Ok(fd) = sys::accept4(listener) else { return };
-            let Some(ctl) = self.ctl.as_mut() else { return };
-            if ctl.conns.len() >= MAX_CONNS {
-                sys::close_quiet(fd);
-                continue;
-            }
+            // Who it is decides whether there is room for it.
             let uid = sys::peer_cred(fd).map(|c| c.uid).unwrap_or(u32::MAX);
+            let privileged = uid == 0 || uid == self.owner;
+            let Some(ctl) = self.ctl.as_ref() else { return };
+            match admit(&ctl.conns, uid, privileged) {
+                Admit::Refuse => {
+                    sys::close_quiet(fd);
+                    continue;
+                }
+                Admit::Evict(i) => {
+                    let old = ctl.conns[i].fd;
+                    self.ctl_disconnect(old);
+                }
+                Admit::Accept => {}
+            }
             if self.fd_register(fd, FD_CONN, 0, sys::EPOLIN).is_ok() {
-                self.ctl.as_mut().map(|c| c.conns.push((fd, uid)));
+                let since = time::now_ns();
+                self.ctl.as_mut().map(|c| c.conns.push(Conn { fd, uid, privileged, since }));
             }
         }
     }
@@ -123,15 +182,32 @@ impl Manager {
     fn ctl_disconnect(&mut self, fd: RawFd) {
         self.fd_close(fd);
         if let Some(ctl) = self.ctl.as_mut() {
-            if let Some(i) = ctl.conns.iter().position(|&(f, _)| f == fd) {
+            if let Some(i) = ctl.conns.iter().position(|c| c.fd == fd) {
                 ctl.conns.swap_remove(i);
             }
         }
     }
 
+    /// Disconnects clients that have sent nothing for [`IDLE_NS`].
+    pub(crate) fn ctl_expire(&mut self, now: u64) {
+        let mut k = 0;
+        while let Some(c) = self.ctl.as_ref().and_then(|ctl| ctl.conns.get(k).copied()) {
+            if now.saturating_sub(c.since) >= IDLE_NS {
+                self.ctl_disconnect(c.fd); // swap_remove: look at slot k again
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    /// When the oldest client will have been idle too long, if any.
+    pub(crate) fn ctl_deadline(&self) -> Option<u64> {
+        self.ctl.as_ref()?.conns.iter().map(|c| c.since.saturating_add(IDLE_NS)).min()
+    }
+
     /// One request per connection: read it, answer, close.
     pub(crate) fn ctl_readable(&mut self, fd: RawFd) {
-        let uid = self.ctl.as_ref().and_then(|c| c.conns.iter().find(|&&(f, _)| f == fd)).map_or(u32::MAX, |(_, u)| *u);
+        let uid = self.ctl.as_ref().and_then(|c| c.conns.iter().find(|c| c.fd == fd)).map_or(u32::MAX, |c| c.uid);
         let mut request = [0u8; REQUEST_MAX];
         let n = match sys::recv(fd, &mut request) {
             Ok(n) if n > 0 => n,
@@ -520,5 +596,61 @@ impl Manager {
             }
         }
         (true, EXIT_OK)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill(conns: &mut Vec<Conn>, uid: u32, privileged: bool, n: usize) -> usize {
+        let mut accepted = 0;
+        for _ in 0..n {
+            let since = conns.len() as u64;
+            match admit(conns, uid, privileged) {
+                Admit::Accept => {
+                    conns.push(Conn { fd: conns.len() as i32, uid, privileged, since });
+                    accepted += 1;
+                }
+                Admit::Evict(i) => {
+                    conns.swap_remove(i);
+                    conns.push(Conn { fd: 1000 + accepted as i32, uid, privileged, since: 10_000 });
+                    accepted += 1;
+                }
+                Admit::Refuse => {}
+            }
+        }
+        accepted
+    }
+
+    #[test]
+    fn one_user_cannot_hold_more_than_four_connections() {
+        let mut conns = Vec::new();
+        assert_eq!(fill(&mut conns, 65534, false, 128), PER_UID);
+        // Another user still gets in, and root certainly.
+        assert_eq!(fill(&mut conns, 1000, false, 10), PER_UID);
+        assert_eq!(fill(&mut conns, 0, true, 3), 3);
+    }
+
+    #[test]
+    fn unprivileged_users_together_never_take_roots_slots() {
+        let mut conns = Vec::new();
+        // 40 users x 4: only MAX_CONNS - RESERVED fit.
+        let total: usize = (0..40).map(|u| fill(&mut conns, 2000 + u, false, PER_UID)).sum();
+        assert_eq!(total, MAX_CONNS - RESERVED);
+        assert_eq!(fill(&mut conns, 0, true, RESERVED), RESERVED, "root must get its reserved slots");
+        assert_eq!(conns.len(), MAX_CONNS);
+        // Full: root then pushes out the oldest unprivileged client.
+        let oldest = conns.iter().filter(|c| !c.privileged).min_by_key(|c| c.since).unwrap().fd;
+        assert_eq!(admit(&conns, 0, true), Admit::Evict(conns.iter().position(|c| c.fd == oldest).unwrap()));
+        assert_eq!(fill(&mut conns, 0, true, 20), 20, "root locked out of a full table");
+        assert_eq!(admit(&conns, 3000, false), Admit::Refuse);
+    }
+
+    #[test]
+    fn a_table_full_of_root_refuses_even_root() {
+        let mut conns = Vec::new();
+        assert_eq!(fill(&mut conns, 0, true, MAX_CONNS), MAX_CONNS);
+        assert_eq!(admit(&conns, 0, true), Admit::Refuse);
     }
 }

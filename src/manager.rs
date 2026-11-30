@@ -136,6 +136,8 @@ pub struct Manager {
     pub live: u32,
     /// Number of units whose start job is unfinished (waiting or starting).
     pub starting: u32,
+    /// Units stopping until their process group empties (`Unit::stop_pgid`).
+    pub groups_stopping: u32,
     /// CLOCK_BOOTTIME when PID 1 started.
     pub t0: u64,
     /// When the last boot-time start job finished.
@@ -198,6 +200,7 @@ impl Manager {
             pending: Vec::new(),
             live: 0,
             starting: 0,
+            groups_stopping: 0,
             t0,
             boot_done: None,
             shutdown: None,
@@ -466,6 +469,10 @@ impl Manager {
 
     fn build_unit(&mut self, cfg: UnitCfg, shared_env: &Rc<EnvBlock>) -> Result<Unit, String> {
         let name = cfg.name.clone();
+        let mut cfg = cfg;
+        if !cfg.create_dirs().is_empty() {
+            cfg.normalize_create_dirs(crate::config::run_alias_holds);
+        }
         let mut u = Unit::new(cfg);
         if let Some(tty) = u.cfg.tty.clone() {
             u.tty_path = Some(if tty.starts_with('/') { tty.into_bytes() } else { format!("/dev/{tty}").into_bytes() });
@@ -603,25 +610,39 @@ impl Manager {
         }
     }
 
-    /// Arms the next scheduled trigger (`cron` or `every`) for unit `idx`.
+    /// The next trigger of unit `idx`'s `cron` or `every` schedule, if it
+    /// has one that fires again.
+    fn next_trigger(&self, idx: u32, now_boot: u64) -> Option<(Timer, u64)> {
+        let u = &self.units[idx as usize];
+        if let Some(spec) = u.cfg.cron {
+            spec.next_after(time::realtime_ns()).map(|next_real| (Timer::Cron, next_real as u64))
+        } else {
+            u.cfg.every_ns.map(|interval| (Timer::Scheduled, now_boot.saturating_add(interval)))
+        }
+    }
+
+    /// Arms the next scheduled trigger (`cron` or `every`) for unit `idx`,
+    /// whose job is not running.
     pub(crate) fn arm_schedule(&mut self, idx: u32, now_boot: u64) {
-        let (cron, every) = {
-            let u = &self.units[idx as usize];
-            (u.cfg.cron, u.cfg.every_ns)
-        };
-        if let Some(spec) = cron {
-            let real = time::realtime_ns();
-            if let Some(next_real) = spec.next_after(real) {
-                self.units[idx as usize].timer = Some((Timer::Cron, next_real as u64));
+        match self.next_trigger(idx, now_boot) {
+            Some(t) => {
+                self.units[idx as usize].timer = Some(t);
                 self.set_state(idx, State::Scheduled);
-            } else {
+            }
+            // A cron expression that never matches again.
+            None if self.units[idx as usize].cfg.cron.is_some() => {
                 self.units[idx as usize].want = false;
                 self.set_state(idx, State::Dead);
             }
-        } else if let Some(interval) = every {
-            self.units[idx as usize].timer = Some((Timer::Scheduled, now_boot.saturating_add(interval)));
-            self.set_state(idx, State::Scheduled);
+            None => {}
         }
+    }
+
+    /// Re-arms the schedule of a unit whose previous job is still running:
+    /// only the timer changes. Its state stays that of a running job, so that
+    /// stopping it signals the process.
+    pub(crate) fn rearm_schedule(&mut self, idx: u32, now_boot: u64) {
+        self.units[idx as usize].timer = self.next_trigger(idx, now_boot);
     }
 
     /// Starts everything wanted at boot, in dependency order, in one pass.
@@ -725,14 +746,16 @@ impl Manager {
                 self.set_state(idx, State::Waiting);
                 self.pending.push(idx);
             }
-            State::Waiting | State::Scheduled => {
+            State::Waiting | State::Scheduled if self.units[idx as usize].pid == 0 => {
                 // Cancel a pending backoff or schedule timer and run now.
                 self.units[idx as usize].want = true;
                 self.units[idx as usize].timer = None;
                 self.set_state(idx, State::Waiting);
                 self.pending.push(idx);
             }
-            State::Starting | State::Active => self.units[idx as usize].want = true,
+            // Running (a scheduled job still running its last trigger may
+            // show as Waiting or Scheduled): never start a second copy.
+            State::Waiting | State::Scheduled | State::Starting | State::Active => self.units[idx as usize].want = true,
             State::Stopping => {
                 self.units[idx as usize].want = true;
                 self.units[idx as usize].restart_after_stop = true;
@@ -752,6 +775,14 @@ impl Manager {
     /// Stops a unit. With `restart`, it comes back up as soon as it has exited
     /// (or immediately if nothing is running).
     pub(crate) fn request_stop(&mut self, idx: u32, restart: bool) {
+        // Already stopping, waiting for the rest of its process group: the
+        // kill deadline stays as it is.
+        if self.units[idx as usize].stop_pgid != 0 {
+            let unit = &mut self.units[idx as usize];
+            unit.want = restart;
+            unit.restart_after_stop = restart;
+            return;
+        }
         let now = time::now_ns();
         let (stop_signal, stop_timeout) = {
             let u = &self.units[idx as usize];
@@ -767,7 +798,7 @@ impl Manager {
                     self.request_start(idx);
                 }
             }
-            State::Waiting | State::Scheduled => {
+            State::Waiting | State::Scheduled if unit.pid == 0 => {
                 // Nothing is running, so there is nothing to stop.
                 self.close_notify(idx);
                 if restart {
@@ -789,7 +820,8 @@ impl Manager {
                     self.pending.push(idx);
                 }
             }
-            State::Starting | State::Active | State::Stopping => {
+            // Also a scheduled job still running when its next trigger came.
+            State::Waiting | State::Scheduled | State::Starting | State::Active | State::Stopping => {
                 if restart {
                     unit.restart_after_stop = true;
                 }
@@ -868,7 +900,7 @@ impl Manager {
         } else {
             let u = &self.units[idx as usize];
             let can_pool = u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || u.cfg.ready == Ready::Notify;
-            self.spawn_unit(idx, if can_pool { pool } else { None });
+            self.spawn_unit(idx, pool, can_pool);
         }
     }
 
@@ -969,9 +1001,11 @@ impl Manager {
 
     /// Starts the unit's process. Everything it needs is set up first; the
     /// clone itself then only has to dup descriptors and exec.
-    fn spawn_unit(&mut self, idx: u32, pool: Option<&mut BootPool>) {
+    /// `pool`: the boot pool, if it is still running; `use_pool`: whether
+    /// this unit may start in it (otherwise it is spawned synchronously).
+    fn spawn_unit(&mut self, idx: u32, pool: Option<&mut BootPool>, use_pool: bool) {
         let now = time::now_ns();
-        let pooled = pool.is_some();
+        let pooled = pool.is_some() && use_pool;
         // A previous incarnation may have left its output pipe behind (a
         // grandchild still holding the write end); it must not accumulate.
         self.close_output(idx);
@@ -1079,7 +1113,8 @@ impl Manager {
         let spawned = if failure.is_none() {
             match self.units[idx as usize].setup.as_ref() {
                 Some(setup) => {
-                    let r = if let Some(bp) = pool {
+                    let (pool_spawn, pool_for_drain) = if use_pool { (pool, None) } else { (None, pool) };
+                    let r = if let Some(bp) = pool_spawn {
                         let setup_ptr = setup as *const ExecSetup;
                         // SAFETY: `self.units` is fixed for the duration of
                         // `start_boot_set` and `bp.pool.drain()` completes
@@ -1090,6 +1125,13 @@ impl Manager {
                             })
                         }
                     } else {
+                        if let Some(bp) = pool_for_drain {
+                            // Pool children are still in our memory: one with
+                            // its own oom_score_adj would leak it into them.
+                            if setup.oom_score_adj != crate::exec::DEFAULT_OOM_SCORE_ADJ {
+                                bp.pool.drain(&mut |u, pid, e| bp.fails.push((u, pid, e)));
+                            }
+                        }
                         setup.spawn(&fds[..nfds], ctty, true)
                     };
                     match r {
@@ -1326,6 +1368,7 @@ impl Manager {
                     dst.restart_after_stop = old.restart_after_stop;
                     dst.completed = old.completed;
                     dst.has_cgroup = old.has_cgroup;
+                    dst.stop_pgid = old.stop_pgid;
                 } else {
                     // The new configuration is broken and nothing runs. Yet a
                     // process the old one started in the background may still
@@ -1417,6 +1460,7 @@ impl Manager {
         self.pids = PidMap::with_capacity(new_units.len() + 16);
         self.live = 0;
         self.starting = 0;
+        self.groups_stopping = 0;
         for (i, u) in new_units.iter().enumerate() {
             let idx = i as u32;
             if u.pid > 0 {
@@ -1425,6 +1469,9 @@ impl Manager {
             }
             if matches!(u.state, State::Waiting | State::Starting) {
                 self.starting += 1;
+            }
+            if u.stop_pgid != 0 {
+                self.groups_stopping += 1;
             }
             if let Some(fd) = u.out_fd {
                 if fd >= 0 && (fd as usize) < MAX_FDS {

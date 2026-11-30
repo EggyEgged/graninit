@@ -372,7 +372,16 @@ impl Manager {
                 }
             }
             Phase::ExecStops | Phase::Hooks => {
-                if wait_pid != 0 {
+                if wait_pid != 0 && now >= final_at {
+                    // A helper that SIGKILL does not end is stuck in the kernel
+                    // (a hung NFS umount, a dying disk). It must not hold the
+                    // machine up past the shutdown's hard deadline: leave it
+                    // behind, as the kill step leaves any such process.
+                    say!(self, error, "shutdown helper {wait_pid} stuck, skipped");
+                    wait_pid = 0;
+                    transition = Some((phase, Phase::Kill));
+                    progress = true;
+                } else if wait_pid != 0 {
                     if now >= wait_deadline {
                         let _ = sys::kill(wait_pid, sys::SIGKILL);
                         wait_deadline = now + ms(1000);
@@ -859,6 +868,44 @@ mod tests {
     }
 
     #[test]
+    fn a_stuck_shutdown_helper_cannot_hold_the_machine_past_final_at() {
+        // A helper in uninterruptible sleep survives every SIGKILL and is
+        // never reaped: here a pid that does not exist plays it (kill() is
+        // harmless, and nothing will ever reap it).
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        let stuck = i32::MAX;
+        m.shutdown = Some(Shutdown {
+            action: sys::RB_POWER_OFF,
+            at: 0,
+            kill_at: 1_000,
+            final_at: 2_000,
+            phase: Phase::ExecStops,
+            exec_stops: Vec::new(),
+            hooks: Vec::new(),
+            killed_services: true,
+            wait_pid: stuck,
+            wait_deadline: 100,
+            killed_all: false,
+            strays_termed_until: 0,
+        });
+        // Past its own deadline but before final_at: SIGKILL again, keep waiting.
+        assert!(m.advance_shutdown(1_500));
+        let s = m.shutdown.as_ref().unwrap();
+        assert_eq!((s.phase, s.wait_pid), (Phase::ExecStops, stuck));
+        // At final_at the helper is left behind and the shutdown moves on.
+        // (Only one step: the kill step would signal every process we can see.)
+        assert!(m.advance_shutdown(2_000));
+        let s = m.shutdown.as_ref().unwrap();
+        assert_eq!((s.phase, s.wait_pid), (Phase::Kill, 0), "shutdown still waiting for a helper that will never exit");
+        for fd in [m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
+    }
+
+    #[test]
     fn release_writers_closes_every_log_and_pipe_and_nothing_reopens_them() {
         let dir = scratch("release");
         let _ = std::fs::remove_dir_all(&dir);
@@ -897,9 +944,10 @@ mod tests {
             killed_all: true,
             strays_termed_until: 0,
         });
+        let was: Vec<(i32, sys::Stat)> = fds.iter().map(|&fd| (fd, sys::fstat(fd).unwrap())).collect();
         m.release_writers();
-        for fd in fds {
-            assert_eq!(sys::fcntl(fd, sys::F_GETFD), Err(sys::Errno::BADF), "fd {fd} still open");
+        for (fd, st) in &was {
+            assert!(!sys::still_open(*fd, st), "fd {fd} still open");
         }
         assert!(m.units.iter().all(|u| u.log.is_none() && u.out_fd.is_none()));
         assert!(m.selflog.is_none());

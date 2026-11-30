@@ -143,6 +143,11 @@ fn ok<T: ToString>(what: T) -> Check {
     Ok(what.to_string())
 }
 
+const NO_SCRATCH_TEXT: &str = "FAIL  scratch         cannot create a private directory in /run or /tmp\n";
+/// Kept with the rest of the command-line tool's text, out of PID 1's pages.
+#[link_section = ".graninit.cold"]
+static NO_SCRATCH: [u8; NO_SCRATCH_TEXT.len()] = crate::fmt::const_bytes(NO_SCRATCH_TEXT);
+
 /// Exercises every kernel interface graninit depends on. Exit status is the
 /// number of failed checks, so `graninit selftest` doubles as a smoke test
 /// on an unfamiliar kernel or container.
@@ -157,8 +162,33 @@ pub fn selftest() -> i32 {
             print(2, format!("FAIL  {name:<14} {e}\n").as_bytes());
         }
     };
-    let tag = format!("graninit-selftest-{}", sys::getpid());
-    let tmp = format!("/tmp/{tag}");
+    // Every file below goes into a directory made fresh for this run: mode
+    // 0700 under a random name (mkdir fails on anything already there,
+    // symlinks included), in /run, or in /tmp when /run is not writable
+    // (unprivileged). The old fixed /tmp/graninit-selftest-<pid>.* names let
+    // a local user plant symlinks there and have root (install.sh runs this)
+    // truncate whatever they pointed at.
+    let private_dir = || -> Option<String> {
+        for base in ["/run", "/tmp"] {
+            for _ in 0..16 {
+                let mut r = [0u8; 8];
+                if sys::getrandom(&mut r) != Ok(8) {
+                    return None;
+                }
+                let dir = format!("{base}/graninit-selftest.{:016x}", u64::from_ne_bytes(r));
+                match sys::mkdir(dir.as_bytes(), 0o700) {
+                    Ok(()) => return Some(dir),
+                    Err(sys::Errno::EXIST) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        None
+    };
+    let Some(tmp) = private_dir() else {
+        print(2, &NO_SCRATCH);
+        return 1;
+    };
 
     check("clock", &|| {
         let boot = time::now_ns();
@@ -171,8 +201,13 @@ pub fn selftest() -> i32 {
     });
 
     check("file-io", &|| {
-        let path = format!("{tmp}.io");
-        sys::write_file(path.as_bytes(), b"hello\n", 0o644).map_err(|e| format!("write: {e}"))?;
+        let path = format!("{tmp}/io");
+        // A new file only: never through a symlink, never over anything.
+        let flags = sys::o::WRONLY | sys::o::CREAT | sys::o::EXCL | sys::o::NOFOLLOW;
+        let fd = sys::open(path.as_bytes(), flags, 0o600).map_err(|e| format!("create: {e}"))?;
+        let written = sys::write_all(fd, b"hello\n");
+        sys::close_quiet(fd);
+        written.map_err(|e| format!("write: {e}"))?;
         let back = sys::read_file(path.as_bytes(), 1024).map_err(|e| format!("read: {e}"))?;
         let size = sys::stat(path.as_bytes()).map_err(|e| format!("stat: {e}"))?.size;
         let _ = sys::unlink(path.as_bytes());
@@ -195,7 +230,7 @@ pub fn selftest() -> i32 {
     });
 
     check("dirs", &|| {
-        let base = format!("{tmp}.d");
+        let base = format!("{tmp}/d");
         let deep = format!("{base}/a/b");
         sys::mkdirs(deep.as_bytes(), 0o755).map_err(|e| format!("mkdirs: {e}"))?;
         let names: Vec<String> = sys::read_dir(format!("{base}/a").as_bytes()).map_err(|e| format!("read_dir: {e}"))?.into_iter().map(|e| e.name).collect();
@@ -259,7 +294,7 @@ pub fn selftest() -> i32 {
     });
 
     check("unix-socket", &|| {
-        let path = format!("{tmp}.sock");
+        let path = format!("{tmp}/sock");
         let listener = sys::socket(sys::SOCK_SEQPACKET).map_err(|e| format!("socket: {e}"))?;
         let sa = sys::SockAddrUn::new(path.as_bytes()).map_err(|e| format!("address: {e}"))?;
         sys::bind(listener, &sa).map_err(|e| format!("bind: {e}"))?;
@@ -410,6 +445,7 @@ pub fn selftest() -> i32 {
         }
     });
 
+    let _ = sys::rmdir(tmp.as_bytes());
     print(1, format!("{} checks failed\n", failed).as_bytes());
     failed
 }
@@ -574,6 +610,45 @@ pub fn render_systemd_gran(unit_name: &str, service: &[u8], timer: Option<&[u8]>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selftest_never_writes_through_a_planted_symlink() {
+        // What a local user could do before: guess the PID of a root
+        // `graninit selftest` and plant symlinks at its fixed /tmp names.
+        // In-process, the PID is ours, so plant them for ourselves.
+        let pid = sys::getpid();
+        let dir = std::env::temp_dir().join(format!("graninit-m3-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("victim-dir")).unwrap();
+        std::fs::write(dir.join("victim"), "precious\n").unwrap();
+        let planted = [
+            (format!("/tmp/graninit-selftest-{pid}.io"), dir.join("victim")),
+            (format!("/tmp/graninit-selftest-{pid}.d"), dir.join("victim-dir")),
+            (format!("/tmp/graninit-selftest-{pid}.sock"), dir.join("victim-sock")),
+        ];
+        for (link, target) in &planted {
+            let _ = std::fs::remove_file(link);
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        let before: Vec<_> = std::fs::read_dir("/tmp").unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        selftest();
+        let victim = std::fs::read_to_string(dir.join("victim")).unwrap();
+        let in_dir: Vec<_> = std::fs::read_dir(dir.join("victim-dir")).unwrap().collect();
+        let leftovers: Vec<_> = std::fs::read_dir("/tmp")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("graninit-selftest.") && !before.contains(n))
+            .collect();
+        for (link, _) in &planted {
+            let _ = std::fs::remove_file(link);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(victim, "precious\n", "selftest wrote through the planted symlink");
+        assert!(in_dir.is_empty(), "selftest created directories through the planted symlink");
+        assert!(!dir.join("victim-sock").exists());
+        assert!(leftovers.is_empty(), "selftest left its scratch directory behind: {leftovers:?}");
+    }
 
     #[test]
     fn converts_systemd_service_and_timer() {

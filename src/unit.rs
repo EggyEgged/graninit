@@ -151,6 +151,7 @@ pub fn write_spawn_error(e: &SpawnError, unit: &Unit, out: &mut Out) {
         }
         Stage::Cgroup => out.push_str("cannot attach cgroup"),
         Stage::Clone => out.push_str("cannot fork"),
+        Stage::Timeout => out.push_str("stuck before execve, killed"),
         Stage::Internal => out.push_str("internal spawn error"),
     }
     out.push_str(": ");
@@ -211,6 +212,10 @@ pub struct Unit {
     pub completed: bool,
     /// Unit has its own cgroup directory `/sys/fs/cgroup/graninit.slice/<name>`.
     pub has_cgroup: bool,
+    /// Stopping, `kill_mode = "group"`: the main process has exited but
+    /// members of its process group (this pgid) have not. The stop is over
+    /// when they are gone, or at the kill deadline, when they are SIGKILLed.
+    pub stop_pgid: i32,
 }
 
 impl Unit {
@@ -244,6 +249,7 @@ impl Unit {
             restart_after_stop: false,
             completed: false,
             has_cgroup: false,
+            stop_pgid: 0,
         }
     }
 

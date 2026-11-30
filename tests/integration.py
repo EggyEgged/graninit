@@ -105,7 +105,7 @@ class Rootfs:
 class Machine:
     """graninit running as PID 1 of its own namespaces."""
 
-    def __init__(self, rfs, close_stdin=False, init_args="", cgroup=False):
+    def __init__(self, rfs, close_stdin=False, init_args="", cgroup=False, close_stdout=False):
         self.rfs = rfs
         self.cg_host_dir = None
         d = rfs.dir
@@ -116,7 +116,7 @@ class Machine:
             f": > {d}/dev/null && mount --bind /dev/null {d}/dev/null && "
             f": > {d}/dev/console && mount --bind /dev/null {d}/dev/console && "
         )
-        stdin = "exec 0<&-; " if close_stdin else ""
+        stdin = ("exec 0<&-; " if close_stdin else "") + ("exec 1>&-; " if close_stdout else "")
         pre_unshare = ""
         cg = []
         wait_go = ""
@@ -1270,6 +1270,226 @@ def reload_with_live_background_output(t):
     t.info("live background output survives a reload that shrinks the unit list; reload refused during shutdown")
 
 
+def var_run_create_dirs(t):
+    """H1 follow-up: create_dirs under /var/run (a symlink to /run on every
+    FHS 3 system) is made in /run, while a symlink inside it is still refused."""
+    units = {
+        "app.gran": unit("app", 'exec = ["/bin/sh", "-c", "/bin/busybox stat -c %u /run/app > /marks/runapp"]\ntype = "oneshot"\nuser = "svc"\ncreate_dirs = ["/var/run/app"]'),
+        # The service user then swaps in a symlink to something it wants.
+        "evil.gran": unit("evil", 'exec = ["/bin/sh", "-c", "/bin/busybox ln -s /victim /run/app/sub && /bin/graninit bench mark evil /marks"]\ntype = "oneshot"\nuser = "svc"\nafter = ["app"]'),
+        "app2.gran": unit("app2", 'exec = ["/bin/graninit", "bench", "mark", "app2", "/marks"]\ntype = "oneshot"\nuser = "svc"\nafter = ["evil"]\ncreate_dirs = ["/var/run/app/sub"]'),
+    }
+    rfs = Rootfs("varrun", CONF, units)
+    os.symlink("../run", rfs.path("var/run"))
+    os.makedirs(rfs.path("victim"))
+    os.chmod(rfs.path("victim"), 0o700)
+    m = Machine(rfs)
+    rfs.marks(["runapp", "evil", "app2"])
+    check(rfs.mark_text("runapp").strip() == "991", f"/var/run/app was not created as /run/app for svc: {rfs.mark_text('runapp')!r} {selflog(rfs)[-400:]!r}")
+    st = os.stat(rfs.path("victim"))
+    check((st.st_uid, st.st_mode & 0o777) == (0, 0o700), f"create_dirs followed /run/app/sub: /victim is {st.st_uid} {st.st_mode & 0o777:o}")
+    check("cannot create /run/app/sub" in selflog(rfs), f"symlinked /run/app/sub not reported: {selflog(rfs)[-400:]!r}")
+    t.info("/var/run/app made as /run/app (owned by svc); a symlink planted at /run/app/sub still refused")
+
+
+def output_flood_does_not_starve_pid1(t):
+    """H3: a service writing as fast as it can kept PID 1 in its read loop:
+    no control socket, no reaping, no restarts."""
+    units = {
+        "flood.gran": unit("flood", 'exec = ["/bin/busybox", "yes", "a line of output from a service that never stops writing"]'),
+        "victim.gran": daemon("victim"),
+    }
+    rfs = Rootfs("flood", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["victim"])
+    log = rfs.path("var/log/graninit/flood.log")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (os.path.exists(log) and os.path.getsize(log) > 1 << 20):
+        time.sleep(0.02)
+    time.sleep(0.3)
+    t0 = time.monotonic()
+    r = m.ctl("ping", timeout=5)
+    ping_ms = (time.monotonic() - t0) * 1000
+    check(r.returncode == 0, f"PID 1 does not answer while a service floods its output: {r.stderr}")
+    before = m.status("victim")
+    check(m.ctl("signal", "victim", "KILL", timeout=5).returncode == 0, "signal victim")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        s = m.status("victim")
+        if s["state"] == "running" and s["pid"] not in (0, before["pid"]):
+            break
+        time.sleep(0.02)
+    check(s["pid"] not in (0, before["pid"]) and s["restarts"] > before["restarts"], f"killed service never reaped and restarted under the flood: {s}")
+    check(m.ctl("poweroff", timeout=5).returncode == 0, "poweroff")
+    m.wait_gone(timeout=15)
+    t.info(f"under a `yes` flood: ping in {ping_ms:.0f} ms, a killed service reaped and restarted")
+
+
+def control_socket_lockout(t):
+    """H4: 128 idle connections from one unprivileged user locked root out of
+    the control socket for good."""
+    rfs = Rootfs("ctl-dos", CONF, {"svc.gran": daemon("svc")})
+    m = Machine(rfs)
+    rfs.marks(["svc"])
+    path = rfs.path("run/graninit/control")
+    report_r, report_w = os.pipe()
+    go_r, go_w = os.pipe()
+    child = os.fork()
+    if child == 0:  # an unprivileged local user, inside the guest
+        try:
+            import socket
+            os.close(report_r)
+            os.close(go_w)
+            ns = os.open(f"/proc/{m.pid1}/ns/mnt", os.O_RDONLY)
+            os.setns(ns, os.CLONE_NEWNS)
+            os.setgroups([])
+            os.setgid(65534)
+            os.setuid(65534)
+            socks = []
+            for _ in range(128):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                try:
+                    s.connect(path)
+                    socks.append(s)
+                except OSError:
+                    s.close()
+
+            def alive():
+                n = 0
+                for s in socks:
+                    try:
+                        if s.recv(16, socket.MSG_DONTWAIT) == b"":
+                            continue
+                    except BlockingIOError:
+                        n += 1
+                    except OSError:
+                        pass
+                return n
+
+            time.sleep(0.5)
+            os.write(report_w, f"{len(socks)} {alive()}\n".encode())
+            os.read(go_r, 1)
+            time.sleep(2.5)
+            os.write(report_w, f"{alive()}\n".encode())
+        finally:
+            os._exit(0)
+    os.close(report_w)
+    os.close(go_r)
+    reader = os.fdopen(report_r)
+    connected, held = map(int, reader.readline().split())
+    check(connected == 128, f"test setup: only {connected} connections made")
+    check(held == 4, f"one unprivileged user holds {held} of 128 connections (the cap is 4)")
+    t0 = time.monotonic()
+    r = m.ctl("status", "svc", timeout=5)
+    root_ms = (time.monotonic() - t0) * 1000
+    check(r.returncode == 0 and "running" in r.stdout, f"root locked out while a user holds connections: rc={r.returncode} {r.stdout!r} {r.stderr!r}")
+    os.write(go_w, b"g")
+    later = int(reader.readline())
+    os.waitpid(child, 0)
+    check(later == 0, f"{later} idle connections still open after 2.5 s")
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info(f"128 idle connections as nobody: 4 held, root answered in {root_ms:.0f} ms, idle ones closed after 2 s")
+
+
+def stalled_spawn_times_out(t):
+    """H5: a child that never reaches execve (here: it joins a frozen cgroup,
+    as one SIGSTOPped after setuid or stuck on a hung mount would sit) froze
+    PID 1 for good. Now it is killed after 5 s and reported."""
+    units = {
+        "stall.gran": unit("stall", 'exec = ["/bin/graninit", "bench", "daemon", "stall", "/marks"]\ncgroup = true\nboot = false\nrestart = "never"'),
+        "victim.gran": daemon("victim"),
+    }
+    rfs = Rootfs("stall", CONF, units)
+    m = Machine(rfs, cgroup=True)
+    rfs.marks(["victim"])
+    cg = f"{m.cg_host_dir}/graninit.slice/stall"
+    with open(f"{cg}/cgroup.freeze", "w") as f:
+        f.write("1\n")
+    t0 = time.monotonic()
+    r = m.ctl("start", "stall", timeout=20)
+    took = time.monotonic() - t0
+    check(r.returncode == 4 and "stuck before execve" in r.stdout + r.stderr, f"start of a stalled unit: rc={r.returncode} {r.stdout!r} {r.stderr!r}")
+    check(4.5 <= took < 9, f"start took {took:.1f}s (the spawn timeout is 5 s)")
+    # The stuck child was SIGKILLed (a frozen task still dies of it) and reaped.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and open(f"{cg}/cgroup.procs").read().strip():
+        time.sleep(0.05)
+    check(not open(f"{cg}/cgroup.procs").read().strip(), "the timed-out child is still alive")
+    with open(f"{cg}/cgroup.freeze", "w") as f:
+        f.write("0\n")
+    # PID 1 goes on supervising.
+    before = m.status("victim")
+    check(m.ctl("signal", "victim", "KILL").returncode == 0, "signal victim")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and m.status("victim")["pid"] in (0, before["pid"]):
+        time.sleep(0.02)
+    check(m.status("victim")["pid"] not in (0, before["pid"]), "victim not restarted after the stalled spawn")
+    check(not os.path.exists(rfs.mark("stall")), "the stalled child ran after all")
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info(f"spawn stuck before execve: killed and reported after {took:.1f} s; supervision continued")
+
+
+def running_scheduled_job_stops(t):
+    """M1, end to end: `stop` on a periodic job that is still running signals
+    it. (The schedule is re-armed only when a job exits, so the old "marked
+    scheduled while running" state cannot be reached from outside; the unit
+    test a_running_scheduled_job_is_signalled_on_stop_even_after_its_timer_fired
+    drives the state machine into it.)"""
+    units = {"job.gran": unit("job", 'exec = ["/bin/graninit", "bench", "term", "job", "/marks"]\ntype = "oneshot"\nevery = "200ms"')}
+    rfs = Rootfs("sched-stop", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["job"])
+    time.sleep(0.7)  # three triggers come while the first run goes on
+    s = m.status("job")
+    check(s["pid"] != 0, f"job not running: {s}")
+    check(m.ctl("stop", "job").returncode == 0, "stop job")
+    rfs.marks(["job.term"], timeout=3)
+    m.wait_state("job", {"stopped"})
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info(f"a job still running at its next trigger ({s['state']}) gets SIGTERM on stop")
+
+
+def group_stragglers_are_killed(t):
+    """M2: kill_mode = "group": when the main process died of the stop signal
+    at once, members of its group that ignored it were left running."""
+    units = {"grp.gran": unit("grp", 'exec = ["/bin/sh", "/grp-main.sh"]\nstop_timeout_ms = 600')}
+    rfs = Rootfs("group-stop", CONF, units)
+    write(rfs.path("grp-main.sh"), "/bin/sh /grp-child.sh &\nexec /bin/busybox sleep 1000\n", 0o755)
+    write(rfs.path("grp-child.sh"), "trap '' TERM\necho $$ > /marks/grp-child\nwhile :; do /bin/busybox sleep 1; done\n", 0o755)
+    m = Machine(rfs)
+    rfs.marks(["grp-child"])
+    child = int(rfs.mark_text("grp-child"))
+    t0 = time.monotonic()
+    check(m.ctl("stop", "grp").returncode == 0, "stop grp")
+    m.wait_state("grp", {"stopped"}, timeout=5)
+    took = time.monotonic() - t0
+    alive = subprocess.run(["nsenter", "--target", str(m.pid1), "--pid", "--mount", "--root", "--", "/bin/sh", "-c", f"kill -0 {child} 2>/dev/null"]).returncode == 0
+    check(not alive, f"group member {child} that ignored SIGTERM survived the stop")
+    check(0.4 <= took < 3, f"stop took {took:.2f}s (stop_timeout_ms = 600)")
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info(f"a group member ignoring SIGTERM is SIGKILLed at the deadline ({took * 1000:.0f} ms)")
+
+
+def inherit_stdout_survives_cloexec(t):
+    """M4: started without fd 1, PID 1 filled it with its own close-on-exec
+    /dev/null, and an `output = "inherit"` service then had no stdout."""
+    units = {"inh.gran": unit("inh", 'exec = ["/bin/sh", "-c", "[ -e /proc/self/fd/1 ] && echo open > /marks/fd1 || echo closed > /marks/fd1"]\ntype = "oneshot"\noutput = "inherit"')}
+    rfs = Rootfs("inherit-fd1", CONF, units)
+    m = Machine(rfs, close_stdout=True)
+    rfs.marks(["fd1"])
+    with open(f"/proc/{m.pid1}/fdinfo/1") as f:
+        flags = int(next(l for l in f if l.startswith("flags:")).split()[1], 8)
+    check(flags & 0o2000000 == 0, f"PID 1's fd 1 is close-on-exec (flags {flags:o})")
+    check(rfs.mark_text("fd1").strip() == "open", f"the inherit service started without fd 1: {rfs.mark_text('fd1')!r}")
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info("PID 1 started without fd 1: its replacement is inheritable and the service has a stdout")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -1292,6 +1512,13 @@ SCENARIOS = [
     readonly_root_at_shutdown,
     cgroup_kill_reaches_every_process,
     reload_with_live_background_output,
+    var_run_create_dirs,
+    output_flood_does_not_starve_pid1,
+    control_socket_lockout,
+    stalled_spawn_times_out,
+    running_scheduled_job_stops,
+    group_stragglers_are_killed,
+    inherit_stdout_survives_cloexec,
 ]
 
 

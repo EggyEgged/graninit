@@ -90,6 +90,8 @@ pub mod nr {
     pub const PRLIMIT64: usize = 302;
     pub const SYNCFS: usize = 306;
     pub const PRCTL: usize = 157;
+    pub const KCMP: usize = 312;
+    pub const GETRANDOM: usize = 318;
     pub const STATFS: usize = 137;
 }
 
@@ -349,7 +351,8 @@ pub const SO_PEERCRED: i32 = 17;
 pub const SO_RCVTIMEO: i32 = 20;
 
 pub const CLONE_VM: usize = 0x100;
-pub const CLONE_VFORK: usize = 0x4000;
+/// kcmp(2) type: do two processes share one address space?
+pub const KCMP_VM: usize = 1;
 pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 pub const FUTEX_WAIT: usize = 0;
 
@@ -618,6 +621,11 @@ pub fn writev_all(fd: RawFd, iovs: &mut [IoVec]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// Moves `fd`'s file offset to `off` from the start.
+pub fn seek_to(fd: RawFd, off: u64) -> Res<()> {
+    unsafe { ck(sc3(nr::LSEEK, fd as usize, off as usize, 0 /* SEEK_SET */)) }.map(|_| ())
 }
 
 pub fn close(fd: RawFd) -> Res<()> {
@@ -1242,49 +1250,6 @@ pub fn clock_nanosleep(clk: i32, ns: u64) {
 
 // ----------------------------------------------------------------- spawning
 
-/// Spawns a child sharing VM (`CLONE_VM | CLONE_VFORK | SIGCHLD`) on a
-/// dedicated stack (`stack_top`, 16-byte aligned). `child(ctx)` must never
-/// return (it must call `execve` or `exit_group`).
-///
-/// Using a dedicated child stack makes `vfork` completely immune to compiler
-/// stack-slot reuse while avoiding both page-table copying and error-pipe
-/// syscalls (the child writes any spawn error directly into shared memory).
-///
-/// # Safety
-/// `stack_top` must point to the top of a valid writable stack region large
-/// enough for `child` to run until `execve`/`exit_group`.
-#[inline(never)]
-pub unsafe fn clone_vfork(
-    stack_top: *mut u8,
-    child: unsafe extern "C" fn(*mut core::ffi::c_void) -> !,
-    ctx: *mut core::ffi::c_void,
-) -> Res<i32> {
-    let flags = CLONE_VM | CLONE_VFORK | SIGCHLD as usize;
-    let sp = (stack_top as usize & !15) - 16;
-    *(sp as *mut usize) = ctx as usize;
-    *((sp + 8) as *mut usize) = child as usize;
-    let r: isize;
-    asm!(
-        "syscall",
-        "test rax, rax",
-        "jnz 2f",
-        "pop rdi",
-        "pop rsi",
-        "call rsi",
-        "ud2",
-        "2:",
-        inlateout("rax") nr::CLONE as isize => r,
-        in("rdi") flags,
-        in("rsi") sp,
-        in("rdx") 0usize,
-        in("r10") 0usize,
-        in("r8") 0usize,
-        lateout("rcx") _,
-        lateout("r11") _,
-    );
-    ck(r).map(|p| p as i32)
-}
-
 /// Spawns a child sharing VM (`CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD`) on
 /// `stack_top` WITHOUT `CLONE_VFORK`, so the parent returns immediately (~5 us)
 /// with zero page-table duplication and zero COW faults.
@@ -1327,11 +1292,25 @@ pub unsafe fn clone_vm_async(
     ck(r).map(|p| p as i32)
 }
 
-/// Sleeps until `*addr != expected` (woken by kernel `CLONE_CHILD_CLEARTID`).
+/// Fills `buf` from the kernel's random pool (getrandom(2)).
+pub fn getrandom(buf: &mut [u8]) -> Res<usize> {
+    unsafe { ck(sc3(nr::GETRANDOM, buf.as_mut_ptr() as usize, buf.len(), 0)) }
+}
+
+/// Whether processes `a` and `b` share an address space (kcmp(2)); `Err` if
+/// the kernel cannot tell us (no CONFIG_KCMP, no ptrace access).
+pub fn same_vm(a: i32, b: i32) -> Res<bool> {
+    unsafe { ck(sc5(nr::KCMP, a as usize, b as usize, KCMP_VM, 0, 0)) }.map(|r| r == 0)
+}
+
+/// Sleeps until `*addr != expected` (woken by kernel `CLONE_CHILD_CLEARTID`)
+/// or `ns` nanoseconds have passed, whichever comes first (spurious wakeups
+/// are possible: callers check `*addr` again).
 #[inline]
-pub fn futex_wait(addr: *const u32, expected: u32) {
+pub fn futex_wait_timeout(addr: *const u32, expected: u32, ns: u64) {
+    let ts = Timespec { sec: (ns / 1_000_000_000) as i64, nsec: (ns % 1_000_000_000) as i64 };
     // Must use non-private FUTEX_WAIT to match kernel `mm_release`'s FUTEX_WAKE.
-    let _ = unsafe { sc6(nr::FUTEX, addr as usize, FUTEX_WAIT, expected as usize, 0, 0, 0) };
+    let _ = unsafe { sc6(nr::FUTEX, addr as usize, FUTEX_WAIT, expected as usize, &ts as *const Timespec as usize, 0, 0) };
 }
 
 // --------------------------------------------------------------------- epoll
@@ -1455,6 +1434,14 @@ pub fn reboot(cmd: usize) -> Res<()> {
 
 pub fn ioctl_us(fd: RawFd, req: usize, arg: usize) -> Res<usize> {
     unsafe { ck(sc3(nr::IOCTL, fd as usize, req, arg)) }
+}
+
+/// Tests only: whether `fd` still refers to the file `was` describes. Other
+/// test threads may reuse a closed descriptor's number at once, so "closed"
+/// is "EBADF, or now some other file".
+#[cfg(test)]
+pub(crate) fn still_open(fd: RawFd, was: &Stat) -> bool {
+    matches!(fstat(fd), Ok(now) if (now.dev, now.ino) == (was.dev, was.ino))
 }
 
 #[cfg(test)]

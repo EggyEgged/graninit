@@ -691,10 +691,20 @@ const WORKERS: usize = 16;
 /// the stack (4 KiB each for long ones).
 const WORKER_STACK: usize = 32 << 10;
 
+/// How long a mount worker may take. A mount stuck in the kernel (a dead
+/// device) would otherwise hold up PID 1, and so the boot, for good; this is
+/// systemd's default mount timeout.
+pub const WORKER_TIMEOUT_NS: u64 = 90_000_000_000;
+
 /// Runs `op` on every job, up to 16 at a time, each in its own `CLONE_VM`
 /// child (no page-table copy, so starting one costs microseconds). Results
-/// are in job order. A single job runs inline.
+/// are in job order. A single job runs inline. A worker still busy after
+/// `timeout_ns` is killed and its job reported as `ETIMEDOUT`.
 pub fn run_parallel<T: 'static>(jobs: &[T], op: ParallelOp<T>) -> Vec<Res<()>> {
+    run_parallel_within(jobs, op, WORKER_TIMEOUT_NS)
+}
+
+pub fn run_parallel_within<T: 'static>(jobs: &[T], op: ParallelOp<T>, timeout_ns: u64) -> Vec<Res<()>> {
     if jobs.len() <= 1 {
         return jobs.iter().map(op).collect();
     }
@@ -717,18 +727,42 @@ pub fn run_parallel<T: 'static>(jobs: &[T], op: ParallelOp<T>) -> Vec<Res<()>> {
                     // No process to spare: do it ourselves.
                     let r = op(unsafe { &*slot.job });
                     slot.result.store(r.err().map_or(0, |e| e.0.max(1) as u32), Ordering::Release);
+                    slot.ctid.store(0, Ordering::Release);
                     0
                 }
             };
         }
+        let deadline = crate::time::now_ns().saturating_add(timeout_ns);
+        let mut stuck = false;
         for (k, slot) in slots.iter().enumerate() {
             if pids[k] != 0 {
+                if !crate::exec::wait_released(&slot.ctid, deadline) {
+                    let _ = sys::kill(pids[k], sys::SIGKILL);
+                    stuck = true;
+                    results.push(Err(Errno::TIMEDOUT));
+                    continue;
+                }
                 let _ = sys::wait_pid(pids[k]);
             }
             results.push(match slot.result.load(Ordering::Acquire) {
                 0 => Ok(()),
                 e => Err(Errno(e as i32)),
             });
+        }
+        if stuck {
+            // A killed worker may still be inside the kernel, using its stack;
+            // when it finally exits the kernel clears its ctid in `slots`.
+            // Neither may ever be reused: give both up, and the remaining
+            // chunks fresh stacks (the stuck worker is reaped as an orphan).
+            core::mem::forget(slots);
+            let Ok(fresh) = crate::heap::MmapBuf::new(WORKERS * WORKER_STACK) else {
+                core::mem::forget(stacks);
+                for job in &jobs[results.len()..] {
+                    results.push(op(job));
+                }
+                return results;
+            };
+            core::mem::forget(core::mem::replace(&mut stacks, fresh));
         }
     }
     results
@@ -1253,6 +1287,31 @@ mod tests {
 
     fn mkdir_op(path: &String) -> Res<()> {
         sys::mkdir(path.as_bytes(), 0o755)
+    }
+
+    fn open_for_writing(path: &String) -> Res<()> {
+        let fd = sys::open(path.as_bytes(), sys::o::WRONLY, 0)?;
+        sys::close_quiet(fd);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hung_mount_worker_times_out_and_the_others_finish() {
+        // Opening a FIFO nobody reads blocks like a mount on a dead device.
+        let (dir, fifo) = crate::exec::tests::stall_fifo("worker");
+        let fifo = String::from_utf8(fifo[..fifo.len() - 1].to_vec()).unwrap();
+        let t = crate::paths::tests::Tree::new("hung");
+        let mut jobs: Vec<String> = (0..20).map(|i| format!("{}/d{i}", t.root)).collect();
+        jobs[5] = fifo;
+        let op: ParallelOp<String> = |p| if p.ends_with("fifo") { open_for_writing(p) } else { sys::mkdir(p.as_bytes(), 0o755) };
+        let t0 = std::time::Instant::now();
+        let results = run_parallel_within(&jobs, op, 300_000_000);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3), "waited {:?}", t0.elapsed());
+        for (i, r) in results.iter().enumerate() {
+            assert_eq!(*r, if i == 5 { Err(Errno::TIMEDOUT) } else { Ok(()) }, "job {i}");
+        }
+        assert!(t.exists("d19"), "jobs after the stuck chunk did not run");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -38,6 +38,7 @@ C_EXPR = {
     "STAT_OFF_GID": "offsetof(struct stat, st_gid)",
     "STAT_OFF_SIZE": "offsetof(struct stat, st_size)",
     "IFLA_IFNAME": "(int)IFLA_IFNAME",  # an enum, not a macro
+    "KCMP_VM": "(int)KCMP_VM",  # an enum too
     "SIZEOF_NLMSGHDR": "sizeof(struct nlmsghdr)",
     "SIZEOF_IFINFOMSG": "sizeof(struct ifinfomsg)",
     "SIZEOF_NLMSGERR": "sizeof(struct nlmsgerr)",
@@ -86,6 +87,7 @@ C_HEADERS = r"""
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/fs.h>
+#include <linux/kcmp.h>
 #include <linux/futex.h>
 #include <sys/statfs.h>
 #include <sys/vfs.h>

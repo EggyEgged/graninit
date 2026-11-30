@@ -904,6 +904,56 @@ pub fn signal_from_name(s: &str) -> Option<i32> {
     })
 }
 
+/// The legacy aliases FHS 3.0 keeps as symlinks: `/var/run` -> `/run` and
+/// `/var/lock` -> `/run/lock`. Returns (alias, real path).
+pub const RUN_ALIASES: [(&str, &str); 2] = [("/var/run", "/run"), ("/var/lock", "/run/lock")];
+
+/// `path` with a leading legacy alias replaced by the real directory
+/// (`/var/run/app` -> `/run/app`), if it starts with one.
+pub fn legacy_run_alias(path: &str) -> Option<String> {
+    RUN_ALIASES.iter().find_map(|(alias, real)| {
+        let rest = path.strip_prefix(alias)?;
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            return None;
+        }
+        let mut out = String::with_capacity(real.len() + rest.len());
+        out.push_str(real);
+        out.push_str(rest);
+        Some(out)
+    })
+}
+
+/// Whether `alias` (e.g. `/var/run`) is, on this system, the usual symlink
+/// to `real` (`/run` or `../run`), or does not exist. A real directory or a
+/// symlink elsewhere: the path is used as written.
+pub fn run_alias_holds(alias: &str, real: &str) -> bool {
+    match crate::sys::read_link(alias.as_bytes()) {
+        Ok(Some(target)) => {
+            let target = target.strip_suffix(b"/").unwrap_or(&target);
+            target == real.as_bytes() || (target.starts_with(b"..") && &target[2..] == real.as_bytes())
+        }
+        Ok(None) => false,
+        Err(e) => e == crate::sys::Errno::NOENT,
+    }
+}
+
+impl UnitCfg {
+    /// Rewrites `create_dirs` entries under `/var/run` and `/var/lock` to
+    /// `/run` and `/run/lock` where `holds(alias, real)` says the alias is
+    /// the usual symlink: they are created without following any symlink
+    /// (see `sys::mkdirs_nofollow`), and through the alias they would fail.
+    pub fn normalize_create_dirs(&mut self, holds: impl Fn(&str, &str) -> bool) {
+        let Some(extra) = self.extra.as_mut() else { return };
+        for dir in &mut extra.create_dirs {
+            if let Some(real) = legacy_run_alias(dir) {
+                if RUN_ALIASES.iter().any(|(alias, to)| dir.starts_with(alias) && holds(alias, to)) {
+                    *dir = real;
+                }
+            }
+        }
+    }
+}
+
 /// Valid unit names: short and free of separators, so they are safe as file
 /// names and as whitespace-separated arguments on the control socket.
 pub fn is_valid_name(name: &str) -> bool {
@@ -1209,6 +1259,38 @@ impl UnitCfg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_run_paths_map_to_run() {
+        assert_eq!(legacy_run_alias("/var/run/app").as_deref(), Some("/run/app"));
+        assert_eq!(legacy_run_alias("/var/run").as_deref(), Some("/run"));
+        assert_eq!(legacy_run_alias("/var/lock/subsys").as_deref(), Some("/run/lock/subsys"));
+        assert_eq!(legacy_run_alias("/var/runner"), None);
+        assert_eq!(legacy_run_alias("/run/app"), None);
+        assert_eq!(legacy_run_alias("/srv/var/run/x"), None);
+
+        let doc = parse(b"[a]\nexec = [\"/bin/true\"]\ncreate_dirs = [\"/var/run/app\", \"/var/lock/a\", \"/srv/x\"]\n").unwrap();
+        let Value::Table(t) = doc.entries[0].1.clone() else { panic!() };
+        let mut u = UnitCfg::from_table("a", t, "t").unwrap();
+        let mut v = u.clone();
+        u.normalize_create_dirs(|_, _| true);
+        assert_eq!(u.create_dirs(), ["/run/app", "/run/lock/a", "/srv/x"]);
+        // Where /var/run is a real directory, the path is kept as written.
+        v.normalize_create_dirs(|alias, _| alias != "/var/run");
+        assert_eq!(v.create_dirs(), ["/var/run/app", "/run/lock/a", "/srv/x"]);
+    }
+
+    #[test]
+    fn the_run_alias_is_checked_on_the_system() {
+        let t = crate::paths::tests::Tree::new("alias");
+        t.dir("run").dir("realdir").link("abs", "/run").link("rel", "../run/").link("other", "/srv");
+        let p = |n: &str| format!("{}/{n}", t.root);
+        assert!(run_alias_holds(&p("abs"), "/run"));
+        assert!(run_alias_holds(&p("rel"), "/run"));
+        assert!(run_alias_holds(&p("missing"), "/run"), "an absent alias is safe to bypass");
+        assert!(!run_alias_holds(&p("other"), "/run"));
+        assert!(!run_alias_holds(&p("realdir"), "/run"), "a real /var/run must be used as such");
+    }
 
     #[test]
     fn parses_a_unit_file() {

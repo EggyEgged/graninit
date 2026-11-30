@@ -50,6 +50,12 @@ pub fn ensure_stdio() -> sys::Res<()> {
             sys::close_quiet(w);
         }
     }
+    // A slot filled by open() or pipe2() above landed there directly, with
+    // the O_CLOEXEC every graninit descriptor gets: services that inherit it
+    // (`output = "inherit"`) would then start with it closed.
+    for fd in 0..3 {
+        let _ = sys::fcntl_arg(fd, sys::F_SETFD, 0);
+    }
     Ok(())
 }
 

@@ -1,8 +1,9 @@
 //! Spawning service processes.
 //!
 //! Two fast zero-COW spawn paths share the exact same pre-packed `ExecSetup`:
-//! - **Synchronous (`spawn`)**: `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` on a
-//!   dedicated 8 KiB stack. Used for single spawns (`start`, respawns) and
+//! - **Synchronous (`spawn`)**: `clone(CLONE_VM | CLONE_CHILD_CLEARTID |
+//!   SIGCHLD)` on a mapping of its own, waiting at most [`SPAWN_TIMEOUT_NS`]
+//!   for the child to exec. Used for single spawns (`start`, respawns) and
 //!   units with dependents.
 //! - **Zero-COW Parallel Pool (`SpawnPool`)**: `clone(CLONE_VM |
 //!   CLONE_CHILD_CLEARTID | SIGCHLD)` across a temporary pool of 16 8 KiB
@@ -24,16 +25,17 @@
 //!
 //! The kernel also propagates an `oom_score_adj` write to every process that
 //! shares the writer's `mm` (`MMF_MULTIPROCESS`) except a `vfork` child and the
-//! global init. `SpawnPool` children share PID 1's `mm` without `CLONE_VFORK`,
-//! so they all write the same default value, units with any other value are
-//! spawned synchronously, and the pool restores PID 1's own value when it
-//! drains (PID 1 of a PID namespace is not the global init and is not exempt).
+//! global init. No spawn uses `CLONE_VFORK` (its wait cannot time out), so
+//! pool children all write the same default value, a unit with any other
+//! value starts only once the pool has drained (no sibling left to leak into),
+//! and both the pool and a single spawn restore PID 1's own value afterwards
+//! (PID 1 of a PID namespace is not the global init and is not exempt).
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use crate::heap::MmapBuf;
 use crate::sys::{self, Errno, RawFd};
@@ -49,6 +51,52 @@ pub fn own_oom_score_adj() -> Option<i32> {
     let mut buf = [0u8; 16];
     let n = sys::read_into(OOM_SCORE_ADJ, &mut buf).ok()?;
     core::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
+}
+
+/// The parent's own `oom_score_adj`, read and put back around a spawn when a
+/// child's write reaches it (see the module docs), through one descriptor
+/// kept open for good: opening the file each time would make PID 1's
+/// descriptor table churn on every spawn.
+static PARENT_OOM_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn parent_oom_fd() -> Option<RawFd> {
+    let fd = PARENT_OOM_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        return Some(fd);
+    }
+    let fd = sys::open(OOM_SCORE_ADJ, sys::o::RDWR, 0).ok()?;
+    match PARENT_OOM_FD.compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(fd),
+        Err(other) => {
+            sys::close_quiet(fd);
+            Some(other)
+        }
+    }
+}
+
+/// Our own value, if a child's write can change it (else `None`, and there
+/// is nothing to put back).
+fn parent_oom_before_spawn() -> Option<i32> {
+    if !oom_reaches_parent() {
+        return None;
+    }
+    let fd = parent_oom_fd()?;
+    let mut buf = [0u8; 16];
+    sys::seek_to(fd, 0).ok()?;
+    let n = sys::read(fd, &mut buf).ok()?;
+    core::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
+}
+
+/// Puts our value back after children that wrote `child` (no-op if equal:
+/// then nothing changed).
+fn restore_parent_oom(want: i32, child: i32) {
+    if want == child {
+        return;
+    }
+    if let Some(fd) = parent_oom_fd() {
+        let mut tmp = [0u8; 20];
+        let _ = sys::seek_to(fd, 0).and_then(|_| sys::write_all(fd, crate::fmt::int_bytes(&mut tmp, want as i64)));
+    }
 }
 
 /// Sets the calling process's `oom_score_adj`. Does not allocate, so it is
@@ -68,6 +116,9 @@ pub enum Stage {
     Chdir,
     Cgroup,
     Exec,
+    /// The child never reached `execve` within [`SPAWN_TIMEOUT_NS`] (stopped,
+    /// or stuck on a hung filesystem): it was killed.
+    Timeout,
     /// A problem on PID 1's side (descriptor bookkeeping), not a config error.
     Internal,
 }
@@ -81,6 +132,7 @@ impl Stage {
             4 => Stage::Chdir,
             5 => Stage::Exec,
             6 => Stage::Cgroup,
+            7 => Stage::Timeout,
             _ => Stage::Internal,
         }
     }
@@ -92,6 +144,7 @@ impl Stage {
             Stage::Chdir => 4,
             Stage::Exec => 5,
             Stage::Cgroup => 6,
+            Stage::Timeout => 7,
             _ => 0,
         }
     }
@@ -274,39 +327,208 @@ impl ExecSetup {
         unsafe { core::str::from_utf8_unchecked(self.program_bytes()) }
     }
 
-    /// Starts the process synchronously via `CLONE_VM | CLONE_VFORK | SIGCHLD`.
+    /// Starts the process: `CLONE_VM` on a stack of its own, then waits (at
+    /// most [`SPAWN_TIMEOUT_NS`]) for the child to reach `execve`.
     ///
     /// Returns the pid, or the errno if the child failed before or during
-    /// `execve` (in which case the child has already been reaped).
+    /// `execve` (in which case the child has already been reaped), or a
+    /// [`Stage::Timeout`] error if it never got there (see
+    /// [`ExecSetup::spawn_within`]).
     pub fn spawn(&self, fds: &[(RawFd, RawFd)], ctty: Option<RawFd>, new_session: bool) -> Result<i32, SpawnError> {
-        #[repr(align(16))]
-        #[allow(dead_code)]
-        struct ChildStack([u8; 8192]);
-        let mut stack = core::mem::MaybeUninit::<ChildStack>::uninit();
-        let stack_top = unsafe { (stack.as_mut_ptr() as *mut u8).add(core::mem::size_of::<ChildStack>()) };
-
-        let mut err_code: u32 = 0;
-        let ctx = Child {
-            setup: self,
-            argv: self.argvp.as_ptr(),
-            envp: self.env.as_ptr(),
-            fds,
-            ctty,
-            new_session,
-            err_out: &mut err_code as *mut u32,
-        };
-        let pid = match unsafe { sys::clone_vfork(stack_top, child_entry, &ctx as *const Child as *mut core::ffi::c_void) } {
-            Ok(pid) => pid,
-            Err(errno) => return Err(SpawnError { stage: Stage::Clone, errno }),
-        };
-
-        let code = unsafe { core::ptr::read_volatile(&err_code) };
-        if code != 0 {
-            let _ = sys::wait_pid(pid);
-            return Err(SpawnError::unpack(code));
-        }
-        Ok(pid)
+        self.spawn_within(fds, ctty, new_session, SPAWN_TIMEOUT_NS)
     }
+
+    /// [`ExecSetup::spawn`] with an explicit deadline.
+    ///
+    /// The parent shares its memory with the child until the child execs,
+    /// and used to wait for that without a limit (`CLONE_VFORK`): a child
+    /// stopped after dropping privileges (its own user may SIGSTOP it) or
+    /// stuck on a hung filesystem froze PID 1 for good. Now the wait ends
+    /// after `timeout_ns`: the child is SIGKILLed and reported as failed.
+    ///
+    /// Everything the child touches (its stack, its arguments, the `ctid`
+    /// word the kernel clears when it leaves our memory) lives in a mapping
+    /// of its own. A child that timed out may sit in uninterruptible sleep
+    /// for a long time and still use that memory, so its mapping is only
+    /// unmapped once that very pid has been reaped ([`reaped`]); see
+    /// [`quarantine`].
+    pub fn spawn_within(&self, fds: &[(RawFd, RawFd)], ctty: Option<RawFd>, new_session: bool, timeout_ns: u64) -> Result<i32, SpawnError> {
+        #[cfg(test)]
+        let _serial = oom_guard();
+        let clone_err = |errno| SpawnError { stage: Stage::Clone, errno };
+        let base = sys::mmap_anon(SPAWN_MAP).map_err(clone_err)?;
+        let slot = unsafe { &mut *(base as *mut PoolSlot) };
+        *slot = PoolSlot::empty();
+        slot.fill(self, fds, ctty, new_session);
+        slot.ctid.store(1, Ordering::Release);
+        // Without CLONE_VFORK the kernel copies the child's oom_score_adj
+        // write to us too, unless we are the global init (see module docs).
+        let restore_oom = parent_oom_before_spawn();
+        let stack_top = (base + SPAWN_MAP) as *mut u8;
+        let slot_ptr = slot as *mut PoolSlot as *mut core::ffi::c_void;
+        let pid = match unsafe { sys::clone_vm_async(stack_top, pool_child_entry, slot_ptr, slot.ctid.as_ptr()) } {
+            Ok(pid) => pid,
+            Err(errno) => {
+                let _ = sys::munmap(base, SPAWN_MAP);
+                return Err(clone_err(errno));
+            }
+        };
+        let released = wait_released(&slot.ctid, crate::time::now_ns().saturating_add(timeout_ns));
+        let res = if !released {
+            let _ = sys::kill(pid, sys::SIGKILL);
+            quarantine(pid, base);
+            Err(SpawnError { stage: Stage::Timeout, errno: Errno::TIMEDOUT })
+        } else {
+            let code = slot.err_code.load(Ordering::Acquire);
+            if restore_oom.is_some() {
+                wait_left_our_mm(pid);
+            }
+            // The child has left our memory (exec'd or exiting): its
+            // mapping can go.
+            let _ = sys::munmap(base, SPAWN_MAP);
+            if code != 0 {
+                let _ = sys::wait_pid(pid);
+                Err(SpawnError::unpack(code))
+            } else {
+                Ok(pid)
+            }
+        };
+        if let Some(want) = restore_oom {
+            restore_parent_oom(want, self.oom_score_adj);
+        }
+        res
+    }
+}
+
+/// How long PID 1 waits for a child to reach `execve` before giving up on it.
+pub const SPAWN_TIMEOUT_NS: u64 = 5_000_000_000;
+
+/// One spawn's own mapping: a [`PoolSlot`] page, then the child's stack.
+/// Demand-paged, and unmapped as soon as the child has exec'd.
+const SPAWN_MAP: usize = POOL_SLOTS_PAGE + 3 * 4096;
+
+/// Waits until the kernel clears `ctid` (the child exec'd or exited) or the
+/// boot clock reaches `deadline`. Returns whether it was cleared.
+pub(crate) fn wait_released(ctid: &AtomicU32, deadline: u64) -> bool {
+    loop {
+        if ctid.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let now = crate::time::now_ns();
+        if now >= deadline {
+            return false;
+        }
+        sys::futex_wait_timeout(ctid.as_ptr(), 1, deadline - now);
+    }
+}
+
+/// Waits (briefly) until `pid` has stopped sharing our memory. The kernel
+/// clears a child's ctid just *before* it switches the execing child to its
+/// new mm: a write to our own `oom_score_adj` in between would still be
+/// copied to the child, which would then run with PID 1's value.
+fn wait_left_our_mm(pid: i32) {
+    let me = sys::getpid();
+    for _ in 0..200 {
+        match sys::same_vm(me, pid) {
+            Ok(true) => sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 20_000),
+            Ok(false) => return,
+            // Cannot tell (no kcmp): the switch takes microseconds.
+            Err(_) => {
+                sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 2_000_000);
+                return;
+            }
+        }
+    }
+}
+
+/// Whether a `CLONE_VM` child's `oom_score_adj` write reaches us: always,
+/// except for the global init (the kernel skips it). Cached.
+fn oom_reaches_parent() -> bool {
+    static KNOWN: AtomicU32 = AtomicU32::new(0); // 0 unknown, 1 yes, 2 no
+    match KNOWN.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let yes = sys::getpid() != 1 || !crate::shutdown::in_root_pid_ns();
+            KNOWN.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+/// Tests only. A child's `oom_score_adj` write reaches the whole parent
+/// process for a moment (see the module docs). PID 1 is single-threaded; the
+/// test runner is not, so every spawn and every test that looks at the
+/// process's own value take turns. Re-entrant per thread: a test holding it
+/// may spawn.
+#[cfg(test)]
+pub(crate) fn oom_guard() -> OomGuard {
+    use std::cell::Cell;
+    thread_local! { static HELD: Cell<u32> = const { Cell::new(0) }; }
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let depth = HELD.with(|h| h.get());
+    let guard = if depth == 0 { Some(LOCK.lock().unwrap_or_else(|e| e.into_inner())) } else { None };
+    HELD.with(|h| h.set(depth + 1));
+    OomGuard { guard, held: &HELD }
+}
+
+#[cfg(test)]
+pub(crate) struct OomGuard {
+    guard: Option<std::sync::MutexGuard<'static, ()>>,
+    held: &'static std::thread::LocalKey<std::cell::Cell<u32>>,
+}
+
+#[cfg(test)]
+impl Drop for OomGuard {
+    fn drop(&mut self) {
+        self.held.with(|h| h.set(h.get() - 1));
+        drop(self.guard.take());
+    }
+}
+
+// ------------------------------------------- timed-out children's memory
+
+/// Children that timed out and have not been reaped yet, with the base of
+/// the mapping each may still be using. A full table does not lose track
+/// of anything dangerous: a mapping that finds no slot is simply never
+/// unmapped (retired), so it can never be handed out again.
+const QUARANTINE: usize = 8;
+static QUARANTINE_PID: [AtomicI32; QUARANTINE] = [const { AtomicI32::new(0) }; QUARANTINE];
+static QUARANTINE_BASE: [AtomicUsize; QUARANTINE] = [const { AtomicUsize::new(0) }; QUARANTINE];
+static QUARANTINED: AtomicU32 = AtomicU32::new(0);
+
+/// Keeps the mapping at `base` alive until `pid` is reaped.
+fn quarantine(pid: i32, base: usize) {
+    for k in 0..QUARANTINE {
+        // -1 reserves the slot while its base is stored.
+        if QUARANTINE_PID[k].compare_exchange(0, -1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            QUARANTINE_BASE[k].store(base, Ordering::Release);
+            QUARANTINE_PID[k].store(pid, Ordering::Release);
+            QUARANTINED.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+    }
+}
+
+/// To be called for every pid PID 1 reaps: frees the mapping of a child that
+/// had timed out, now that it is gone. A few atomic loads when there is none.
+pub fn reaped(pid: i32) {
+    if pid <= 0 || QUARANTINED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for k in 0..QUARANTINE {
+        if QUARANTINE_PID[k].load(Ordering::Acquire) == pid {
+            let base = QUARANTINE_BASE[k].load(Ordering::Acquire);
+            let _ = sys::munmap(base, SPAWN_MAP);
+            QUARANTINE_PID[k].store(0, Ordering::Release);
+            QUARANTINED.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// The mapping a timed-out, unreaped child still holds, if `pid` is one.
+pub fn quarantined(pid: i32) -> Option<usize> {
+    (0..QUARANTINE).find(|&k| QUARANTINE_PID[k].load(Ordering::Acquire) == pid).map(|k| QUARANTINE_BASE[k].load(Ordering::Acquire))
 }
 
 // ------------------------------------------------ zero-COW parallel SpawnPool
@@ -322,6 +544,11 @@ struct PoolSlot {
     err_code: AtomicU32,
     pid: i32,
     unit_idx: u32,
+    /// Boot clock at clone time, for the spawn timeout.
+    started: u64,
+    /// Its child timed out and may still be using this slot and its stack:
+    /// never to be used again.
+    poisoned: bool,
     setup: *const ExecSetup,
     argv: *const *const u8,
     envp: *const *const u8,
@@ -340,6 +567,8 @@ impl PoolSlot {
             err_code: AtomicU32::new(0),
             pid: 0,
             unit_idx: 0,
+            started: 0,
+            poisoned: false,
             setup: core::ptr::null(),
             argv: core::ptr::null(),
             envp: core::ptr::null(),
@@ -349,13 +578,28 @@ impl PoolSlot {
             new_session: true,
         }
     }
+
+    fn fill(&mut self, setup: &ExecSetup, fds: &[(RawFd, RawFd)], ctty: Option<RawFd>, new_session: bool) {
+        self.setup = setup;
+        self.argv = setup.argvp.as_ptr();
+        self.envp = setup.env.as_ptr();
+        self.nfds = fds.len().min(5) as u8;
+        for (k, &pair) in fds.iter().take(5).enumerate() {
+            self.fds[k] = pair;
+        }
+        self.ctty = ctty;
+        self.new_session = new_session;
+        self.err_code.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Temporary pool of 32 `CLONE_VM` child stacks + slot metadata in a single
 /// `MmapBuf` for parallel multi-core boot.
 ///
 /// Uses zero heap allocations and is dropped (`munmap`ped) immediately after
-/// `start_boot_set()` completes so it consumes zero steady-state RSS.
+/// `start_boot_set()` completes so it consumes zero steady-state RSS, unless
+/// a child timed out: then the whole mapping is kept for good (a stuck child
+/// may still use its slot and stack).
 pub struct SpawnPool {
     /// Layout: `[0..4096)` holds `[PoolSlot; POOL_SLOTS]`, followed by
     /// `POOL_SLOTS` × `POOL_STACK`-byte child stacks (demand-paged).
@@ -365,16 +609,36 @@ pub struct SpawnPool {
     /// child's write also lands on its parent unless that is the global init
     /// (see the module docs), so `drain` puts it back.
     parent_oom: Option<i32>,
+    timeout_ns: u64,
+    /// A child timed out: `mem` must never be unmapped.
+    tainted: bool,
+    /// Tests only: pool children write `oom_score_adj` too (see `oom_guard`).
+    #[cfg(test)]
+    _serial: OomGuard,
 }
 
 impl SpawnPool {
     pub fn new() -> sys::Res<Self> {
+        Self::with_timeout(SPAWN_TIMEOUT_NS)
+    }
+
+    pub fn with_timeout(timeout_ns: u64) -> sys::Res<Self> {
+        #[cfg(test)]
+        let serial = oom_guard();
         let mut mem = MmapBuf::new(POOL_SLOTS_PAGE + POOL_SLOTS * POOL_STACK)?;
         let base = mem.as_mut_ptr() as *mut PoolSlot;
         for i in 0..POOL_SLOTS {
             unsafe { base.add(i).write(PoolSlot::empty()) };
         }
-        Ok(SpawnPool { mem, cursor: 0, parent_oom: own_oom_score_adj() })
+        Ok(SpawnPool {
+            mem,
+            cursor: 0,
+            parent_oom: parent_oom_before_spawn(),
+            timeout_ns,
+            tainted: false,
+            #[cfg(test)]
+            _serial: serial,
+        })
     }
 
     #[inline]
@@ -387,9 +651,9 @@ impl SpawnPool {
         unsafe { &mut *(self.mem.as_mut_ptr() as *mut PoolSlot).add(i) }
     }
 
-    fn finish_slot(&mut self, i: usize, on_fail: &mut impl FnMut(u32, i32, SpawnError)) {
+    fn finish_slot(&mut self, i: usize, on_fail: &mut dyn FnMut(u32, i32, SpawnError)) {
         let s = self.slot_mut(i);
-        if s.pid != 0 {
+        if s.pid != 0 && !s.poisoned {
             let err = s.err_code.swap(0, Ordering::AcqRel);
             let pid = s.pid;
             let unit_idx = s.unit_idx;
@@ -401,26 +665,49 @@ impl SpawnPool {
         }
     }
 
-    /// Acquires an idle slot (waiting via `futex` only if all 32 slots are
+    /// Waits (up to its deadline) for the child in slot `i` to leave our
+    /// memory. A child that does not is killed and its slot poisoned.
+    fn settle(&mut self, i: usize, on_fail: &mut dyn FnMut(u32, i32, SpawnError)) {
+        let (busy, deadline) = {
+            let s = self.slot(i);
+            (s.pid != 0 && !s.poisoned, s.started.saturating_add(self.timeout_ns))
+        };
+        if busy && !wait_released(&self.slot(i).ctid, deadline) {
+            let s = self.slot_mut(i);
+            let (pid, unit_idx) = (s.pid, s.unit_idx);
+            s.poisoned = true;
+            self.tainted = true;
+            let _ = sys::kill(pid, sys::SIGKILL);
+            on_fail(unit_idx, pid, SpawnError { stage: Stage::Timeout, errno: Errno::TIMEDOUT });
+        }
+    }
+
+    /// Acquires an idle slot (waiting via `futex` only if every slot is
     /// concurrently inside `execve`), recycling any completed slot's error.
-    fn acquire(&mut self, on_fail: &mut impl FnMut(u32, i32, SpawnError)) -> usize {
+    /// `None` if every slot is poisoned.
+    fn acquire(&mut self, on_fail: &mut dyn FnMut(u32, i32, SpawnError)) -> Option<usize> {
         for off in 0..POOL_SLOTS {
             let i = (self.cursor + off) % POOL_SLOTS;
-            if self.slot(i).ctid.load(Ordering::Acquire) == 0 {
+            if !self.slot(i).poisoned && self.slot(i).ctid.load(Ordering::Acquire) == 0 {
                 self.finish_slot(i, on_fail);
                 self.cursor = (i + 1) % POOL_SLOTS;
-                return i;
+                return Some(i);
             }
         }
-        // All 32 slots are currently mid-execve; sleep on the oldest slot until
-        // the kernel clears its ctid on mm_release.
-        let i = self.cursor;
-        while self.slot(i).ctid.load(Ordering::Acquire) != 0 {
-            sys::futex_wait(self.slot(i).ctid.as_ptr(), 1);
+        // Every usable slot is mid-execve: wait for the oldest.
+        for off in 0..POOL_SLOTS {
+            let i = (self.cursor + off) % POOL_SLOTS;
+            if self.slot(i).poisoned {
+                continue;
+            }
+            self.settle(i, on_fail);
+            if !self.slot(i).poisoned {
+                self.finish_slot(i, on_fail);
+                self.cursor = (i + 1) % POOL_SLOTS;
+                return Some(i);
+            }
         }
-        self.finish_slot(i, on_fail);
-        self.cursor = (i + 1) % POOL_SLOTS;
-        i
+        None
     }
 
     /// Spawns `setup` asynchronously in a free `CLONE_VM` stack slot.
@@ -434,30 +721,25 @@ impl SpawnPool {
         fds: &[(RawFd, RawFd)],
         ctty: Option<RawFd>,
         new_session: bool,
-        on_fail: &mut impl FnMut(u32, i32, SpawnError),
+        on_fail: &mut dyn FnMut(u32, i32, SpawnError),
     ) -> Result<i32, SpawnError> {
         let sref = &*setup;
         if sref.oom_score_adj != DEFAULT_OOM_SCORE_ADJ {
             // Pool children share one `mm`, and the kernel copies an
             // `oom_score_adj` write to every process sharing it: this child's
-            // value would leak into its siblings. A vfork child is exempt from
-            // that both ways, so it is spawned synchronously instead.
-            return sref.spawn(fds, ctty, new_session);
+            // value would leak into its siblings, theirs into it. Let them
+            // all exec first, then start this one on its own.
+            self.drain(on_fail);
+            return sref.spawn_within(fds, ctty, new_session, self.timeout_ns);
         }
-        let i = self.acquire(on_fail);
+        let Some(i) = self.acquire(on_fail) else {
+            return sref.spawn_within(fds, ctty, new_session, self.timeout_ns);
+        };
         let stack_top = self.mem.as_mut_ptr().add(POOL_SLOTS_PAGE + (i + 1) * POOL_STACK);
         let slot = self.slot_mut(i);
         slot.unit_idx = unit_idx;
-        slot.setup = setup;
-        slot.argv = sref.argvp.as_ptr();
-        slot.envp = sref.env.as_ptr();
-        slot.nfds = fds.len().min(5) as u8;
-        for (k, &pair) in fds.iter().take(5).enumerate() {
-            slot.fds[k] = pair;
-        }
-        slot.ctty = ctty;
-        slot.new_session = new_session;
-        slot.err_code.store(0, Ordering::Relaxed);
+        slot.fill(sref, fds, ctty, new_session);
+        slot.started = crate::time::now_ns();
         slot.ctid.store(1, Ordering::Release);
 
         let slot_ptr = slot as *mut PoolSlot as *mut core::ffi::c_void;
@@ -475,19 +757,35 @@ impl SpawnPool {
     }
 
     /// Waits for every in-flight child to finish `mm_release` (enter `execve`
-    /// or exit) and reports any failed spawns via `on_fail`.
-    pub fn drain(&mut self, on_fail: &mut impl FnMut(u32, i32, SpawnError)) {
+    /// or exit), at most until its spawn deadline, and reports any failed
+    /// spawns via `on_fail`.
+    pub fn drain(&mut self, on_fail: &mut dyn FnMut(u32, i32, SpawnError)) {
+        let restore = self.parent_oom.is_some();
         for i in 0..POOL_SLOTS {
-            while self.slot(i).ctid.load(Ordering::Acquire) != 0 {
-                sys::futex_wait(self.slot(i).ctid.as_ptr(), 1);
+            self.settle(i, on_fail);
+            let s = self.slot(i);
+            if restore && s.pid != 0 && !s.poisoned {
+                wait_left_our_mm(s.pid);
             }
             self.finish_slot(i, on_fail);
         }
-        // Every child has left the shared `mm`, so this write reaches only us.
+        // Every child that is not stuck has left the shared `mm`, so this
+        // write reaches only us.
         if let Some(want) = self.parent_oom {
-            if own_oom_score_adj().is_some_and(|now| now != want) {
-                let _ = set_own_oom_score_adj(want);
-            }
+            // Pool children all write the default (others never go in).
+            restore_parent_oom(want, DEFAULT_OOM_SCORE_ADJ);
+        }
+    }
+}
+
+impl Drop for SpawnPool {
+    fn drop(&mut self) {
+
+        if self.tainted {
+            // A child that timed out may still write to its slot (the kernel
+            // clears its ctid when it finally exits) and its stack: never let
+            // this memory be mapped for anything else.
+            core::mem::forget(core::mem::replace(&mut self.mem, MmapBuf::empty()));
         }
     }
 }
@@ -502,7 +800,6 @@ unsafe extern "C" fn pool_child_entry(ctx: *mut core::ffi::c_void) -> ! {
         fds: &slot.fds[..slot.nfds as usize],
         ctty: slot.ctty,
         new_session: slot.new_session,
-        err_out: core::ptr::null_mut(),
     };
     if let Err((stage, errno)) = child_exec(&c) {
         slot.err_code.store(SpawnError::pack(stage, errno), Ordering::Release);
@@ -510,6 +807,9 @@ unsafe extern "C" fn pool_child_entry(ctx: *mut core::ffi::c_void) -> ! {
     sys::exit_group(127);
 }
 
+/// Runs in the child, sharing the parent's address space on a dedicated
+/// stack. Must never allocate, return, or mutate parent state other than its
+/// own slot and `oom_error`.
 struct Child<'a> {
     setup: &'a ExecSetup,
     argv: *const *const u8,
@@ -517,18 +817,6 @@ struct Child<'a> {
     fds: &'a [(RawFd, RawFd)],
     ctty: Option<RawFd>,
     new_session: bool,
-    err_out: *mut u32,
-}
-
-/// Runs in the child, sharing the parent's address space on a dedicated stack.
-/// Must never allocate, return, or mutate parent state other than `err_out`.
-#[inline(never)]
-unsafe extern "C" fn child_entry(ctx: *mut core::ffi::c_void) -> ! {
-    let c = &*(ctx as *const Child);
-    if let Err((stage, errno)) = child_exec(c) {
-        core::ptr::write_volatile(c.err_out, SpawnError::pack(stage, errno));
-    }
-    sys::exit_group(127);
 }
 
 fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
@@ -540,8 +828,13 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
         let _ = sys::setsid();
     }
     for &(src, dst) in c.fds {
-        // dup3 reports EINVAL for src == dst, which is the desired result.
-        let _ = sys::dup3(src, dst);
+        if src == dst {
+            // Already in place, but it must also survive execve: PID 1's own
+            // descriptor may be close-on-exec (dup3 refuses src == dst).
+            let _ = sys::fcntl_arg(dst, sys::F_SETFD, 0);
+        } else {
+            let _ = sys::dup3(src, dst);
+        }
     }
     if let Some(tty) = c.ctty {
         let _ = sys::ioctl_us(tty, sys::TIOCSCTTY, 1);
@@ -582,7 +875,7 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn strings(v: &[&str]) -> Vec<String> {
@@ -592,10 +885,8 @@ mod tests {
     /// `oom_score_adj` is per process and pool children write through to
     /// their parent (the test process), so tests that use the pool or check
     /// values take turns.
-    static OOM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn oom_lock() -> std::sync::MutexGuard<'static, ()> {
-        OOM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    fn oom_lock() -> OomGuard {
+        oom_guard()
     }
 
     /// Runs `setup` (a shell printing its own `oom_score_adj`) synchronously
@@ -806,6 +1097,126 @@ mod tests {
         assert_eq!(fails.len(), 2);
         assert_eq!(fails[0], (7, SpawnError { stage: Stage::Exec, errno: Errno::NOENT }));
         assert_eq!(fails[1], (40, SpawnError { stage: Stage::Exec, errno: Errno::NOENT }));
+    }
+
+    extern "C" {
+        fn mkfifo(path: *const core::ffi::c_char, mode: u32) -> i32;
+    }
+
+    /// A FIFO nobody reads: opening it for writing blocks (interruptibly)
+    /// until a reader comes, so a child told to join it as its "cgroup"
+    /// stalls before execve, like one SIGSTOPped or stuck on a hung mount.
+    pub(crate) fn stall_fifo(name: &str) -> (std::path::PathBuf, Box<[u8]>) {
+        let dir = std::env::temp_dir().join(format!("graninit-stall-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { mkfifo(c.as_ptr(), 0o600) }, 0);
+        let mut nul = fifo.to_str().unwrap().as_bytes().to_vec();
+        nul.push(0);
+        (dir, nul.into_boxed_slice())
+    }
+
+    /// Whether `addr` lies in one of this process's mappings.
+    fn mapped(addr: usize) -> bool {
+        std::fs::read_to_string("/proc/self/maps").unwrap().lines().any(|l| {
+            let (a, b) = l.split_once(' ').unwrap().0.split_once('-').unwrap();
+            (usize::from_str_radix(a, 16).unwrap()..usize::from_str_radix(b, 16).unwrap()).contains(&addr)
+        })
+    }
+
+    #[test]
+    fn a_child_that_never_execs_times_out_and_keeps_its_memory_until_reaped() {
+        let _g = oom_lock();
+        let (dir, fifo) = stall_fifo("spawn");
+        let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
+        let fds = [(null, 0), (null, 1), (null, 2)];
+        let mut stalled = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();
+        stalled.cgroup_procs = Some(fifo);
+        let t0 = std::time::Instant::now();
+        let err = stalled.spawn_within(&fds, None, true, 300_000_000).unwrap_err();
+        let took = t0.elapsed();
+        assert_eq!((err.stage, err.errno), (Stage::Timeout, Errno::TIMEDOUT));
+        assert!(took >= std::time::Duration::from_millis(250) && took < std::time::Duration::from_secs(3), "took {took:?}");
+
+        // Which pid? The only quarantined child of ours that is not reaped.
+        let pid = (0..QUARANTINE).map(|k| QUARANTINE_PID[k].load(Ordering::Acquire)).find(|&p| p > 0 && sys::kill(p, 0).is_ok()).expect("timed-out child not quarantined");
+        let base = quarantined(pid).unwrap();
+        assert!(mapped(base), "the stuck child's memory was unmapped before it was reaped");
+        // Other spawns meanwhile get memory of their own, never that one.
+        let ok = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();
+        for _ in 0..5 {
+            let p = ok.spawn(&fds, None, true).unwrap();
+            assert_eq!(sys::wait_pid(p).unwrap().1, 0);
+            assert!(mapped(base), "a later spawn released the quarantined memory");
+        }
+        assert_eq!(quarantined(pid), Some(base));
+        // It was SIGKILLed; once reaped its memory goes.
+        let (_, status) = sys::wait_pid(pid).unwrap();
+        assert_eq!(status & 0x7f, sys::SIGKILL, "status {status:#x}");
+        reaped(pid);
+        assert_eq!(quarantined(pid), None);
+        assert!(!mapped(base), "quarantined memory leaked after the child was reaped");
+        sys::close_quiet(null);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stuck_pool_child_times_out_without_holding_up_the_rest() {
+        let _g = oom_lock();
+        let (dir, fifo) = stall_fifo("pool");
+        let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
+        let fds = [(null, 0), (null, 1), (null, 2)];
+        let ok = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();
+        let mut stalled = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();
+        stalled.cgroup_procs = Some(fifo);
+        let mut pool = SpawnPool::with_timeout(300_000_000).unwrap();
+        let mut fails = Vec::new();
+        let mut on_fail = |idx: u32, pid: i32, e: SpawnError| fails.push((idx, pid, e));
+        let mut pids = Vec::new();
+        for i in 0..40u32 {
+            let setup: *const ExecSetup = if i == 3 { &stalled } else { &ok };
+            pids.push(unsafe { pool.spawn(i, setup, &fds, None, true, &mut on_fail) }.unwrap());
+        }
+        pool.drain(&mut on_fail);
+        assert!(pool.tainted, "a pool whose child timed out must never be unmapped");
+        drop(pool);
+        assert_eq!(fails.len(), 1, "{fails:?}");
+        let (idx, pid, e) = fails[0];
+        assert_eq!((idx, e.stage), (3, Stage::Timeout));
+        for (i, p) in pids.into_iter().enumerate() {
+            let (_, status) = sys::wait_pid(p).unwrap();
+            if i == 3 {
+                assert_eq!((p, status & 0x7f), (pid, sys::SIGKILL));
+            } else {
+                assert_eq!(status, 0);
+            }
+        }
+        sys::close_quiet(null);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_descriptor_passed_in_place_survives_execve_even_if_close_on_exec() {
+        // `output = "inherit"` hands PID 1's own fd 1 to the service as fd 1:
+        // (1, 1). dup3 refuses src == dst, which left a close-on-exec fd 1
+        // closed in the service. Same thing here with a high, private number.
+        let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
+        let [r, w] = sys::pipe2().unwrap();
+        sys::set_nonblocking(r, false).unwrap();
+        let high = sys::fcntl_arg(w, sys::F_DUPFD_CLOEXEC, 57).unwrap() as RawFd;
+        sys::close_quiet(w);
+        assert_eq!(sys::fcntl(high, sys::F_GETFD), Ok(sys::FD_CLOEXEC));
+        let cmd = format!("echo inherited > /proc/self/fd/{high}");
+        let setup = ExecSetup::new(&strings(&["/bin/sh", "-c", &cmd]), &[]).unwrap();
+        let pid = setup.spawn(&[(null, 0), (null, 1), (null, 2), (high, high)], None, true).unwrap();
+        sys::close_quiet(high);
+        let (_, status) = sys::wait_pid(pid).unwrap();
+        let out = sys::read_fd_all(r, 64).unwrap();
+        sys::close_quiet(r);
+        sys::close_quiet(null);
+        assert_eq!((status, out.as_slice()), (0, &b"inherited\n"[..]), "the descriptor was closed by execve");
     }
 
     #[test]

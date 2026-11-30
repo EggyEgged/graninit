@@ -862,7 +862,10 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                 for d in v.split_ascii_whitespace() {
                     let d = d.split(':').next().unwrap_or(d).trim_matches('/');
                     if !d.is_empty() && !d.split('/').any(|c| c == "..") {
-                        push_unique(&mut spec.create_dirs, &format!("{base}/{d}"));
+                        // create_dirs never goes through a symlink: name
+                        // /run, not its legacy alias /var/run.
+                        let path = format!("{base}/{d}");
+                        push_unique(&mut spec.create_dirs, &crate::config::legacy_run_alias(&path).unwrap_or(path));
                     }
                 }
             }
