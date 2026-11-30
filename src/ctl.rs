@@ -48,7 +48,8 @@ commands:
   analyze               show boot timing breakdown per unit
   deps [NAME...]        show unit dependency edges
   logs NAME [-n N]      show recent log lines for a unit (or 'graninit')
-  poweroff | reboot | halt | kexec
+  poweroff | reboot | halt
+  kexec                 reboot into the kernel loaded with 'kexec -l'
   reopen-logs           close log files (for log rotation)
   stats                 internal counters
   version | help
@@ -223,6 +224,12 @@ impl Manager {
                     "kexec" => sys::RB_KEXEC,
                     _ => sys::RB_POWER_OFF,
                 };
+                // Checked before anything is stopped: reboot(KEXEC) fails with
+                // EINVAL without a loaded kernel. (`finalize` checks again and
+                // falls back to a normal reboot if it was unloaded meanwhile.)
+                if action == sys::RB_KEXEC && !crate::shutdown::kexec_loaded() {
+                    return refuse(out, EXIT_ERROR, verb, ": no kernel is loaded (load one with 'kexec -l' first)", "");
+                }
                 match self.begin_shutdown(action) {
                     Ok(()) => (true, EXIT_OK),
                     Err(msg) => refuse(out, EXIT_ERROR, verb, ": ", msg),

@@ -14,6 +14,20 @@
 //! Everything the child needs is prepared once at boot into contiguous flat
 //! buffers (and units without custom `env` share a single `Rc<EnvBlock>`), so
 //! spawning performs zero heap allocations.
+//!
+//! # `oom_score_adj`
+//!
+//! PID 1 runs at `oom_score_adj = -1000` (see `boot::protect_pid1`) and the
+//! kernel copies that value across `clone()` and `execve()`, so every child
+//! explicitly writes its own value ([`DEFAULT_OOM_SCORE_ADJ`] unless the unit
+//! sets one) before `execve`. Otherwise no service could ever be OOM-killed.
+//!
+//! The kernel also propagates an `oom_score_adj` write to every process that
+//! shares the writer's `mm` (`MMF_MULTIPROCESS`) except a `vfork` child and the
+//! global init. `SpawnPool` children share PID 1's `mm` without `CLONE_VFORK`,
+//! so they all write the same default value, units with any other value are
+//! spawned synchronously, and the pool restores PID 1's own value when it
+//! drains (PID 1 of a PID namespace is not the global init and is not exempt).
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -23,6 +37,26 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::heap::MmapBuf;
 use crate::sys::{self, Errno, RawFd};
+
+/// `oom_score_adj` of every process PID 1 starts unless its unit sets
+/// `oom_score_adj`: the kernel's default, undoing PID 1's own -1000.
+pub const DEFAULT_OOM_SCORE_ADJ: i32 = 0;
+
+const OOM_SCORE_ADJ: &[u8] = b"/proc/self/oom_score_adj";
+
+/// The calling process's `oom_score_adj`, or `None` if `/proc` is unavailable.
+pub fn own_oom_score_adj() -> Option<i32> {
+    let mut buf = [0u8; 16];
+    let n = sys::read_into(OOM_SCORE_ADJ, &mut buf).ok()?;
+    core::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
+}
+
+/// Sets the calling process's `oom_score_adj`. Does not allocate, so it is
+/// also used by `CLONE_VM` children.
+pub fn set_own_oom_score_adj(value: i32) -> sys::Res<()> {
+    let mut tmp = [0u8; 20];
+    sys::write_attr(OOM_SCORE_ADJ, crate::fmt::int_bytes(&mut tmp, value as i64))
+}
 
 /// Where a failed spawn failed, for error messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +173,13 @@ pub struct ExecSetup {
     /// (uid, gid, supplementary groups)
     pub user: Option<(u32, u32, Vec<u32>)>,
     pub nice: Option<i32>,
-    pub oom_score_adj: Option<i32>,
+    /// Written to `/proc/self/oom_score_adj` in the child before it drops
+    /// privileges. Always written: the child would otherwise inherit -1000.
+    pub oom_score_adj: i32,
+    /// errno of the last child's failed `oom_score_adj` write, 0 if it
+    /// succeeded. Stored by the child (which shares this memory) because it
+    /// cannot log; read with [`ExecSetup::take_oom_error`].
+    oom_error: AtomicU32,
     pub umask: Option<u32>,
     /// `(RLIMIT_*, limit)` pairs applied in the child before `execve`.
     pub rlimits: Vec<(usize, u64)>,
@@ -189,7 +229,8 @@ impl ExecSetup {
             chdir: None,
             user: None,
             nice: None,
-            oom_score_adj: None,
+            oom_score_adj: DEFAULT_OOM_SCORE_ADJ,
+            oom_error: AtomicU32::new(0),
             umask: None,
             rlimits: Vec::new(),
             cgroup_procs: None,
@@ -208,6 +249,19 @@ impl ExecSetup {
             Some(d) => self.chdir = Some(d.as_bytes().to_vec()),
         }
         Ok(())
+    }
+
+    /// Why the most recently spawned child could not set its
+    /// `oom_score_adj`, if it could not. The service still runs (with
+    /// whatever value it inherited); the caller decides how loudly to log.
+    ///
+    /// For a [`SpawnPool`] spawn this is only meaningful after
+    /// [`SpawnPool::drain`].
+    pub fn take_oom_error(&self) -> Option<Errno> {
+        match self.oom_error.swap(0, Ordering::Acquire) {
+            0 => None,
+            e => Some(Errno(e as i32)),
+        }
     }
 
     /// The program path without NUL.
@@ -307,6 +361,10 @@ pub struct SpawnPool {
     /// `POOL_SLOTS` × `POOL_STACK`-byte child stacks (demand-paged).
     mem: MmapBuf,
     cursor: usize,
+    /// The parent's own `oom_score_adj` when the pool was made. A pool
+    /// child's write also lands on its parent unless that is the global init
+    /// (see the module docs), so `drain` puts it back.
+    parent_oom: Option<i32>,
 }
 
 impl SpawnPool {
@@ -316,7 +374,7 @@ impl SpawnPool {
         for i in 0..POOL_SLOTS {
             unsafe { base.add(i).write(PoolSlot::empty()) };
         }
-        Ok(SpawnPool { mem, cursor: 0 })
+        Ok(SpawnPool { mem, cursor: 0, parent_oom: own_oom_score_adj() })
     }
 
     #[inline]
@@ -378,10 +436,17 @@ impl SpawnPool {
         new_session: bool,
         on_fail: &mut impl FnMut(u32, i32, SpawnError),
     ) -> Result<i32, SpawnError> {
+        let sref = &*setup;
+        if sref.oom_score_adj != DEFAULT_OOM_SCORE_ADJ {
+            // Pool children share one `mm`, and the kernel copies an
+            // `oom_score_adj` write to every process sharing it: this child's
+            // value would leak into its siblings. A vfork child is exempt from
+            // that both ways, so it is spawned synchronously instead.
+            return sref.spawn(fds, ctty, new_session);
+        }
         let i = self.acquire(on_fail);
         let stack_top = self.mem.as_mut_ptr().add(POOL_SLOTS_PAGE + (i + 1) * POOL_STACK);
         let slot = self.slot_mut(i);
-        let sref = &*setup;
         slot.unit_idx = unit_idx;
         slot.setup = setup;
         slot.argv = sref.argvp.as_ptr();
@@ -417,6 +482,12 @@ impl SpawnPool {
                 sys::futex_wait(self.slot(i).ctid.as_ptr(), 1);
             }
             self.finish_slot(i, on_fail);
+        }
+        // Every child has left the shared `mm`, so this write reaches only us.
+        if let Some(want) = self.parent_oom {
+            if own_oom_score_adj().is_some_and(|now| now != want) {
+                let _ = set_own_oom_score_adj(want);
+            }
         }
     }
 }
@@ -479,6 +550,15 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
     if let Some(procs) = c.setup.cgroup_procs.as_deref() {
         crate::cgroups::join_self(procs.as_ptr()).map_err(at(Stage::Cgroup))?;
     }
+    // Before dropping privileges: lowering the score needs CAP_SYS_RESOURCE,
+    // and only a privileged write also raises `oom_score_adj_min`, the floor an
+    // unprivileged service may later lower itself to (inherited as -1000 from
+    // PID 1 otherwise). A failure is not fatal; the parent logs it.
+    let oom = match set_own_oom_score_adj(c.setup.oom_score_adj) {
+        Ok(()) => 0,
+        Err(e) => e.0 as u32,
+    };
+    c.setup.oom_error.store(oom, Ordering::Release);
     if let Some(dir) = &c.setup.chdir {
         sys::chdir(dir).map_err(at(Stage::Chdir))?;
     }
@@ -492,10 +572,6 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
         sys::setgroups(groups).map_err(at(Stage::SetGroups))?;
         sys::setgid(*gid).map_err(at(Stage::SetGid))?;
         sys::setuid(*uid).map_err(at(Stage::SetUid))?;
-    }
-    if let Some(adj) = c.setup.oom_score_adj {
-        let mut tmp = [0u8; 20];
-        let _ = sys::write_file(b"/proc/self/oom_score_adj", crate::fmt::int_bytes(&mut tmp, adj as i64), 0);
     }
     if let Some(nice) = c.setup.nice {
         let _ = sys::setpriority(nice);
@@ -511,6 +587,131 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `oom_score_adj` is per process and pool children write through to
+    /// their parent (the test process), so tests that use the pool or check
+    /// values take turns.
+    static OOM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn oom_lock() -> std::sync::MutexGuard<'static, ()> {
+        OOM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `setup` (a shell printing its own `oom_score_adj`) synchronously
+    /// and returns what it printed and whether it reported a failed write.
+    fn child_oom(setup: &ExecSetup) -> (i32, Option<Errno>) {
+        let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
+        let [r, w] = sys::pipe2().unwrap();
+        let pid = setup.spawn(&[(null, 0), (w, 1), (null, 2)], None, true).unwrap();
+        let err = setup.take_oom_error();
+        sys::close_quiet(w);
+        let (_, status) = sys::wait_pid(pid).unwrap();
+        assert_eq!(status, 0);
+        let out = sys::read_fd_all(r, 64).unwrap();
+        sys::close_quiet(r);
+        sys::close_quiet(null);
+        (String::from_utf8(out).unwrap().trim().parse().unwrap(), err)
+    }
+
+    fn print_oom() -> Vec<String> {
+        strings(&["/bin/sh", "-c", "cat /proc/self/oom_score_adj"])
+    }
+
+    /// What a child asked for `want` must end up with: `want`, unless the
+    /// write was refused (an unprivileged lowering below the inherited floor),
+    /// which must then have been reported and left the inherited value.
+    fn assert_oom(got: (i32, Option<Errno>), want: i32, inherited: i32) {
+        match got {
+            (v, None) => assert_eq!(v, want, "child did not get oom_score_adj {want}"),
+            (v, Some(e)) => {
+                assert!(want < inherited, "raising oom_score_adj never needs privileges, yet it failed: {e}");
+                assert_eq!(v, inherited);
+            }
+        }
+    }
+
+    #[test]
+    fn children_do_not_inherit_pid1_oom_score_adj() {
+        let _g = oom_lock();
+        let parent = own_oom_score_adj().expect("/proc/self/oom_score_adj");
+        // This is the bug being guarded against when the test runs under a
+        // graninit PID 1: the test process itself inherited -1000.
+        let default = ExecSetup::new(&print_oom(), &[]).unwrap();
+        assert_eq!(default.oom_score_adj, DEFAULT_OOM_SCORE_ADJ);
+        assert_oom(child_oom(&default), DEFAULT_OOM_SCORE_ADJ, parent);
+
+        // A per-unit value; raising never needs privileges.
+        let mut custom = ExecSetup::new(&print_oom(), &[]).unwrap();
+        custom.oom_score_adj = 500;
+        assert_eq!(child_oom(&custom), (500, None));
+        // The parent is untouched by a vfork child's write.
+        assert_eq!(own_oom_score_adj(), Some(parent));
+    }
+
+    #[test]
+    fn oom_score_adj_failures_are_reported_not_fatal() {
+        let _g = oom_lock();
+        let parent = own_oom_score_adj().unwrap();
+        // Lowering below the floor needs CAP_SYS_RESOURCE. Whether or not we
+        // have it, the service must start; without it the error comes back.
+        let mut setup = ExecSetup::new(&print_oom(), &[]).unwrap();
+        setup.oom_score_adj = -1000;
+        let (value, err) = child_oom(&setup);
+        match err {
+            None => assert_eq!(value, -1000),
+            Some(e) => {
+                assert_eq!(e, Errno::ACCES);
+                assert_eq!(value, parent);
+            }
+        }
+        // Taken once.
+        assert_eq!(setup.take_oom_error(), None);
+    }
+
+    #[test]
+    fn pool_children_reset_oom_score_adj_without_touching_the_parent() {
+        let _g = oom_lock();
+        let parent = own_oom_score_adj().unwrap();
+        let dir = std::env::temp_dir().join(format!("graninit-oom-pool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
+        let fds = [(null, 0), (null, 1), (null, 2)];
+
+        // Unit 5 asks for its own value: it must neither leak into its pool
+        // siblings nor be overwritten by them.
+        let setups: Vec<ExecSetup> = (0..40)
+            .map(|i| {
+                let cmd = format!("cat /proc/self/oom_score_adj > {}/{i}", dir.display());
+                let mut s = ExecSetup::new(&strings(&["/bin/sh", "-c", &cmd]), &[]).unwrap();
+                if i == 5 {
+                    s.oom_score_adj = 700;
+                }
+                s
+            })
+            .collect();
+        let mut pool = SpawnPool::new().unwrap();
+        let mut fails = Vec::new();
+        let mut on_fail = |idx: u32, _pid: i32, e: SpawnError| fails.push((idx, e));
+        let mut pids = Vec::new();
+        for (i, s) in setups.iter().enumerate() {
+            pids.push(unsafe { pool.spawn(i as u32, s, &fds, None, true, &mut on_fail) }.unwrap());
+        }
+        pool.drain(&mut on_fail);
+        assert!(fails.is_empty(), "{fails:?}");
+        // A pool child's write lands on its parent unless that is the global
+        // init; drain must have put the parent's own value back.
+        assert_eq!(own_oom_score_adj(), Some(parent), "the pool changed its parent's oom_score_adj");
+        for pid in pids {
+            assert_eq!(sys::wait_pid(pid).unwrap().1, 0);
+        }
+        for (i, s) in setups.iter().enumerate() {
+            let text = std::fs::read_to_string(dir.join(i.to_string())).unwrap();
+            let want = if i == 5 { 700 } else { DEFAULT_OOM_SCORE_ADJ };
+            assert_oom((text.trim().parse().unwrap(), s.take_oom_error()), want, parent);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        sys::close_quiet(null);
     }
 
     #[test]
@@ -542,6 +743,7 @@ mod tests {
 
     #[test]
     fn spawn_pool_runs_parallel_and_reports_errors() {
+        let _g = oom_lock();
         let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
         let fds = [(null, 0), (null, 1), (null, 2)];
         let ok = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();

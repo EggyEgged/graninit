@@ -61,7 +61,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `limit_core` | int \| `"unlimited"` | — | `RLIMIT_CORE` (core dump size) |
 | `limit_as` | int \| `"unlimited"` | — | `RLIMIT_AS` (virtual address space) |
 | `nice` | int | — | Scheduling priority (`-20..=19`) |
-| `oom_score_adj` | int | — | OOM killer score adjustment (`-1000..=1000`) |
+| `oom_score_adj` | int | `0` | OOM killer score adjustment (`-1000..=1000`). PID 1 runs at `-1000` and the kernel passes that on to children, so every process graninit starts writes this value (default `0`) before dropping privileges. A failed write is logged; the service still starts. |
 | `needs` | string \| array | `[]` | Hard dependencies: must be active first; failed dep fails this unit |
 | `after` | string \| array | `[]` | Soft ordering: wait until listed units settle (active, stopped, or failed) |
 | `before` | string \| array | `[]` | Inverse of `after` |
@@ -95,7 +95,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 
 ## CLI Reference
 
-When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, `kexec` symlinks):
+When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, `shutdown` symlinks):
 
 | Command | Description |
 | --- | --- |
@@ -110,7 +110,8 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit deps [NAME...]` | Show `needs` and `after` dependency edges |
 | `graninit logs NAME [-n N]` | Show the last `N` lines (default 50; `0` = all) of a unit's log |
 | `graninit reopen-logs` | Close open log FDs for external log rotation |
-| `graninit poweroff \| reboot \| halt \| kexec` | Orderly system shutdown |
+| `graninit poweroff \| reboot \| halt` | Orderly system shutdown |
+| `graninit kexec` (or `reboot --kexec`) | Orderly shutdown, then boot the kernel loaded with `kexec -l` (kexec-tools). Refused, with nothing stopped, if `/sys/kernel/kexec_loaded` is not `1`; if the kernel is unloaded during shutdown, it reboots normally instead |
 | `graninit stats` | Internal PID 1 counters (boot time, wakeups, heap stats, event counts) |
 | `graninit check` | Validate config and unit files offline before rebooting |
 | `graninit convert-systemd FILE [TIMER]` | Convert a systemd `.service` (and `.timer`) into `.gran` TOML |

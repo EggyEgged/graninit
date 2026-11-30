@@ -84,4 +84,6 @@ Once you are happy with your trial boots:
 doas sh scripts/install.sh --replace-init
 ```
 
-This installs `/sbin/graninit` and symlinks `/sbin/init`, `/sbin/poweroff`, `/sbin/reboot`, `/sbin/halt`, and `/sbin/kexec` to it.
+This installs `/sbin/graninit` and symlinks `/sbin/init`, `/sbin/poweroff`, `/sbin/reboot`, `/sbin/halt`, and `/sbin/shutdown` to it. It does not touch `/sbin/kexec` (kexec-tools): to kexec, load a kernel with `kexec -l` and run `reboot --kexec`.
+
+`--replace-init` targets Void Linux and Granola Linux and refuses elsewhere unless given `--any-distro`. Read [Distribution compatibility](../README.md#distribution-compatibility) for what it replaces, which runit boot steps graninit does not perform, and why a runit-void package update undoes the switch.

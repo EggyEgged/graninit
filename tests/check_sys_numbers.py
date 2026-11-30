@@ -56,6 +56,9 @@ LIVE_FS = {
 UNVERIFIED = {
     # linux/include/linux/magic.h
     "DEVTMPFS_MAGIC": (0x9FA2,),
+    # linux/include/linux/proc_ns.h (also visible as `readlink /proc/1/ns/pid`
+    # on the host: pid:[4026531836])
+    "PROC_PID_INIT_INO": (0xEFFFFFFC,),
 }
 
 # `struct linux_dirent64` is private to the kernel (fs/readdir.c, fs/libfs.c);
