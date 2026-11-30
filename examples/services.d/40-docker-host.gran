@@ -2,7 +2,7 @@
 # Copy to /etc/graninit/services.d/40-docker-host.gran and enable what you need.
 
 [containerd]
-exec = ["/usr/bin/containerd"]
+exec = ["containerd"]
 after = ["fstab", "lo"]
 limit_nofile = 1048576
 limit_nproc = "unlimited"
@@ -11,7 +11,7 @@ oom_score_adj = -999
 kill_mode = "process"
 
 [dockerd]
-exec = ["/usr/bin/dockerd", "-H", "unix:///var/run/docker.sock", "--containerd=/run/containerd/containerd.sock"]
+exec = ["dockerd", "-H", "unix:///var/run/docker.sock", "--containerd=/run/containerd/containerd.sock"]
 needs = ["containerd"]
 after = ["lo", "udev-trigger"]
 env_file = "-/etc/default/docker"
@@ -39,7 +39,7 @@ kill_mode = "cgroup"
 
 [docker-prune]
 # Run daily at 04:00 UTC without overlapping and without running at boot.
-exec = ["/usr/bin/docker", "system", "prune", "-f", "--filter", "until=168h"]
+exec = ["docker", "system", "prune", "-f", "--filter", "until=168h"]
 needs = ["dockerd"]
 cron = "0 4 * * *"
 on_boot = false

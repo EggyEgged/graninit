@@ -16,6 +16,11 @@ use crate::time;
 const PATH: &[u8] = b"/run/graninit/control";
 const PACKET: usize = 60 << 10;
 
+/// The help text lives with the client-only code (`.graninit.cold`, see
+/// link/cold.ld), not in the `.rodata` PID 1 maps.
+#[link_section = ".graninit.cold"]
+static USAGE_BYTES: [u8; USAGE.len()] = crate::fmt::const_bytes(USAGE);
+
 const USAGE: &str = "\
 graninit - control the graninit service manager
 
@@ -37,6 +42,8 @@ usage: graninit COMMAND
   stats                 internal counters
   check                 validate the configuration without contacting PID 1
   convert-systemd FILE  convert a systemd .service (and .timer) to .gran
+  import [OPTIONS]      write units for this system's daemons and services
+                        (systemd, runit, OpenRC or SysV); see 'import --help'
   selftest              exercise the kernel interfaces graninit relies on
   version | help
 
@@ -96,15 +103,27 @@ fn power_verb_plain(name: &str, args: &[&str]) -> Option<&'static str> {
     }
 }
 
-/// If invoked as `poweroff`/`reboot`/`halt` while booted under a fallback init
-/// (e.g. runit, where `/run/graninit/control` does not exist), hand off to
-/// `/usr/bin/halt.runit` if present so fallback boots can still shut down cleanly.
-fn fallback_runit_power(argv: &[String]) -> Option<i32> {
-    const FALLBACK: &str = "/usr/bin/halt.runit";
-    if !matches!(sys::stat(FALLBACK.as_bytes()), Ok(s) if s.executable()) {
-        return None;
+/// The command `install.sh --replace-init` replaced, for a machine booted
+/// with its previous init (no `/run/graninit/control`): `<name>.pre-graninit`
+/// next to where graninit's link is, or runit's `halt.runit`. `argv[0]` stays
+/// `poweroff`/`reboot`/..., which is what systemctl, BusyBox and runit's halt
+/// all look at.
+fn fallback_power_program(name: &str) -> Option<String> {
+    const DIRS: [&str; 4] = ["/sbin", "/usr/sbin", "/usr/bin", "/bin"];
+    let mut candidates: Vec<String> = DIRS.iter().map(|d| format!("{d}/{name}.pre-graninit")).collect();
+    if matches!(name, "poweroff" | "reboot" | "halt") {
+        candidates.extend(DIRS.iter().map(|d| format!("{d}/halt.runit")));
     }
-    let mut path_c = FALLBACK.as_bytes().to_vec();
+    candidates.into_iter().find(|p| matches!(sys::stat(p.as_bytes()), Ok(s) if s.executable()))
+}
+
+/// If invoked as a power command while the machine runs its previous init,
+/// hands the request to that init's own command (see
+/// [`fallback_power_program`]). Returns only if that is impossible.
+#[inline(never)]
+fn fallback_power(name: &str, argv: &[String]) -> Option<i32> {
+    let fallback = fallback_power_program(name)?;
+    let mut path_c = fallback.into_bytes();
     path_c.push(0);
     let mut arg_bufs: Vec<Vec<u8>> = argv
         .iter()
@@ -142,15 +161,15 @@ pub fn run(argv: &[String]) -> i32 {
     if name == "kexec" {
         // Left behind by an older install.sh, which overwrote kexec-tools.
         return complain(
-            "this 'kexec' is a link to graninit, not kexec-tools; reinstall kexec-tools \
-             (on Void: xbps-install -f kexec-tools) and use 'reboot --kexec' to boot a loaded kernel",
+            "this 'kexec' is a link to graninit, not kexec-tools; reinstall your distribution's \
+             kexec-tools package and use 'reboot --kexec' to boot a loaded kernel",
         );
     }
     let power = power_verb(name, &args);
     if power.is_none() {
         match args.first().copied() {
             Some("help") | Some("--help") | Some("-h") => {
-                print(1, USAGE.as_bytes());
+                print(1, &USAGE_BYTES);
                 return 0;
             }
             Some("version") | Some("--version") | Some("-V") => {
@@ -159,13 +178,14 @@ pub fn run(argv: &[String]) -> i32 {
             }
             Some("check") => return crate::tools::check(),
             Some("convert-systemd") => return crate::tools::convert_systemd(&args[1..]),
+            Some("import") => return crate::import::run(&args[1..]),
             Some("selftest") => return crate::tools::selftest(),
             Some("logs") => return crate::tools::logs(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),
             _ => {}
         }
     } else if args.iter().any(|&a| a == "-h" && name != "shutdown" || a == "--help") {
-        print(1, USAGE.as_bytes());
+        print(1, &USAGE_BYTES);
         return 0;
     }
 
@@ -196,8 +216,8 @@ pub fn run(argv: &[String]) -> i32 {
     let reply = match ask(&request) {
         Ok(reply) => reply,
         Err(sys::Errno::NOENT) => {
-            if power.is_some() && matches!(name, "poweroff" | "reboot" | "halt") {
-                if let Some(code) = fallback_runit_power(argv) {
+            if power.is_some() {
+                if let Some(code) = fallback_power(name, argv) {
                     return code;
                 }
             }

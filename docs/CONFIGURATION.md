@@ -30,7 +30,8 @@ The syntax is a strict subset of TOML (`[section]`, `key = value`, basic/literal
 | --- | --- | --- | --- |
 | `ttys` | array | `["tty1", ..., "tty6"]` | Virtual consoles managed by `graninit` |
 | `serial` | array | `[]` | Serial console specs (`"ttyS0"`, `"ttyS0,115200"`, `"ttyS0,115200,vt100"`) |
-| `command` | array | *(auto-detected `agetty` or `busybox`)* | Custom command template with `%d` (path), `%n` (name), `%b` (baud), `%T` (term) |
+| `program` | string | *(searched at boot)* | Absolute path of the getty. Unset, PID 1 looks for `agetty`, `getty`, `fgetty`, then BusyBox in the standard directories at every boot; `graninit import` fills it in so it does not have to |
+| `command` | array | *(per program)* | Custom command template with `%d` (path), `%n` (name), `%b` (baud), `%T` (term). Default: `agetty --noclear tty1 38400 linux`, `getty 38400 tty1 linux` (BusyBox order, which agetty also accepts), `fgetty tty1` |
 
 ### `[env]`
 
@@ -45,13 +46,15 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `type` | string | `"daemon"` | `"daemon"` (long-running supervised process) or `"oneshot"` (runs to exit 0) |
-| `exec` | array | — | Command and arguments (direct `execve`, no shell) |
+| `exec` | array | — | Command and arguments (direct `execve`, no shell). A program without `/` is looked up once when the configuration loads, in the unit's `PATH` then `/usr/lib/systemd` and `/lib/systemd`; absolute paths (what `graninit import` writes) skip that |
 | `exec_stop` | array | — | Optional teardown command run in reverse start order during shutdown |
-| `builtin` | string | — | Inline PID 1 action (zero forks): `"remount-rw"`, `"fstab"`, `"hostname"`, `"sysctl"`, `"linkup"` |
+| `builtin` | string | — | Work done by PID 1 itself: `"remount-rw"`, `"fstab"`, `"hostname"`, `"sysctl"`, `"linkup"`; or with a background helper: `"modules"`, `"vconsole-keymap"`, `"vconsole-font"` (see [Early boot](#early-boot-builtins)) |
+| `program` | string | *(searched)* | Helper of a `modules` / `vconsole-*` builtin (`modprobe`, `loadkeys`, `setfont`). Unset, it is searched for only when there is something to do |
 | `device` | string | — | Network interface name (required when `builtin = "linkup"`) |
 | `env` | inline table | `{}` | Per-unit environment variables (override `[env]` and `env_file`) |
 | `env_file` | string \| array | `[]` | Environment file(s) (`KEY=VALUE`); prefix `-` to ignore missing files |
 | `chdir` | string | — | Working directory for the service |
+| `create_dirs` | string \| array | `[]` | Absolute directories created (mode 0755, owned by `user`) before every start, like systemd's `RuntimeDirectory=` |
 | `user` | string | — | Run as user from `/etc/passwd` (also loads supplementary groups from `/etc/group`) |
 | `group` | string | — | Override primary group from `/etc/group` |
 | `umask` | string | — | Octal file mode creation mask, e.g. `"0022"` or `"0077"` |
@@ -93,6 +96,22 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 
 ---
 
+## Early boot builtins
+
+These read the files every distribution uses and fall back to the older per-distribution ones. Missing configuration costs one failed `open()` and no process.
+
+| Builtin | What it does |
+| --- | --- |
+| `fstab` | Remounts `/` with its fstab options (read-write unless `ro`). Runs `fsck -a` for entries whose sixth field (pass) is non-zero and that are not mounted yet, by pass number, each pass in parallel; `/` is checked only while it is still read-only. Pass `0` or a missing field means never checked (btrfs, XFS, ZFS, GRANFS ...). A failed check (exit 4 or more) leaves that filesystem unmounted (`/` read-only) and is logged. Then mounts local filesystems level by level, each level in parallel: `/home/user/data` waits for `/home`, a bind mount for its source. Skips `noauto`, `_netdev`, network and FUSE filesystems, then enables swap. `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=` resolve through `/dev/disk/by-*`; `\040` escapes are honoured |
+| `hostname` | First line of `/etc/hostname`; without that file, `hostname=` in `/etc/conf.d/hostname` (OpenRC); with neither, the kernel's name is kept |
+| `sysctl` | `*.conf` in `/etc/sysctl.d`, `/run/sysctl.d`, `/usr/local/lib/sysctl.d`, `/usr/lib/sysctl.d`, `/lib/sysctl.d` (a file overrides same-named ones in later directories; applied in file-name order), then `/etc/sysctl.conf`, written directly to `/proc/sys`. A key prefixed with `-` may fail silently |
+| `linkup` | Sets `IFF_UP` on `device` with one rtnetlink request (`SIOCSIFFLAGS` on kernels without netlink sockets) |
+| `modules` | Modules in `modules-load.d(5)` (`/etc`, `/run`, `/usr/local/lib`, `/usr/lib`, `/lib`) and `/etc/modules`, loaded by a single `modprobe -a -b ...` started alongside services; nothing waits for it unless a unit says `after = ["modules"]` |
+| `vconsole-keymap` | `loadkeys -q -u KEYMAP [KEYMAP_TOGGLE]` from `/etc/vconsole.conf`; without it, Void's `/etc/rc.conf` or OpenRC's `/etc/conf.d/keymaps`. Runs in the background |
+| `vconsole-font` | `setfont [-m FONT_MAP] [-u FONT_UNIMAP] FONT` from the same files (OpenRC: `/etc/conf.d/consolefont`). Runs in the background |
+
+---
+
 ## CLI Reference
 
 When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, `shutdown` symlinks):
@@ -115,6 +134,7 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit stats` | Internal PID 1 counters (boot time, wakeups, heap stats, event counts) |
 | `graninit check` | Validate config and unit files offline before rebooting |
 | `graninit convert-systemd FILE [TIMER]` | Convert a systemd `.service` (and `.timer`) into `.gran` TOML |
+| `graninit import [--root DIR] [--out DIR] [--from auto\|systemd\|runit\|openrc\|sysv\|none] [--dry-run] [--force]` | Write units for the system under `--root` (default `/`) into `--out` (default `/etc/graninit/services.d`): `00-early.gran`, `10-devices.gran` (systemd-udevd, eudev or mdev), `20-system.gran` (D-Bus, elogind), `50-<name>.gran` per enabled service of the current init system, and `graninit.conf` with `[getty] program` if there is none. Never overwrites an existing file (unless `--force`) and never defines a unit twice; dependencies on units that do not exist are left out with a comment |
 | `graninit selftest` | Exercise every Linux kernel interface `graninit` depends on |
 
 Pass `--tsv` to any command for script-friendly tab-separated output.

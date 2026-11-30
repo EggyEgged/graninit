@@ -1,17 +1,19 @@
-# Networking & desktop examples. Enable what matches your machine.
+# Networking & desktop examples. Enable what matches your machine; program
+# names are resolved through $PATH when the configuration loads.
 
 [NetworkManager]
-exec = ["/usr/bin/NetworkManager", "--no-daemon"]
+exec = ["NetworkManager", "--no-daemon"]
 needs = ["dbus"]
 after = ["lo", "udev-trigger"]
 
 [dhcpcd]
-exec = ["/usr/bin/dhcpcd", "-B", "-M"]
+exec = ["dhcpcd", "-B", "-M"]
 after = ["lo", "udev-trigger"]
 boot = false
 
 [sddm]
-exec = ["/usr/bin/sddm"]
-needs = ["dbus", "elogind"]
+exec = ["sddm"]
+# elogind: see 20-system.gran (systemd distributions have no logind under graninit).
+needs = ["dbus"]
 after = ["udev-trigger"]
 boot = false

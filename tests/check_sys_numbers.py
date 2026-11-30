@@ -37,6 +37,11 @@ C_EXPR = {
     "STAT_OFF_UID": "offsetof(struct stat, st_uid)",
     "STAT_OFF_GID": "offsetof(struct stat, st_gid)",
     "STAT_OFF_SIZE": "offsetof(struct stat, st_size)",
+    "IFLA_IFNAME": "(int)IFLA_IFNAME",  # an enum, not a macro
+    "SIZEOF_NLMSGHDR": "sizeof(struct nlmsghdr)",
+    "SIZEOF_IFINFOMSG": "sizeof(struct ifinfomsg)",
+    "SIZEOF_NLMSGERR": "sizeof(struct nlmsgerr)",
+    "STATFS_OFF_FLAGS": "offsetof(struct statfs, f_flags)",
     "DIRENT64_OFF_RECLEN": "offsetof(struct linux_dirent64, d_reclen)",
     "DIRENT64_OFF_TYPE": "offsetof(struct linux_dirent64, d_type)",
     "DIRENT64_OFF_NAME": "offsetof(struct linux_dirent64, d_name)",
@@ -85,6 +90,10 @@ C_HEADERS = r"""
 #include <sys/statfs.h>
 #include <sys/vfs.h>
 #include <linux/if.h>
+#include <linux/if_link.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <sys/statvfs.h>
 #include <linux/magic.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>

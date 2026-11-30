@@ -79,6 +79,7 @@ pub mod nr {
     pub const RENAMEAT: usize = 264;
     pub const SYMLINKAT: usize = 266;
     pub const READLINKAT: usize = 267;
+    pub const FCHOWNAT: usize = 260;
     pub const ACCEPT4: usize = 288;
     pub const SIGNALFD4: usize = 289;
     pub const EPOLL_CREATE1: usize = 291;
@@ -329,9 +330,12 @@ pub const EPOLL_CLOEXEC: i32 = o::CLOEXEC;
 
 pub const AF_UNIX: i32 = 1;
 pub const AF_INET: i32 = 2;
+pub const AF_NETLINK: i32 = 16;
+pub const AF_UNSPEC: i32 = 0;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_SEQPACKET: i32 = 5;
+pub const SOCK_RAW: i32 = 3;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_RCVBUF: i32 = 8;
@@ -393,6 +397,21 @@ pub const TIOCSCTTY: usize = 0x540e;
 pub const SIOCGIFFLAGS: usize = 0x8913;
 pub const SIOCSIFFLAGS: usize = 0x8914;
 pub const IFF_UP: u16 = 0x1;
+
+// rtnetlink (linux/netlink.h, linux/rtnetlink.h, linux/if_link.h)
+pub const NETLINK_ROUTE: i32 = 0;
+pub const RTM_SETLINK: u16 = 19;
+pub const NLMSG_ERROR: u16 = 2;
+pub const NLM_F_REQUEST: u16 = 1;
+pub const NLM_F_ACK: u16 = 4;
+pub const IFLA_IFNAME: u16 = 3;
+pub const SIZEOF_NLMSGHDR: usize = 16;
+pub const SIZEOF_IFINFOMSG: usize = 16;
+pub const SIZEOF_NLMSGERR: usize = 20;
+
+/// `statfs.f_flags` bit: mounted read-only.
+pub const ST_RDONLY: u64 = 1;
+pub const STATFS_OFF_FLAGS: usize = 80;
 
 pub const PR_SET_NAME: i32 = 15;
 pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
@@ -679,6 +698,13 @@ pub fn fs_type(path: &[u8]) -> Res<u64> {
     Ok(b[0])
 }
 
+/// `statfs(2)` mount flags (`ST_*`) of the filesystem holding `path`.
+pub fn fs_flags(path: &[u8]) -> Res<u64> {
+    let mut b = [0u64; SIZEOF_STATFS / 8];
+    with_path(path, |p| unsafe { ck(sc2(nr::STATFS, p as usize, b.as_mut_ptr() as usize)) })?;
+    Ok(b[STATFS_OFF_FLAGS / 8])
+}
+
 /// `fstat(2)` of an open descriptor.
 pub fn fstat(fd: RawFd) -> Res<Stat> {
     let mut b = [0u64; SIZEOF_STAT / 8];
@@ -902,6 +928,11 @@ pub fn symlink(target: &[u8], linkpath: &[u8]) -> Res<()> {
         })
     })
     .map(|_| ())
+}
+
+/// Changes a path's owner (follows symlinks).
+pub fn chown(path: &[u8], uid: u32, gid: u32) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc5(nr::FCHOWNAT, AT_FDCWD as usize, p as usize, uid as usize, gid as usize, 0)) }).map(|_| ())
 }
 
 pub fn rmdir(path: &[u8]) -> Res<()> {

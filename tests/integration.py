@@ -910,6 +910,110 @@ def cgroup_limits_and_kill_mode(t):
     t.info("cgroup2 memory.max/cpu.max/pids.max, delegate, and kill_mode=cgroup/process verified")
 
 
+def early_boot_universal(t):
+    """The distro-agnostic early boot: fstab with passno-driven fsck and
+    nested parallel mounts, sysctl.d, modules-load.d batched into one
+    background modprobe, vconsole helpers, create_dirs and bare program names.
+    Helpers are BusyBox scripts that record how they were called."""
+    early = """
+[fstab]
+builtin = "fstab"
+[sysctl]
+builtin = "sysctl"
+after = ["fstab"]
+[modules]
+builtin = "modules"
+program = "/sbin/modprobe"
+[vconsole-keymap]
+builtin = "vconsole-keymap"
+program = "/sbin/loadkeys"
+after = ["fstab"]
+[vconsole-font]
+builtin = "vconsole-font"
+program = "/sbin/setfont"
+after = ["fstab"]
+"""
+    units = {
+        "00-early.gran": early,
+        # Started by bare name: resolved through PATH when the config loads.
+        "svc.gran": unit("svc", 'exec = ["busybox", "sh", "-c", "date +%s%N > /marks/svc; exec busybox sleep 1000"]'),
+        "dirs.gran": unit("dirs", 'exec = ["/bin/sh", "-c", "/bin/busybox stat -c %u:%a /run/made/deep > /marks/dirs"]\ntype = "oneshot"\nuser = "nobody"\ncreate_dirs = ["/run/made/deep"]'),
+    }
+    rfs = Rootfs("early", CONF, units)
+    # Helpers that leave a record. modprobe takes 1.5 s, which boot must not wait for.
+    write(rfs.path("sbin/modprobe"), "#!/bin/sh\necho \"$@\" > /marks/modprobe-args\n/bin/busybox sleep 1.5\necho done > /marks/modprobe-done\n", 0o755)
+    write(rfs.path("sbin/loadkeys"), "#!/bin/sh\necho \"$@\" > /marks/loadkeys\n", 0o755)
+    write(rfs.path("sbin/setfont"), "#!/bin/sh\necho \"$@\" > /marks/setfont\n", 0o755)
+    write(rfs.path("sbin/fsck"), "#!/bin/sh\necho \"$@\" >> /marks/fsck\ncase \"$2\" in /dev/broken) exit 4 ;; esac\nexit 0\n", 0o755)
+    write(rfs.path("etc/modules-load.d/net.conf"), "# comment\nbr_netfilter\nvhost_net\n")
+    write(rfs.path("usr/lib/modules-load.d/net.conf"), "overridden_by_etc\n")
+    write(rfs.path("etc/modules"), "loop\nvhost_net\n")
+    write(rfs.path("etc/vconsole.conf"), "KEYMAP=de-latin1\nFONT=ter-v16n\nFONT_MAP=8859-2\n")
+    # ip_forward belongs to the network namespace (and its root, even in a
+    # user namespace); '-' marks a key that may fail.
+    write(rfs.path("etc/sysctl.d/10-test.conf"), "net.ipv4.ip_forward = 1\n-kernel.graninit_no_such_key = 1\n")
+    write(rfs.path("etc/fstab"), "\n".join([
+        "# checked: pass 2, fsck runs first",
+        "/dev/checkme /mnt/checked tmpfs size=1m 0 2",
+        "# never checked: pass 0 (CoW filesystems, GRANFS)",
+        "/dev/nocheck /mnt/unchecked tmpfs size=1m 0 0",
+        "# fsck fails: not mounted",
+        "/dev/broken /mnt/broken tmpfs size=1m 0 2",
+        "# nested inside a parallel mount, listed first",
+        "tmpfs /mnt/checked/inner/deep tmpfs size=1m 0 0",
+        "tmpfs /mnt/checked/inner tmpfs size=1m 0 0",
+        "tmpfs /mnt/a tmpfs size=1m 0 0",
+        "tmpfs /mnt/b tmpfs size=1m 0 0",
+        "/mnt/a /mnt/bound none bind 0 0",
+        "server:/x /mnt/nfs nfs defaults 0 0",
+        "",
+    ]))
+    write(rfs.path("etc/graninit/services.d/look.gran"), probe(rfs, "look", """
+        /bin/busybox cat /proc/sys/net/ipv4/ip_forward > /marks/ip_forward
+        /bin/busybox awk '{print $2}' /proc/self/mounts | /bin/busybox grep '^/mnt' | /bin/busybox sort > /marks/mounts
+        /bin/busybox ls -l /dev/fd > /marks/devfd 2>&1
+    """, after=("fstab", "sysctl")))
+    m = Machine(rfs)
+    t0 = time.monotonic()
+    rfs.marks(["svc", "mounts", "loadkeys", "setfont", "modprobe-args"])
+    m.wait_state("look", {"done"})
+    m.wait_state("svc", {"running"})
+    # Boot did not wait for modprobe: it is still running while the rest is up.
+    check(not os.path.exists(rfs.mark("modprobe-done")), "boot waited for modprobe")
+    check(m.status("modules")["state"] == "starting", f"modules: {m.status('modules')}")
+    check(time.monotonic() - t0 < 1.4, "services came up only after modprobe finished")
+    check(rfs.mark_text("modprobe-args").split() == ["-a", "-b", "br_netfilter", "vhost_net", "loop"], f"modprobe {rfs.mark_text('modprobe-args')!r}")
+    check(rfs.mark_text("loadkeys").split() == ["-q", "-u", "de-latin1"], f"loadkeys {rfs.mark_text('loadkeys')!r}")
+    check(rfs.mark_text("setfont").split() == ["-m", "8859-2", "ter-v16n"], f"setfont {rfs.mark_text('setfont')!r}")
+    rfs.marks(["modprobe-done"], timeout=5)
+    m.wait_state("modules", {"done"})
+
+    # fstab: only pass > 0 is checked, a failed check is not mounted, nested
+    # and bind mounts wait for their parents, network filesystems are skipped.
+    fsck = rfs.mark_text("fsck").split("\n")
+    check(sorted(l for l in fsck if l) == ["-a /dev/broken", "-a /dev/checkme"], f"fsck calls: {fsck}")
+    mounts = rfs.mark_text("mounts").split()
+    want = ["/mnt/a", "/mnt/b", "/mnt/bound", "/mnt/checked", "/mnt/checked/inner", "/mnt/checked/inner/deep", "/mnt/unchecked"]
+    check(mounts == want, f"mounts: {mounts}")
+    log = selflog(rfs)
+    check("fsck /dev/broken failed (exit 4); not mounting /mnt/broken" in log, f"fsck failure not reported: {log}")
+    check(m.status("fstab")["state"] == "done", f"fstab: {m.status('fstab')}")
+
+    check(rfs.mark_text("ip_forward").strip() == "1", f"ip_forward {rfs.mark_text('ip_forward')!r}")
+    check("no_such_key" not in log, "a '-' sysctl key was reported")
+    check(m.status("sysctl")["state"] == "done", f"sysctl: {m.status('sysctl')}")
+    check("/proc/self/fd" in rfs.mark_text("devfd"), f"/dev/fd: {rfs.mark_text('devfd')!r}")
+    m.wait_state("dirs", {"done"})
+    check(rfs.mark_text("dirs").strip() == "65534:755", f"create_dirs: {rfs.mark_text('dirs')!r}")
+
+    # A daemon-reload re-reads modules-load.d without starting anything.
+    check(m.ctl("daemon-reload").returncode == 0, "daemon-reload")
+    check(m.status("modules")["state"] == "done", "daemon-reload re-ran modules")
+    check(m.ctl("poweroff").returncode == 0, "poweroff")
+    m.wait_gone()
+    t.info("fstab passno/fsck/levels, sysctl.d, background modprobe -a, vconsole, create_dirs, bare names")
+
+
 def full_root():
     """Real root, not root of a user namespace (where CAP_SYS_RESOURCE, which
     oom_score_adj checks against the initial namespace, is missing)."""
@@ -931,6 +1035,7 @@ def oom_score_adj_and_kexec(t):
         "oom-oneshot.gran": unit("oom-oneshot", OOM_PRINT("oom-oneshot") + '\ntype = "oneshot"'),
         "oom-daemon.gran": unit("oom-daemon", OOM_PRINT("oom-daemon", "; exec /bin/busybox sleep 1000")),
         "oom-custom.gran": unit("oom-custom", OOM_PRINT("oom-custom") + '\ntype = "oneshot"\noom_score_adj = 300'),
+        "oom-respawn.gran": unit("oom-respawn", 'exec = ["/bin/busybox", "sleep", "1000"]\noom_score_adj = 600\nsettle_ms = 0'),
     }
     for i in range(20):
         units[f"oom-many-{i:02d}.gran"] = unit(f"oom-many-{i:02d}", OOM_PRINT(f"oom-many-{i:02d}") + '\ntype = "oneshot"')
@@ -962,6 +1067,28 @@ def oom_score_adj_and_kexec(t):
     # writes reached it too; the pool must have restored it.
     check(pid1_adj == -1000 or "cannot set PID 1's oom_score_adj" in log, f"PID 1 oom_score_adj is {pid1_adj}")
     t.info(f"23 services at oom_score_adj 0 / 300 while PID 1 stays at {pid1_adj}")
+
+    # After boot: crash-looping, restarted and manually started services with
+    # their own values (all synchronous vfork spawns now) must never leak into
+    # PID 1, whose mm the boot pool has marked as shared for good.
+    for i in range(6):
+        pid = m.status("oom-respawn")["pid"]
+        check(pid != 0, f"oom-respawn not running: {m.status('oom-respawn')}")
+        check(m.ctl("signal", "oom-respawn", "KILL").returncode == 0, "kill oom-respawn")
+        deadline = time.monotonic() + 5
+        while m.status("oom-respawn")["pid"] in (0, pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with open(f"/proc/{m.pid1}/oom_score_adj") as f:
+            check(int(f.read()) == pid1_adj, f"respawn {i} changed PID 1's oom_score_adj")
+    for _ in range(3):
+        check(m.ctl("restart", "oom-custom").returncode == 0, "restart oom-custom")
+        m.wait_state("oom-custom", {"done"})
+    with open(f"/proc/{m.pid1}/oom_score_adj") as f:
+        after = int(f.read())
+    check(after == pid1_adj, f"PID 1 oom_score_adj {pid1_adj} -> {after} after respawns")
+    check(m.stats()["oom_score_adj"] == str(pid1_adj), f"stats oom_score_adj {m.stats()['oom_score_adj']}")
+    check(m.status("oom-respawn")["restarts"] >= 6, f"oom-respawn: {m.status('oom-respawn')}")
+    t.info(f"6 respawns at 600 and 3 restarts at 300 after boot; PID 1 still at {after}")
 
     with open("/sys/kernel/kexec_loaded") as f:
         loaded = f.read().strip() == "1"
@@ -997,6 +1124,7 @@ SCENARIOS = [
     periodic_and_env_file,
     cgroup_limits_and_kill_mode,
     oom_score_adj_and_kexec,
+    early_boot_universal,
 ]
 
 

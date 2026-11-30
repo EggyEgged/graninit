@@ -1,15 +1,24 @@
-# Early boot builtins — executed inline inside PID 1 with zero forks.
+# Early boot. Everything here runs inside PID 1 (no processes) except the
+# kernel modules and console settings, which run their helper in the
+# background, only when something is configured, and are never waited for.
+# `graninit import` writes this file with the helpers' paths filled in.
 
 [fstab]
+# Remount / read-write, fsck entries whose 6th field (pass) is non-zero and
+# that are not mounted yet, mount the rest level by level (in parallel within
+# a level), then swapon. Pass 0 (btrfs, XFS, ZFS, GRANFS ...) is never checked.
 builtin = "fstab"
 rescue = true
 
 [hostname]
+# /etc/hostname, or OpenRC's /etc/conf.d/hostname.
 builtin = "hostname"
 after = ["fstab"]
 rescue = true
 
 [sysctl]
+# sysctl.d(5): /etc, /run, /usr/local/lib, /usr/lib and /lib sysctl.d/*.conf,
+# then /etc/sysctl.conf, written straight to /proc/sys.
 builtin = "sysctl"
 after = ["fstab"]
 rescue = true
@@ -17,4 +26,22 @@ rescue = true
 [lo]
 builtin = "linkup"
 device = "lo"
+rescue = true
+
+[modules]
+# modules-load.d(5) and /etc/modules, all in one background `modprobe -a`.
+builtin = "modules"
+# program = "/usr/sbin/modprobe"   # searched for only when there is work
+rescue = true
+
+[vconsole-keymap]
+# KEYMAP from /etc/vconsole.conf (or /etc/rc.conf, /etc/conf.d/keymaps).
+builtin = "vconsole-keymap"
+after = ["fstab"]
+rescue = true
+
+[vconsole-font]
+# FONT, FONT_MAP, FONT_UNIMAP from the same files, via setfont.
+builtin = "vconsole-font"
+after = ["fstab"]
 rescue = true

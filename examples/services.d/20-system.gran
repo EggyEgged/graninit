@@ -1,24 +1,27 @@
-# Core system daemons (Void Linux / standard Linux paths).
+# Core system daemons. Program names are resolved through $PATH when the
+# configuration loads; `graninit import` writes absolute paths instead.
 
 [dbus]
-exec = ["/usr/bin/dbus-daemon", "--system", "--nofork", "--nopidfile"]
+exec = ["dbus-daemon", "--system", "--nofork", "--nopidfile"]
+create_dirs = ["/run/dbus"]
 after = ["fstab", "hostname", "udev-trigger"]
 limit_nofile = 65536
 
-[elogind]
-exec = ["/usr/libexec/elogind/elogind"]
-needs = ["dbus"]
-after = ["udev-trigger"]
-
 [sshd]
-exec = ["/usr/bin/sshd", "-D", "-e"]
+exec = ["sshd", "-D", "-e"]
+# Debian and Ubuntu's sshd refuses to start without it.
+create_dirs = ["/run/sshd"]
 after = ["lo", "udev-trigger"]
 umask = "0022"
 limit_nofile = 65536
 stop_timeout_ms = 5000
 
 [chronyd]
-exec = ["/usr/bin/chronyd", "-d", "-s"]
+# chronyd drops to its own user (_chrony / chrony) by itself.
+exec = ["chronyd", "-d", "-s"]
 after = ["lo", "fstab"]
-user = "_chrony"
 boot = false
+
+# elogind (seats and sessions for desktops) lives outside $PATH, in a
+# libexec directory that differs between distributions; `graninit import`
+# adds it when it is installed.

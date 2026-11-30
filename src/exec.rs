@@ -714,6 +714,42 @@ mod tests {
         sys::close_quiet(null);
     }
 
+    /// After boot the pool is gone, but it has marked the parent's `mm` as
+    /// shared (`MMF_MULTIPROCESS`, which is never cleared). Every later start
+    /// (respawns, `graninit start`, timers) is a vfork child, which the kernel
+    /// exempts from `oom_score_adj` propagation: however often a unit with its
+    /// own value is respawned, the parent keeps its own.
+    #[test]
+    fn post_boot_respawns_never_change_the_parents_oom_score_adj() {
+        let _g = oom_lock();
+        let parent = own_oom_score_adj().unwrap();
+        let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
+        let fds = [(null, 0), (null, 1), (null, 2)];
+        // "Boot": one pool round, so the mm is now flagged as shared.
+        let boot = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();
+        let mut pool = SpawnPool::new().unwrap();
+        let mut on_fail = |_: u32, _: i32, e: SpawnError| panic!("{e:?}");
+        let pid = unsafe { pool.spawn(0, &boot, &fds, None, true, &mut on_fail) }.unwrap();
+        pool.drain(&mut on_fail);
+        drop(pool);
+        sys::wait_pid(pid).unwrap();
+        assert_eq!(own_oom_score_adj(), Some(parent));
+
+        // "Runtime": a crash-looping service with its own value, and one
+        // with the default, each respawned a few times.
+        let mut custom = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();
+        custom.oom_score_adj = 900;
+        let default = ExecSetup::new(&strings(&["/bin/true"]), &[]).unwrap();
+        for round in 0..8 {
+            for setup in [&custom, &default] {
+                let pid = setup.spawn(&fds, None, true).unwrap();
+                sys::wait_pid(pid).unwrap();
+                assert_eq!(own_oom_score_adj(), Some(parent), "respawn {round} changed the parent's oom_score_adj");
+            }
+        }
+        sys::close_quiet(null);
+    }
+
     #[test]
     fn spawns_and_reports_exec_failures() {
         let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();

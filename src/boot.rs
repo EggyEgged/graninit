@@ -177,6 +177,19 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
 
     // pts and shm only live on a tmpfs-style /dev.
     if dev_ok {
+        // devtmpfs has no /dev/fd and std* links; systemd and most initramfs
+        // tools add them and shells rely on them (`<(...)`, `/dev/stdin`).
+        // One lstat when they are already there.
+        if sys::lstat(b"/dev/fd").is_err() {
+            for (target, link) in [
+                (&b"/proc/self/fd"[..], &b"/dev/fd"[..]),
+                (b"/proc/self/fd/0", b"/dev/stdin"),
+                (b"/proc/self/fd/1", b"/dev/stdout"),
+                (b"/proc/self/fd/2", b"/dev/stderr"),
+            ] {
+                let _ = sys::symlink(target, link);
+            }
+        }
         mount_if_needed("devpts", b"devpts", b"/dev/pts", b"devpts", sys::MS_NOSUID | sys::MS_NOEXEC, Some(b"mode=0620,gid=5,newinstance,ptmxmode=000"), &[sys::DEVPTS_SUPER_MAGIC]);
         mount_if_needed("shm", b"shm", b"/dev/shm", b"tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(b"mode=1777"), &[sys::TMPFS_MAGIC]);
     }

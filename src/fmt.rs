@@ -103,6 +103,18 @@ impl<'a> Out<'a> {
 }
 
 /// Writes `v` in decimal into `buf` (no heap, usable in a forked child).
+/// A string constant as a byte array, for statics placed in a chosen section.
+pub const fn const_bytes<const N: usize>(s: &str) -> [u8; N] {
+    let b = s.as_bytes();
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = b[i];
+        i += 1;
+    }
+    out
+}
+
 pub fn int_bytes(buf: &mut [u8; 20], v: i64) -> &[u8] {
     let mut i = buf.len();
     let neg = v < 0;

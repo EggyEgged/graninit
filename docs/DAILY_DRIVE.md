@@ -13,33 +13,35 @@ cargo build --release
 
 Every check in `selftest` exercises the raw x86_64 Linux syscall wrappers (`clone_vfork`, `epoll`, `signalfd`, `SOCK_SEQPACKET`, `SO_PEERCRED`, `statfs`, `getdents64`, etc.) on your running kernel.
 
-## 2. Install Binary & Example Units (Non-Destructive)
+## 2. Install and Generate Units (Non-Destructive)
 
 ```sh
-doas sh scripts/install.sh --examples
+doas sh scripts/install.sh --import
 ```
 
-This installs `/usr/local/sbin/graninit` (and `graninitctl`) and copies starter templates to `/etc/graninit/` **without touching `/sbin/init`**.
+This installs `/usr/local/sbin/graninit` (and `graninitctl`) **without touching `/sbin/init`** or anything else your package manager owns, then runs `graninit import`, which writes units for this machine into `/etc/graninit/services.d/` (only files that do not exist yet):
 
-## 3. Tailor `/etc/graninit/services.d/` to Your Machine
+- `00-early.gran`: fstab (with `fsck` by pass number), hostname, sysctl, `lo`, kernel modules and the console keymap/font
+- `10-devices.gran`: `systemd-udevd`, eudev's `udevd` or BusyBox `mdev`, plus coldplug
+- `20-system.gran`: the system D-Bus (and elogind where installed)
+- `50-<name>.gran`: each service your current init enables (systemd units, runit services, OpenRC or SysV scripts)
+- `graninit.conf`, with the getty program filled in
 
-Inspect the starter units in `/etc/graninit/services.d/`:
-- `00-early.gran`: zero-fork builtins (`fstab`, `hostname`, `sysctl`, `lo`)
-- `10-udev.gran`: `udevd` + `udev-trigger`
-- `20-system.gran`: `dbus`, `elogind`, `sshd`, `chronyd`
-- `30-desktop.gran`: `NetworkManager`, `dhcpcd`, `sddm`
+Every program path in them is absolute and was found on this system, so boot never searches `$PATH`. Run `graninit import --dry-run` to see what it would write first; the comments in each file say what could not be translated.
 
-Check your installed binary paths and validate everything offline before booting:
+## 3. Review & Validate
+
+Read the generated units (especially the `NOTE:` comments), adjust what you need, then:
 
 ```sh
 graninit check
 ```
 
-Fix any missing binary paths or dependency typos reported by `graninit check` until it prints `OK: ... units, ... started at boot`.
+Fix anything it reports until it prints `OK: ... units, ... started at boot`. The hand-written templates in `examples/services.d/` show more options.
 
 ## 4. Safe Single-Boot Trial
 
-At your bootloader menu (GRUB / systemd-boot / Limine / rEFInd), edit the kernel command line for **one boot** and append:
+`install.sh --add-boot-entry` adds a permanent second menu entry for this (a copy of your systemd-boot / BLS entry, or a GRUB script that repeats your Linux entries). Otherwise, at your bootloader menu (GRUB / systemd-boot / Limine / rEFInd), edit the kernel command line for **one boot** and append:
 
 ```text
 init=/usr/local/sbin/graninit
@@ -78,12 +80,12 @@ doas graninit reboot
 
 ## 6. Making graninit Your Default `/sbin/init`
 
-Once you are happy with your trial boots:
+The boot menu entry from `--add-boot-entry` is the safest way to boot graninit every day: package updates never undo it and your distribution's entry stays one menu choice away. To replace `/sbin/init` itself once you are happy with your trial boots:
 
 ```sh
 doas sh scripts/install.sh --replace-init
 ```
 
-This installs `/sbin/graninit` and symlinks `/sbin/init`, `/sbin/poweroff`, `/sbin/reboot`, `/sbin/halt`, and `/sbin/shutdown` to it. It does not touch `/sbin/kexec` (kexec-tools): to kexec, load a kernel with `kexec -l` and run `reboot --kexec`.
+This installs `/sbin/graninit` and points `/sbin/init`, `/sbin/poweroff`, `/sbin/reboot`, `/sbin/halt`, and `/sbin/shutdown` at it, keeping each previous file as `<name>.pre-graninit` (on usr-merged systems `/sbin` is `/usr/bin`, and the installer says so). Booted with the previous init, `poweroff` and friends hand over to those copies. It does not touch `/sbin/kexec` (kexec-tools): to kexec, load a kernel with `kexec -l` and run `reboot --kexec`.
 
-`--replace-init` targets Void Linux and Granola Linux and refuses elsewhere unless given `--any-distro`. Read [Distribution compatibility](../README.md#distribution-compatibility) for what it replaces, which runit boot steps graninit does not perform, and why a runit-void package update undoes the switch.
+It refuses on a distribution it does not know (see `/etc/os-release`) unless given `--any-distro`, and your init package (systemd-sysv, runit-void, BusyBox ...) restores its files when it is updated, after which you re-run it. Read [Distribution compatibility](../README.md#distribution-compatibility) for what graninit does not replace.

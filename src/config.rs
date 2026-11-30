@@ -5,6 +5,7 @@
 //! arrays and inline tables, plus `#` comments. Unknown keys are rejected so
 //! a typo cannot silently disable a setting.
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -501,6 +502,32 @@ pub enum Builtin {
     RemountRw,
     /// Remount `/` rw, mount local `/etc/fstab` filesystems, and enable swap.
     Fstab,
+    /// Load `/etc/modules-load.d/*.conf` (and `/etc/modules`) with one
+    /// background `modprobe -a`.
+    Modules,
+    /// `loadkeys` the `KEYMAP` of `/etc/vconsole.conf`, in the background.
+    VconsoleKeymap,
+    /// `setfont` the `FONT` of `/etc/vconsole.conf`, in the background.
+    VconsoleFont,
+}
+
+impl Builtin {
+    /// Builtins that hand their work to a helper program (`modprobe`,
+    /// `loadkeys`, `setfont`) when there is any. That process runs like a
+    /// oneshot: started from the boot pool, never waited for by PID 1.
+    pub fn uses_helper(&self) -> bool {
+        matches!(self, Builtin::Modules | Builtin::VconsoleKeymap | Builtin::VconsoleFont)
+    }
+
+    /// The helper program's name, searched for when `program` is not set.
+    pub fn helper_name(&self) -> Option<&'static str> {
+        match self {
+            Builtin::Modules => Some("modprobe"),
+            Builtin::VconsoleKeymap => Some("loadkeys"),
+            Builtin::VconsoleFont => Some("setfont"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -512,6 +539,9 @@ pub struct UnitCfg {
     pub exec: Vec<String>,
     pub exec_stop: Option<Vec<String>>,
     pub builtin: Option<Builtin>,
+    /// Settings few units use, boxed so that the others do not pay for them
+    /// (every unit's configuration stays in PID 1's heap).
+    pub extra: Option<Box<UnitExtra>>,
     pub env: Vec<(String, String)>,
     pub env_file: Vec<String>,
     pub chdir: Option<String>,
@@ -557,7 +587,37 @@ pub struct UnitCfg {
     pub rescue: bool,
 }
 
+/// See [`UnitCfg::extra`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitExtra {
+    /// Absolute path of a builtin's helper program (`modprobe`, `loadkeys`,
+    /// `setfont`), normally written by `graninit import` so that boot does
+    /// not have to search for it.
+    pub program: Option<String>,
+    /// Directories created (and given to `user`) before every start, like
+    /// systemd's `RuntimeDirectory=`/`StateDirectory=`.
+    pub create_dirs: Vec<String>,
+}
+
 impl UnitCfg {
+    pub fn program(&self) -> Option<&str> {
+        self.extra.as_ref().and_then(|e| e.program.as_deref())
+    }
+
+    pub fn create_dirs(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.create_dirs)
+    }
+
+    fn extra_mut(&mut self) -> &mut UnitExtra {
+        self.extra.get_or_insert_with(Default::default)
+    }
+
+    /// Its process output goes to a log file through a pipe PID 1 reads
+    /// (and so needs a partial-line slot).
+    pub fn logs_output(&self) -> bool {
+        self.output == Output::Log && self.tty.is_none() && self.builtin.as_ref().map_or(true, Builtin::uses_helper)
+    }
+
     pub fn new(name: &str, file: &str) -> Self {
         UnitCfg {
             name: name.to_string(),
@@ -566,6 +626,7 @@ impl UnitCfg {
             exec: Vec::new(),
             exec_stop: None,
             builtin: None,
+            extra: None,
             env: Vec::new(),
             env_file: Vec::new(),
             chdir: None,
@@ -617,6 +678,9 @@ pub struct GettyCfg {
     pub serial: Vec<String>,
     /// Command template; `%d` device path, `%n` device name, `%b` baud, `%T` term.
     pub command: Vec<String>,
+    /// The getty program. Unset: searched for at boot (`agetty`, `getty`,
+    /// `fgetty`, BusyBox); `graninit import` writes the path it found.
+    pub program: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -652,7 +716,7 @@ impl Default for GlobalCfg {
             mounts: true,
             services_dirs: vec!["/etc/graninit/services.d".to_string()],
             env: Vec::new(),
-            getty: GettyCfg { ttys: (1..=6).map(|i| format!("tty{i}")).collect(), serial: Vec::new(), command: Vec::new() },
+            getty: GettyCfg { ttys: (1..=6).map(|i| format!("tty{i}")).collect(), serial: Vec::new(), command: Vec::new(), program: None },
         }
     }
 }
@@ -897,6 +961,13 @@ impl GlobalCfg {
                             "ttys" => cfg.getty.ttys = want_names(&key, &v, &w)?,
                             "serial" => cfg.getty.serial = want_names(&key, &v, &w)?,
                             "command" => cfg.getty.command = want_str_array(&key, &v, &w)?,
+                            "program" => {
+                                let p = want_str(&key, &v, &w)?;
+                                if !p.starts_with('/') {
+                                    return Err(format!("{w}: 'program' must be an absolute path"));
+                                }
+                                cfg.getty.program = Some(p.to_string());
+                            }
                             _ => return Err(format!("{w}: unknown key '{key}'")),
                         }
                     }
@@ -944,10 +1015,29 @@ impl UnitCfg {
                         "linkup" => Builtin::LinkUp(String::new()),
                         "remount-rw" => Builtin::RemountRw,
                         "fstab" => Builtin::Fstab,
+                        "modules" => Builtin::Modules,
+                        "vconsole-keymap" => Builtin::VconsoleKeymap,
+                        "vconsole-font" => Builtin::VconsoleFont,
                         other => return Err(format!("{}: unknown builtin '{other}'", w())),
                     })
                 }
                 "device" => device = Some(want_str(&key, &v, &w())?.to_string()),
+                "program" => {
+                    let p = want_str(&key, &v, &w())?;
+                    if p.is_empty() || p.contains('\0') {
+                        return Err(format!("{}: invalid 'program'", w()));
+                    }
+                    u.extra_mut().program = Some(p.to_string());
+                }
+                "create_dirs" => {
+                    let dirs = want_names(&key, &v, &w())?;
+                    for d in &dirs {
+                        if !d.starts_with('/') || d.split('/').any(|c| c == "..") || d.contains('\0') || d == "/" {
+                            return Err(format!("{}: 'create_dirs' entries must be absolute paths without '..': {d}", w()));
+                        }
+                    }
+                    u.extra_mut().create_dirs = dirs;
+                }
                 "env" => u.env = want_env(&v, &w())?,
                 "env_file" => u.env_file = want_names(&key, &v, &w())?,
                 "chdir" => u.chdir = Some(want_str(&key, &v, &w())?.to_string()),
@@ -1065,6 +1155,10 @@ impl UnitCfg {
                 Some(d) => u.builtin = Some(Builtin::LinkUp(d)),
                 None => return Err(format!("{}: builtin \"linkup\" needs device = \"...\"", w())),
             }
+        }
+
+        if u.program().is_some() && !u.builtin.as_ref().is_some_and(Builtin::uses_helper) {
+            return Err(format!("{}: 'program' only applies to builtin \"modules\", \"vconsole-keymap\" or \"vconsole-font\"", w()));
         }
 
         if u.cron.is_some() && u.every_ns.is_some() {
@@ -1289,6 +1383,48 @@ cgroup_delegate = true
             let Value::Table(t) = val else { panic!() };
             UnitCfg::from_table(&name, t, "40-docker-host.gran").unwrap();
         }
+    }
+
+    fn one_unit(src: &[u8]) -> Result<UnitCfg, String> {
+        let doc = parse(src).unwrap();
+        let name = doc.entries[0].0.clone();
+        let Value::Table(t) = doc.entries[0].1.clone() else { panic!() };
+        UnitCfg::from_table(&name, t, "f")
+    }
+
+    #[test]
+    fn helper_builtins_and_create_dirs() {
+        let m = one_unit(b"[modules]\nbuiltin = \"modules\"\nprogram = \"/usr/bin/modprobe\"\n").unwrap();
+        assert_eq!(m.builtin, Some(Builtin::Modules));
+        assert_eq!(m.kind, Kind::Oneshot, "the helper process is a oneshot");
+        assert_eq!(m.program(), Some("/usr/bin/modprobe"));
+        assert!(m.logs_output(), "modprobe's complaints go to modules.log");
+        let k = one_unit(b"[kb]\nbuiltin = \"vconsole-keymap\"\n").unwrap();
+        assert_eq!((k.builtin, k.extra), (Some(Builtin::VconsoleKeymap), None));
+        assert_eq!(one_unit(b"[f]\nbuiltin = \"vconsole-font\"\n").unwrap().builtin, Some(Builtin::VconsoleFont));
+        let h = one_unit(b"[h]\nbuiltin = \"hostname\"\n").unwrap();
+        assert!(!h.logs_output(), "an inline builtin has no output");
+        assert!(one_unit(b"[h]\nbuiltin = \"hostname\"\nprogram = \"/bin/hostname\"\n").unwrap_err().contains("'program' only applies"));
+        assert!(one_unit(b"[u]\nexec = [\"x\"]\nprogram = \"/bin/x\"\n").unwrap_err().contains("'program' only applies"));
+        assert!(one_unit(b"[m]\nbuiltin = \"modules\"\nexec = [\"/sbin/modprobe\"]\n").unwrap_err().contains("cannot be combined"));
+
+        let d = one_unit(b"[sshd]\nexec = [\"sshd\", \"-D\"]\ncreate_dirs = [\"/run/sshd\", \"/var/lib/x\"]\n").unwrap();
+        assert_eq!(d.create_dirs(), ["/run/sshd", "/var/lib/x"]);
+        assert_eq!(one_unit(b"[u]\nexec = [\"x\"]\ncreate_dirs = \"/run/u\"\n").unwrap().create_dirs(), ["/run/u"]);
+        assert!(one_unit(b"[u]\nexec = [\"x\"]\n").unwrap().extra.is_none(), "nothing boxed for an ordinary unit");
+        for bad in ["run/rel", "/run/../etc", "/"] {
+            let src = format!("[u]\nexec = [\"x\"]\ncreate_dirs = [\"{bad}\"]\n");
+            assert!(one_unit(src.as_bytes()).unwrap_err().contains("create_dirs"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn getty_program() {
+        let doc = parse(b"[getty]\nprogram = \"/sbin/agetty\"\n").unwrap();
+        assert_eq!(GlobalCfg::from_table(doc, "g").unwrap().getty.program.as_deref(), Some("/sbin/agetty"));
+        let doc = parse(b"[getty]\nprogram = \"agetty\"\n").unwrap();
+        assert!(GlobalCfg::from_table(doc, "g").unwrap_err().contains("absolute"));
+        assert_eq!(GlobalCfg::default().getty.program, None);
     }
 
     #[test]

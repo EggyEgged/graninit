@@ -260,30 +260,31 @@ pub fn load(dirs: &[String], errors: &mut Vec<String>) -> Loaded {
     Loaded { units, order, cyclic }
 }
 
-/// A getty command for `spec`, or `None` if no getty program is installed.
+/// A getty command for `spec` run by `installed`.
 ///
-/// `spec` is `ttyN`, `ttySN` or `ttySN,baud[,term]`.
+/// `spec` is `ttyN`, `ttySN` or `ttySN,baud[,term]`. The argument order
+/// follows the program: util-linux `agetty` takes `port baud term`, BusyBox
+/// (and anything else called `getty`) `baud port term`, `fgetty` only the port.
 pub fn getty_command(installed: &str, spec: &str, template: &[String]) -> Vec<String> {
+    use crate::paths::GettyFlavor;
     let mut parts = spec.split(',');
     let name = parts.next().unwrap_or("").trim().to_string();
     let baud = parts.next().map(|s| s.trim().to_string()).unwrap_or_else(|| "115200".to_string());
     let serial = name.starts_with("ttyS") || name.starts_with("ttyUSB") || name.starts_with("ttyAMA") || name.starts_with("ttyACM");
     let term = parts.next().map(|s| s.trim().to_string()).unwrap_or_else(|| if serial { "vt100".to_string() } else { "linux".to_string() });
-    let base: Vec<String> = if template.is_empty() {
-        let busybox = installed.ends_with("busybox");
-        if serial {
-            if busybox {
-                vec!["getty".to_string(), "-L".to_string(), "%b".to_string(), "%n".to_string(), "%T".to_string()]
-            } else {
-                vec!["-L".to_string(), "-8".to_string(), "%n".to_string(), "%b".to_string(), "%T".to_string()]
-            }
-        } else if busybox {
-            vec!["getty".to_string(), "%n".to_string(), "%b".to_string(), "%T".to_string()]
-        } else {
-            vec!["--noclear".to_string(), "%n".to_string(), "38400".to_string(), "%T".to_string()]
-        }
-    } else {
+    let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    let base: Vec<String> = if !template.is_empty() {
         template.to_vec()
+    } else {
+        match (crate::paths::getty_flavor(installed), serial) {
+            (GettyFlavor::Agetty, true) => strs(&["-L", "-8", "%n", "%b", "%T"]),
+            (GettyFlavor::Agetty, false) => strs(&["--noclear", "%n", "38400", "%T"]),
+            (GettyFlavor::BusyboxMulticall, true) => strs(&["getty", "-L", "%b", "%n", "%T"]),
+            (GettyFlavor::BusyboxMulticall, false) => strs(&["getty", "%n", "%b", "%T"]),
+            (GettyFlavor::Getty, true) => strs(&["-L", "%b", "%n", "%T"]),
+            (GettyFlavor::Getty, false) => strs(&["38400", "%n", "%T"]),
+            (GettyFlavor::Fgetty, _) => strs(&["%n"]),
+        }
     };
     let mut argv = vec![installed.to_string()];
     for part in base {
@@ -297,19 +298,31 @@ pub fn getty_command(installed: &str, spec: &str, template: &[String]) -> Vec<St
     argv
 }
 
-/// Looks for a getty program: util-linux `agetty`, else BusyBox.
-pub fn find_getty() -> Option<String> {
-    for p in ["/usr/bin/agetty", "/usr/sbin/agetty", "/sbin/agetty", "/bin/agetty"] {
-        if matches!(sys::stat(p.as_bytes()), Ok(s) if s.executable()) {
-            return Some(p.to_string());
-        }
+/// The getty program: `[getty] program` when set (no filesystem search at
+/// all), otherwise the first of `agetty`, `getty`, `fgetty`, BusyBox.
+pub fn find_getty(cfg: &crate::config::GettyCfg) -> Option<String> {
+    cfg.program.clone().or_else(|| crate::paths::find_getty(""))
+}
+
+/// Adds a `getty@ttyX` unit for every configured console that the unit files
+/// do not define themselves.
+pub fn add_gettys(cfg: &crate::config::GettyCfg, cfgs: &mut Vec<UnitCfg>) {
+    if cfg.ttys.is_empty() && cfg.serial.is_empty() {
+        return;
     }
-    for p in ["/usr/bin/busybox", "/bin/busybox"] {
-        if matches!(sys::stat(p.as_bytes()), Ok(s) if s.executable()) {
-            return Some(p.to_string());
+    let Some(program) = find_getty(cfg) else { return };
+    for spec in cfg.ttys.iter().chain(cfg.serial.iter()) {
+        let dev = spec.split(',').next().unwrap_or("").to_string();
+        let name = format!("getty@{dev}");
+        if cfgs.iter().any(|u| u.name == name) {
+            continue;
         }
+        let mut c = UnitCfg::new(&name, "graninit.conf [getty]");
+        c.tty = Some(dev);
+        c.exec = getty_command(&program, spec, &cfg.command);
+        c.rescue = true;
+        cfgs.push(c);
     }
-    None
 }
 
 pub fn kind_char(kind: Kind) -> char {
@@ -381,6 +394,23 @@ mod tests {
         assert_eq!(units[2].unknown_before, vec!["ghost".to_string()]);
     }
 
+    /// The shipped examples are valid and complete: they parse, every unit
+    /// validates, and every dependency names a unit they define.
+    #[test]
+    fn examples_load_cleanly() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
+        let conf = std::fs::read(format!("{dir}/graninit.conf")).unwrap();
+        crate::config::GlobalCfg::from_table(crate::config::parse(&conf).unwrap(), "graninit.conf").unwrap();
+        let mut errors = Vec::new();
+        let loaded = load(&[format!("{dir}/services.d")], &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(loaded.cyclic.is_empty());
+        assert!(loaded.units.iter().any(|u| u.builtin == Some(crate::config::Builtin::Modules)));
+        for u in &loaded.units {
+            assert!(u.exec.first().map_or(true, |p| !p.starts_with("/usr/bin/") && !p.starts_with("/usr/libexec/")), "{}: distribution-specific path {:?}", u.name, u.exec);
+        }
+    }
+
     #[test]
     fn getty_commands() {
         let vc = getty_command("/usr/bin/agetty", "tty2", &[]);
@@ -389,6 +419,10 @@ mod tests {
         assert_eq!(ser, vec!["/usr/bin/agetty", "-L", "-8", "ttyS0", "115200", "vt100"]);
         let bb = getty_command("/bin/busybox", "ttyS1,9600,vt220", &[]);
         assert_eq!(bb, vec!["/bin/busybox", "getty", "-L", "9600", "ttyS1", "vt220"]);
+        // Alpine's /sbin/getty is a BusyBox applet: baud before port.
+        assert_eq!(getty_command("/sbin/getty", "tty1", &[]), vec!["/sbin/getty", "38400", "tty1", "linux"]);
+        assert_eq!(getty_command("/sbin/getty", "ttyS0,115200", &[]), vec!["/sbin/getty", "-L", "115200", "ttyS0", "vt100"]);
+        assert_eq!(getty_command("/usr/bin/fgetty", "tty3", &[]), vec!["/usr/bin/fgetty", "tty3"]);
         let custom = getty_command("/usr/bin/agetty", "tty1", &["--noclear".to_string(), "%d".to_string()]);
         assert_eq!(custom, vec!["/usr/bin/agetty", "--noclear", "/dev/tty1"]);
     }

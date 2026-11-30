@@ -352,22 +352,7 @@ impl Manager {
         let n_user = cfgs.len();
 
         // Built-in gettys, one per configured tty.
-        if !self.cfg.getty.ttys.is_empty() || !self.cfg.getty.serial.is_empty() {
-            if let Some(program) = loader::find_getty() {
-                for spec in self.cfg.getty.ttys.iter().chain(self.cfg.getty.serial.iter()) {
-                    let dev = spec.split(',').next().unwrap_or("").to_string();
-                    let name = format!("getty@{dev}");
-                    if cfgs.iter().any(|u| u.name == name) {
-                        continue;
-                    }
-                    let mut c = UnitCfg::new(&name, "graninit.conf [getty]");
-                    c.tty = Some(dev);
-                    c.exec = loader::getty_command(&program, spec, &self.cfg.getty.command);
-                    c.rescue = true;
-                    cfgs.push(c);
-                }
-            }
-        }
+        loader::add_gettys(&self.cfg.getty, &mut cfgs);
 
         // The rescue shell keeps a misconfigured system reachable.
         if !cfgs.iter().any(|u| u.name == "rescue-sh") {
@@ -402,7 +387,7 @@ impl Manager {
             let name = cfg.name.clone();
             match self.build_unit(cfg, &shared_env) {
                 Ok(mut unit) => {
-                    if unit.cfg.output == Output::Log && unit.cfg.tty.is_none() && unit.cfg.builtin.is_none() {
+                    if unit.cfg.logs_output() {
                         unit.partial_slot = logged_slots;
                         logged_slots += 1;
                     }
@@ -507,10 +492,45 @@ impl Manager {
             Rc::clone(shared_env)
         };
 
-        if !u.cfg.exec.is_empty() {
-            u.setup = Some(ExecSetup::with_env(&u.cfg.exec, Rc::clone(&env_block)).map_err(|e| format!("{name}: {e}"))?);
+        // A bare program name is looked up once, here; units written by
+        // `graninit import` carry absolute paths and skip this entirely.
+        let path_env = || -> String {
+            u.cfg.env.iter().chain(self.cfg.env.iter()).find(|(k, _)| k == "PATH").map_or(DEFAULT_PATH.to_string(), |(_, v)| v.clone())
+        };
+        let resolve = |argv: &mut Vec<String>, path_env: &dyn Fn() -> String| {
+            if let Some(prog) = argv.first_mut() {
+                if !prog.contains('/') {
+                    if let Some(found) = crate::paths::which(prog, &path_env()) {
+                        *prog = found;
+                    }
+                }
+            }
+        };
+        // The configured argv is used as is (no copy) unless a helper
+        // builtin has work or the program is a bare name.
+        let mut owned: Option<Vec<String>> = None;
+        if let Some(builtin) = u.cfg.builtin.as_ref().filter(|b| b.uses_helper()) {
+            // A helper builtin gets a process only when there is work for it.
+            if let Some(mut argv) = crate::builtins::helper_argv(builtin, "", "") {
+                let helper = builtin.helper_name().unwrap_or("?");
+                argv[0] = match u.cfg.program() {
+                    Some(p) => p.to_string(),
+                    None => crate::paths::find("", &[helper])
+                        .ok_or_else(|| format!("{name}: {helper} not found; install it or set program = \"/path/to/{helper}\""))?,
+                };
+                owned = Some(argv);
+            }
+        } else if u.cfg.exec.first().is_some_and(|p| !p.contains('/')) {
+            let mut argv = u.cfg.exec.clone();
+            resolve(&mut argv, &path_env);
+            owned = Some(argv);
         }
-        if let Some(stop) = u.cfg.exec_stop.clone() {
+        let exec: &[String] = owned.as_deref().unwrap_or(&u.cfg.exec);
+        if !exec.is_empty() {
+            u.setup = Some(ExecSetup::with_env(exec, Rc::clone(&env_block)).map_err(|e| format!("{name}: {e}"))?);
+        }
+        if let Some(mut stop) = u.cfg.exec_stop.clone() {
+            resolve(&mut stop, &path_env);
             u.setup_stop = Some(ExecSetup::with_env(&stop, env_block).map_err(|e| format!("{name}: exec_stop: {e}"))?);
         }
         if let Some(user) = u.cfg.user.clone() {
@@ -838,7 +858,7 @@ impl Manager {
                 return;
             }
         }
-        if self.units[idx as usize].cfg.builtin.is_some() {
+        if self.units[idx as usize].cfg.builtin.is_some() && self.units[idx as usize].setup.is_none() {
             self.run_builtin(idx);
         } else {
             let u = &self.units[idx as usize];
@@ -868,7 +888,7 @@ impl Manager {
                 }
                 r
             }
-            Some(Builtin::Fstab) => match crate::builtins::mount_fstab(b"/etc/fstab") {
+            Some(Builtin::Fstab) => match crate::builtins::mount_fstab(b"/etc/fstab", crate::builtins::FsckIo { stdin: self.devnull, out: self.console }) {
                 Ok((mounted, problems)) => {
                     self.open_selflog();
                     for p in &problems {
@@ -879,6 +899,8 @@ impl Manager {
                 }
                 Err(e) => Err(e),
             },
+            // Nothing configured: no helper process was prepared.
+            Some(Builtin::Modules | Builtin::VconsoleKeymap | Builtin::VconsoleFont) => Ok(()),
             None => Err(sys::Errno::INVAL),
         };
         match result {
@@ -1045,6 +1067,10 @@ impl Manager {
             }
         }
 
+        if failure.is_none() && !self.units[idx as usize].cfg.create_dirs().is_empty() {
+            self.make_unit_dirs(idx);
+        }
+
         let spawned = if failure.is_none() {
             match self.units[idx as usize].setup.as_ref() {
                 Some(setup) => {
@@ -1133,6 +1159,27 @@ impl Manager {
         }
     }
 
+    /// Creates the unit's `create_dirs` (owned by its user) before a start.
+    /// Allocation-free: it runs on every restart, after the heap is sealed.
+    fn make_unit_dirs(&mut self, idx: u32) {
+        let u = &self.units[idx as usize];
+        let owner = u.setup.as_ref().and_then(|s| s.user.as_ref()).map(|(uid, gid, _)| (*uid, *gid));
+        let mut failed: Option<sys::Errno> = None;
+        for dir in u.cfg.create_dirs() {
+            let dir = dir.as_bytes();
+            let r = sys::mkdirs(dir, 0o755).and_then(|_| match owner {
+                Some((uid, gid)) => sys::chown(dir, uid, gid),
+                None => Ok(()),
+            });
+            if let Err(e) = r {
+                failed = Some(e);
+            }
+        }
+        if let Some(e) = failed {
+            say!(self, error, "{}: cannot create its create_dirs: {e}", self.units[idx as usize].cfg.name);
+        }
+    }
+
     /// Marks the unit failed and lets dependents that needed it fail too.
     pub(crate) fn fail(&mut self, idx: u32, last: Last) {
         let mut buf = [0u8; 640];
@@ -1197,22 +1244,7 @@ impl Manager {
         let mut cfgs = loaded.units;
         let n_user = cfgs.len();
 
-        if !self.cfg.getty.ttys.is_empty() || !self.cfg.getty.serial.is_empty() {
-            if let Some(program) = loader::find_getty() {
-                for spec in self.cfg.getty.ttys.iter().chain(self.cfg.getty.serial.iter()) {
-                    let dev = spec.split(',').next().unwrap_or("").to_string();
-                    let name = format!("getty@{dev}");
-                    if cfgs.iter().any(|u| u.name == name) {
-                        continue;
-                    }
-                    let mut c = UnitCfg::new(&name, "graninit.conf [getty]");
-                    c.tty = Some(dev);
-                    c.exec = loader::getty_command(&program, spec, &self.cfg.getty.command);
-                    c.rescue = true;
-                    cfgs.push(c);
-                }
-            }
-        }
+        loader::add_gettys(&self.cfg.getty, &mut cfgs);
         if !cfgs.iter().any(|u| u.name == "rescue-sh") {
             let mut c = UnitCfg::new("rescue-sh", "built-in");
             c.tty = Some("/dev/console".to_string());
@@ -1320,7 +1352,7 @@ impl Manager {
         // Assign partial slots and copy any preserved partial lines.
         let mut logged_slots: u32 = 0;
         for u in &mut new_units {
-            if u.cfg.output == Output::Log && u.cfg.tty.is_none() && u.cfg.builtin.is_none() {
+            if u.cfg.logs_output() {
                 u.partial_slot = logged_slots;
                 logged_slots += 1;
             } else {

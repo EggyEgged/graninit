@@ -1,7 +1,13 @@
-# Device management (eudev / systemd-udevd).
+# Device management. `graninit import` writes this file for your system:
+# systemd-udevd (Arch, Debian, Fedora: in /usr/lib/systemd or /lib/systemd),
+# eudev's udevd (Void, Gentoo, Artix) or BusyBox mdev (Alpine). Bare program
+# names are looked up once when the configuration loads ($PATH, then
+# /usr/lib/systemd and /lib/systemd).
+# On systemd distributions run `graninit import` instead of copying this file:
+# it writes the right daemon (systemd-udevd) with its absolute path.
 
 [udevd]
-exec = ["/usr/bin/udevd"]
+exec = ["udevd"]          # systemd distributions: ["systemd-udevd"]
 after = ["fstab"]
 oom_score_adj = -1000
 rescue = true

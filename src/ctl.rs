@@ -423,6 +423,11 @@ impl Manager {
         kv(out, "signals", self.stats.signals);
         kv(out, "requests", self.stats.requests);
         kv(out, "log_write_errors", self.stats.log_write_errors);
+        // PID 1's own value, read now: -1000 unless something (a CLONE_VM
+        // child's write) leaked into it. Signed, so not through `kv`.
+        out.push_str("oom_score_adj=");
+        out.int(crate::exec::own_oom_score_adj().map_or(i64::MIN, |v| v as i64));
+        out.byte(b'\n');
         const EVENT_SOURCES: [&str; 6] = [
             "events_free",
             "events_signal",
