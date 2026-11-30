@@ -48,8 +48,18 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
     }
 
     let _ = boot::ensure_stdio();
-    boot::protect_pid1();
-    let warnings = boot::mount_pseudo(cfg.mounts, cfg.cgroup2);
+    boot::name_pid1();
+    let mut warnings = boot::mount_pseudo(cfg.mounts, cfg.cgroup2);
+    // After mount_pseudo: without an initramfs /proc is not mounted before.
+    if let Err(e) = boot::protect_pid1() {
+        let detail = format!("cannot set PID 1's oom_score_adj to {}: {e}", boot::PID1_OOM_SCORE_ADJ);
+        // Refused without CAP_SYS_RESOURCE: normal inside containers.
+        if matches!(e, sys::Errno::ACCES | sys::Errno::PERM) {
+            warnings.suppressed.push(detail);
+        } else {
+            warnings.warnings.push(detail);
+        }
+    }
 
     let mut mgr = match Manager::new(cfg, t0) {
         Ok(m) => m,

@@ -3,6 +3,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sys::{self, RawFd};
 
@@ -52,12 +53,31 @@ pub fn ensure_stdio() -> sys::Res<()> {
     Ok(())
 }
 
-/// Keeps PID 1 alive under memory pressure and names it in listings.
-pub fn protect_pid1() {
-    let _ = sys::write_file(b"/proc/self/oom_score_adj", b"-1000\n", 0);
+/// Names PID 1 in listings and makes it the reaper of orphans.
+pub fn name_pid1() {
     let mut name = *b"graninit\0\0\0\0\0\0\0\0";
     let _ = sys::prctl(sys::PR_SET_NAME, name.as_mut_ptr() as usize);
     let _ = sys::prctl(sys::PR_SET_CHILD_SUBREAPER, 1);
+}
+
+/// `oom_score_adj` of PID 1 itself: the OOM killer never picks it.
+pub const PID1_OOM_SCORE_ADJ: i32 = -1000;
+
+static OOM_PROTECTED: AtomicBool = AtomicBool::new(false);
+
+/// Keeps PID 1 alive under memory pressure. Needs `/proc`, so it runs after
+/// [`mount_pseudo`]. Every child resets its own value before `execve` (see
+/// `exec`), since the kernel would otherwise hand -1000 down to all of them.
+pub fn protect_pid1() -> sys::Res<()> {
+    let res = crate::exec::set_own_oom_score_adj(PID1_OOM_SCORE_ADJ);
+    OOM_PROTECTED.store(res.is_ok(), Ordering::Relaxed);
+    res
+}
+
+/// Whether [`protect_pid1`] succeeded, i.e. whether a child that fails to
+/// reset its `oom_score_adj` is left immune to the OOM killer.
+pub fn pid1_oom_protected() -> bool {
+    OOM_PROTECTED.load(Ordering::Relaxed)
 }
 
 /// Reads `/proc/cmdline` directly into a stack buffer and parses flags with

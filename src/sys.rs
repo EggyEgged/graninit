@@ -371,6 +371,11 @@ pub const RB_KEXEC: usize = 0x45584543;
 const LINUX_REBOOT_MAGIC1: usize = 0xfee1dead;
 const LINUX_REBOOT_MAGIC2: usize = 672_274_793;
 
+/// Inode number of the initial PID namespace (`PROC_PID_INIT_INO` in
+/// `include/linux/proc_ns.h`): fixed by the kernel, so `/proc/self/ns/pid`
+/// having it means this process lives in the root PID namespace.
+pub const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
+
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_BOOTTIME: i32 = 7;
 pub const CLOCK_REALTIME: i32 = 0;
@@ -818,6 +823,35 @@ pub fn read_fd_all(fd: RawFd, limit: usize) -> Res<Vec<u8>> {
         }
         out.extend_from_slice(unsafe { core::slice::from_raw_parts(ptr, n) });
     }
+}
+
+/// Reads at most `buf.len()` bytes of a small file (a `/proc` or `/sys`
+/// attribute) into `buf` without allocating. Returns the number of bytes read.
+pub fn read_into(path: &[u8], buf: &mut [u8]) -> Res<usize> {
+    let fd = open(path, o::RDONLY, 0)?;
+    let mut total = 0;
+    let res = loop {
+        if total == buf.len() {
+            break Ok(total);
+        }
+        match read(fd, &mut buf[total..]) {
+            Ok(0) => break Ok(total),
+            Ok(n) => total += n,
+            Err(Errno::INTR) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    close_quiet(fd);
+    res
+}
+
+/// Writes `data` to an existing kernel attribute file (never creates or
+/// truncates). Safe to call from a `CLONE_VM` child: it does not allocate.
+pub fn write_attr(path: &[u8], data: &[u8]) -> Res<()> {
+    let fd = open(path, o::WRONLY, 0)?;
+    let res = write_all(fd, data);
+    close_quiet(fd);
+    res
 }
 
 pub fn write_file(path: &[u8], data: &[u8], mode: u32) -> Res<()> {

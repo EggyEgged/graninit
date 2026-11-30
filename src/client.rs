@@ -1,7 +1,9 @@
 //! The command-line client: `graninit <verb>` whenever it is not PID 1.
 //!
-//! Also answers to `poweroff`, `reboot`, `halt` and `kexec` when installed
-//! under those names. Everything here is short-lived, so it allocates freely.
+//! Also answers to `poweroff`, `reboot`, `halt` and `shutdown` when installed
+//! under those names. It is never installed as `kexec`: that name belongs to
+//! kexec-tools, which loads the kernel that `reboot --kexec` then boots.
+//! Everything here is short-lived, so it allocates freely.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -28,7 +30,9 @@ usage: graninit COMMAND
   analyze               show boot timing breakdown per unit
   deps [NAME...]        show unit dependency edges
   logs NAME [-n N]      show recent log lines for a unit (or 'graninit')
-  poweroff | reboot | halt | kexec
+  poweroff | reboot | halt
+  kexec                 reboot into the kernel loaded with 'kexec -l'
+                        (also: reboot --kexec)
   reopen-logs           close log files (for log rotation)
   stats                 internal counters
   check                 validate the configuration without contacting PID 1
@@ -54,13 +58,21 @@ fn complain(msg: &str) -> i32 {
 }
 
 /// Maps symlinked power-command invocations (`poweroff`, `reboot`, `halt`,
-/// `kexec`, `shutdown`) and their standard POSIX/SysV/elogind flags into a
-/// graninit control verb. Returns `None` if invoked as `graninit`/`graninitctl`.
+/// `shutdown`) and their standard POSIX/SysV/elogind flags into a graninit
+/// control verb; `--kexec` turns a reboot into a kexec. Returns `None` if
+/// invoked as `graninit`/`graninitctl`.
 fn power_verb(name: &str, args: &[&str]) -> Option<&'static str> {
+    let verb = power_verb_plain(name, args)?;
+    if verb == "reboot" && args.iter().any(|&a| a == "--kexec") {
+        return Some("kexec");
+    }
+    Some(verb)
+}
+
+fn power_verb_plain(name: &str, args: &[&str]) -> Option<&'static str> {
     match name {
         "poweroff" => Some("poweroff"),
         "reboot" => Some("reboot"),
-        "kexec" => Some("kexec"),
         "halt" => {
             if args.iter().any(|&a| a == "-p" || a == "--poweroff") {
                 Some("poweroff")
@@ -127,6 +139,13 @@ pub fn run(argv: &[String]) -> i32 {
     let tsv = argv.iter().skip(1).any(|s| s == "--tsv");
     let args: Vec<&str> = argv.iter().skip(1).filter(|s| s.as_str() != "--tsv").map(|s| s.as_str()).collect();
 
+    if name == "kexec" {
+        // Left behind by an older install.sh, which overwrote kexec-tools.
+        return complain(
+            "this 'kexec' is a link to graninit, not kexec-tools; reinstall kexec-tools \
+             (on Void: xbps-install -f kexec-tools) and use 'reboot --kexec' to boot a loaded kernel",
+        );
+    }
     let power = power_verb(name, &args);
     if power.is_none() {
         match args.first().copied() {
@@ -152,6 +171,8 @@ pub fn run(argv: &[String]) -> i32 {
 
     let (verb, extra_args): (String, &[&str]) = match power {
         Some(v) => (v.to_string(), &[]),
+        // `graninit reboot --kexec`, like the `reboot --kexec` symlink.
+        None if args.first() == Some(&"reboot") && args[1..].iter().any(|&a| a == "--kexec") => ("kexec".to_string(), &[]),
         None => match args.first() {
             Some(v) => (v.to_string(), &args[1..]),
             None => ("status".to_string(), &[]),
@@ -347,6 +368,13 @@ mod tests {
         assert_eq!(power_verb("shutdown", &["-r", "now"]), Some("reboot"));
         assert_eq!(power_verb("shutdown", &["-h", "now"]), Some("poweroff"));
         assert_eq!(power_verb("shutdown", &["-H", "now"]), Some("halt"));
+        // kexec is a reboot flag; the `kexec` name belongs to kexec-tools.
+        assert_eq!(power_verb("reboot", &["--kexec"]), Some("kexec"));
+        assert_eq!(power_verb("shutdown", &["-r", "--kexec", "now"]), Some("kexec"));
+        assert_eq!(power_verb("halt", &["--reboot", "--kexec"]), Some("kexec"));
+        assert_eq!(power_verb("poweroff", &["--kexec"]), Some("poweroff"));
+        assert_eq!(power_verb("kexec", &["-l", "/boot/vmlinuz"]), None);
+        assert_eq!(run(&["/sbin/kexec".to_string(), "-e".to_string()]), 1);
         assert_eq!(power_verb("graninit", &["status"]), None);
     }
 }

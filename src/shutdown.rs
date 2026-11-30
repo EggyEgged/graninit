@@ -305,7 +305,11 @@ impl Manager {
         let argv = argv?;
         let setup = ExecSetup::new(&argv, &self.cfg.env).ok()?;
         let fds = [(self.devnull, 0), (self.console, 1), (self.console, 2)];
-        match setup.spawn(&fds, None, false) {
+        let res = setup.spawn(&fds, None, false);
+        if let Some(e) = setup.take_oom_error().filter(|_| crate::boot::pid1_oom_protected()) {
+            say!(self, error, "shutdown helper {}: cannot reset oom_score_adj to 0: {}", argv[0], e);
+        }
+        match res {
             Ok(pid) => Some(pid),
             Err(e) => {
                 say!(self, error, "cannot run shutdown helper {}: {}", argv[0], e.errno);
@@ -413,7 +417,9 @@ impl Manager {
         self.inbuf = buf;
     }
 
-    /// sync, unmount, read-only root, reboot(2). Never returns.
+    /// sync, unmount, read-only root, reboot(2). Never returns, and never
+    /// exits the global init: that would panic the kernel ("Attempted to kill
+    /// init!"). See [`reboot_or_park`] for what happens if reboot(2) fails.
     #[cold]
     #[inline(never)]
     fn finalize(&mut self) -> ! {
@@ -426,13 +432,228 @@ impl Manager {
             sys::close_quiet(fd);
         }
         let action = self.shutdown.as_ref().map_or(sys::RB_POWER_OFF, |s| s.action);
-        if sys::reboot(action).is_err() {
-            // Not permitted in a PID namespace or container: exiting as PID 1
-            // makes the kernel tear the namespace down.
-            sys::exit_group(0);
+        let console = self.console;
+        // From here on, report to the console and the kernel log only: the
+        // root filesystem is read-only.
+        let mut note = |msg: &[u8]| final_note(console, msg);
+        match reboot_or_park(action, kexec_loaded(), in_root_pid_ns(), sys::reboot, &mut note) {
+            // Only a PID namespace's init gets here: exiting it ends the
+            // namespace, which is the only way out once reboot(2) is refused.
+            AfterReboot::Exit => sys::exit_group(0),
+            AfterReboot::Park => {
+                note(b"system halted; it is now safe to turn off the power");
+                park()
+            }
         }
-        loop {
-            sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000_000);
+    }
+}
+
+/// What PID 1 does once every reboot(2) attempt has returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterReboot {
+    /// PID 1 of a PID namespace: exit, which the kernel turns into tearing
+    /// the namespace down.
+    Exit,
+    /// The global init: exiting would panic the kernel, so stay up forever.
+    Park,
+}
+
+/// The reboot(2) commands to try, in order, for `requested`. Anything can
+/// fall back to halting; a kexec without a loaded kernel turns into a plain
+/// reboot, as does a failed kexec.
+pub(crate) fn reboot_plan(requested: usize, kexec_ready: bool) -> ([usize; 3], usize) {
+    match requested {
+        sys::RB_KEXEC if kexec_ready => ([sys::RB_KEXEC, sys::RB_AUTOBOOT, sys::RB_HALT_SYSTEM], 3),
+        sys::RB_KEXEC => ([sys::RB_AUTOBOOT, sys::RB_HALT_SYSTEM, 0], 2),
+        sys::RB_HALT_SYSTEM => ([sys::RB_HALT_SYSTEM, 0, 0], 1),
+        other => ([other, sys::RB_HALT_SYSTEM, 0], 2),
+    }
+}
+
+pub(crate) fn reboot_cmd_name(cmd: usize) -> &'static str {
+    match cmd {
+        sys::RB_AUTOBOOT => "restart",
+        sys::RB_HALT_SYSTEM => "halt",
+        sys::RB_POWER_OFF => "power-off",
+        sys::RB_KEXEC => "kexec",
+        _ => "unknown",
+    }
+}
+
+/// Calls `reboot` with each command of [`reboot_plan`] until one does not
+/// return. reboot(2) does not return when it works, so every return is a
+/// failure: it is reported through `note` and the next command is tried.
+/// Never exits by itself; the caller acts on the result, which is
+/// [`AfterReboot::Park`] whenever `global_init` is set.
+pub(crate) fn reboot_or_park(
+    requested: usize,
+    kexec_ready: bool,
+    global_init: bool,
+    mut reboot: impl FnMut(usize) -> sys::Res<()>,
+    note: &mut impl FnMut(&[u8]),
+) -> AfterReboot {
+    let mut buf = [0u8; 160];
+    if requested == sys::RB_KEXEC && !kexec_ready {
+        note(b"kexec requested but no kernel is loaded (/sys/kernel/kexec_loaded is not 1); rebooting normally");
+    }
+    let (plan, n) = reboot_plan(requested, kexec_ready);
+    for &cmd in &plan[..n] {
+        let res = reboot(cmd);
+        let mut out = crate::fmt::Out::new(&mut buf);
+        out.push_str("reboot(");
+        out.push_str(reboot_cmd_name(cmd));
+        match res {
+            Ok(()) => out.push_str(") returned without effect"),
+            Err(e) => {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!(") failed: {e}"));
+            }
         }
+        note(out.as_bytes());
+    }
+    if global_init {
+        AfterReboot::Park
+    } else {
+        AfterReboot::Exit
+    }
+}
+
+const KEXEC_LOADED: &[u8] = b"/sys/kernel/kexec_loaded";
+
+/// Whether a kernel image has been loaded for kexec (`kexec -l`), so that
+/// `reboot(LINUX_REBOOT_CMD_KEXEC)` can work. Without one it fails with
+/// `EINVAL`.
+pub fn kexec_loaded() -> bool {
+    kexec_loaded_at(KEXEC_LOADED)
+}
+
+/// [`kexec_loaded`] reading `path`; a missing or unreadable file means no.
+pub(crate) fn kexec_loaded_at(path: &[u8]) -> bool {
+    let mut buf = [0u8; 8];
+    match sys::read_into(path, &mut buf) {
+        Ok(n) => buf[..n].trim_ascii() == b"1",
+        Err(_) => false,
+    }
+}
+
+/// Whether this process is in the root PID namespace, so that as PID 1 it is
+/// the global init, whose exit the kernel answers with a panic. If that cannot
+/// be determined (no `/proc`), assume it is: never exiting is the safe side.
+pub fn in_root_pid_ns() -> bool {
+    match sys::stat(b"/proc/self/ns/pid") {
+        Ok(st) => st.ino == sys::PROC_PID_INIT_INO,
+        Err(_) => true,
+    }
+}
+
+/// A line for the console and `/dev/kmsg` (the only places left to report to
+/// once the root filesystem is read-only).
+fn final_note(console: sys::RawFd, msg: &[u8]) {
+    let mut buf = [0u8; 256];
+    let mut out = crate::fmt::Out::new(&mut buf);
+    out.push_str("graninit: ");
+    out.push_bytes(msg);
+    out.push_str("\n");
+    let _ = sys::write_all(console, out.as_bytes());
+    if let Ok(kmsg) = sys::open(b"/dev/kmsg", sys::o::WRONLY, 0) {
+        let _ = sys::write(kmsg, out.as_bytes());
+        sys::close_quiet(kmsg);
+    }
+}
+
+/// Where PID 1 ends up when the machine cannot be rebooted or powered off:
+/// alive, reaping whatever is left, until the power is cut.
+fn park() -> ! {
+    loop {
+        while let Ok((pid, _)) = sys::wait_any_nohang() {
+            if pid == 0 {
+                break;
+            }
+        }
+        sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000_000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("graninit-shutdown-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn kexec_needs_a_loaded_kernel() {
+        let check = |content: Option<&str>| {
+            let path = scratch(&format!("kexec_loaded-{}", content.map_or("missing".to_string(), |c| c.trim().to_string() + "-" + &c.len().to_string())));
+            let _ = std::fs::remove_file(&path);
+            if let Some(c) = content {
+                std::fs::write(&path, c).unwrap();
+            }
+            kexec_loaded_at(path.to_str().unwrap().as_bytes())
+        };
+        assert!(check(Some("1\n")));
+        assert!(check(Some("1")));
+        assert!(!check(Some("0\n")));
+        assert!(!check(Some("")));
+        assert!(!check(Some("10\n")));
+        assert!(!check(None), "a missing kexec_loaded must mean no kernel is loaded");
+        // Whatever the host says, reading the real file must not fail loudly.
+        let _ = kexec_loaded();
+    }
+
+    /// Runs `reboot_or_park` against a reboot(2) that always fails and
+    /// returns what it tried and what it decided.
+    fn failing_reboot(requested: usize, kexec_ready: bool, global_init: bool) -> (Vec<usize>, AfterReboot, Vec<String>) {
+        let mut tried = Vec::new();
+        let mut notes = Vec::new();
+        let after = reboot_or_park(
+            requested,
+            kexec_ready,
+            global_init,
+            |cmd| {
+                tried.push(cmd);
+                Err(if cmd == sys::RB_KEXEC { sys::Errno::INVAL } else { sys::Errno::PERM })
+            },
+            &mut |m: &[u8]| notes.push(String::from_utf8_lossy(m).into_owned()),
+        );
+        (tried, after, notes)
+    }
+
+    #[test]
+    fn kexec_without_a_kernel_is_never_attempted() {
+        let (tried, after, notes) = failing_reboot(sys::RB_KEXEC, false, true);
+        assert_eq!(tried, vec![sys::RB_AUTOBOOT, sys::RB_HALT_SYSTEM]);
+        assert_eq!(after, AfterReboot::Park);
+        assert!(notes[0].contains("no kernel is loaded"), "{notes:?}");
+    }
+
+    #[test]
+    fn failed_kexec_falls_back_to_restart_then_halt() {
+        let (tried, _, notes) = failing_reboot(sys::RB_KEXEC, true, true);
+        assert_eq!(tried, vec![sys::RB_KEXEC, sys::RB_AUTOBOOT, sys::RB_HALT_SYSTEM]);
+        assert!(notes[0].contains("reboot(kexec) failed: EINVAL"), "{notes:?}");
+    }
+
+    #[test]
+    fn global_init_never_exits_when_reboot_fails() {
+        for cmd in [sys::RB_POWER_OFF, sys::RB_AUTOBOOT, sys::RB_HALT_SYSTEM, sys::RB_KEXEC] {
+            for kexec_ready in [false, true] {
+                let (tried, after, _) = failing_reboot(cmd, kexec_ready, true);
+                assert_eq!(after, AfterReboot::Park, "cmd {cmd:#x} kexec_ready {kexec_ready}");
+                assert_eq!(*tried.last().unwrap(), sys::RB_HALT_SYSTEM, "halting is always the last resort");
+            }
+        }
+        // PID 1 of a PID namespace exits instead: the kernel ends the namespace.
+        assert_eq!(failing_reboot(sys::RB_POWER_OFF, false, false).1, AfterReboot::Exit);
+    }
+
+    #[test]
+    fn detects_the_root_pid_namespace() {
+        let link = std::fs::read_link("/proc/self/ns/pid").unwrap();
+        let expected = link.to_str().unwrap() == format!("pid:[{}]", sys::PROC_PID_INIT_INO);
+        assert_eq!(in_root_pid_ns(), expected);
     }
 }

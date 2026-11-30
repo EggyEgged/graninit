@@ -521,7 +521,7 @@ impl Manager {
         }
         if let Some(setup) = u.setup.as_mut() {
             setup.nice = u.cfg.nice;
-            setup.oom_score_adj = u.cfg.oom_score_adj;
+            setup.oom_score_adj = u.cfg.oom_score_adj.unwrap_or(crate::exec::DEFAULT_OOM_SCORE_ADJ);
             setup.umask = u.cfg.umask;
             setup.rlimits = u.cfg.rlimits.clone();
             setup.set_chdir(u.cfg.chdir.as_deref()).map_err(|e| format!("{name}: {e}"))?;
@@ -655,6 +655,11 @@ impl Manager {
             bp.pool.drain(&mut |u, pid, e| bp.fails.push((u, pid, e)));
             let fails = bp.fails;
             drop(bp.pool);
+            // Pool children report oom_score_adj failures through their
+            // setup, which is only settled now that every one has exec'd.
+            for idx in 0..self.units.len() as u32 {
+                self.check_oom_error(idx);
+            }
             if !fails.is_empty() {
                 for (u, pid, e) in fails {
                     self.handle_async_spawn_fail(u, pid, e);
@@ -888,6 +893,39 @@ impl Manager {
         }
     }
 
+    /// Logs it if the unit's last child could not set its `oom_score_adj`.
+    /// The service keeps running: with the value it inherited.
+    pub(crate) fn check_oom_error(&mut self, idx: u32) {
+        let Some(err) = self.units[idx as usize].setup.as_ref().and_then(ExecSetup::take_oom_error) else { return };
+        let configured = self.units[idx as usize].cfg.oom_score_adj;
+        self.report_oom_error(idx, configured, err);
+    }
+
+    fn report_oom_error(&mut self, idx: u32, configured: Option<i32>, err: sys::Errno) {
+        // A failed reset to the default only matters if it leaves the service
+        // with PID 1's -1000 (and not, say, inside a container).
+        let loud = configured.is_some() || crate::boot::pid1_oom_protected();
+        if !loud && !self.cfg.debug {
+            return;
+        }
+        let mut buf = [0u8; 320];
+        let mut out = Out::new(&mut buf);
+        let name = self.units[idx as usize].cfg.name.as_str();
+        let _ = match configured {
+            Some(v) => core::fmt::Write::write_fmt(&mut out, format_args!("{name}: cannot set oom_score_adj to {v}: {err}")),
+            None if loud => core::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("{name}: cannot reset oom_score_adj to 0 ({err}); it keeps PID 1's OOM immunity"),
+            ),
+            None => core::fmt::Write::write_fmt(&mut out, format_args!("{name}: cannot reset oom_score_adj to 0: {err}")),
+        };
+        if loud {
+            self.error(out.as_bytes());
+        } else {
+            self.debug(out.as_bytes());
+        }
+    }
+
     /// Cleans up and marks failed a unit whose `SpawnPool` child failed before
     /// or at `execve` (already reaped by `SpawnPool::drain`).
     fn handle_async_spawn_fail(&mut self, idx: u32, pid: i32, err: SpawnError) {
@@ -906,6 +944,7 @@ impl Manager {
     /// clone itself then only has to dup descriptors and exec.
     fn spawn_unit(&mut self, idx: u32, pool: Option<&mut BootPool>) {
         let now = time::now_ns();
+        let pooled = pool.is_some();
         // A previous incarnation may have left its output pipe behind (a
         // grandchild still holding the write end); it must not accumulate.
         self.close_output(idx);
@@ -1041,6 +1080,10 @@ impl Manager {
 
         for &fd in &close_after[..nclose] {
             sys::close_quiet(fd);
+        }
+        if !pooled {
+            // A pooled child may not have got that far yet: checked after the drain.
+            self.check_oom_error(idx);
         }
         match spawned {
             Some(pid) => {

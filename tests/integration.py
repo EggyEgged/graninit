@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 argv = [a for a in sys.argv[1:] if not a.startswith("--")]
 OPTIONS = {a.split("=")[0] for a in sys.argv[1:] if a.startswith("--")}
-BIN = os.path.abspath(argv[1]) if len(argv) > 1 else os.path.join(ROOT, "target/x86_64-unknown-none/release/graninit")
+BIN = os.path.abspath(argv[0]) if argv else os.path.join(ROOT, "target/x86_64-unknown-none/release/graninit")
 ONLY = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--only=")), None)
 BUSYBOX = os.environ.get("GRANINIT_TEST_BUSYBOX", os.path.expanduser("~/.cache/graninit-bench/trial-root/usr/bin/busybox.static"))
 WORK = f"/tmp/graninit-itest-{os.getpid()}"
@@ -910,6 +910,76 @@ def cgroup_limits_and_kill_mode(t):
     t.info("cgroup2 memory.max/cpu.max/pids.max, delegate, and kill_mode=cgroup/process verified")
 
 
+def full_root():
+    """Real root, not root of a user namespace (where CAP_SYS_RESOURCE, which
+    oom_score_adj checks against the initial namespace, is missing)."""
+    try:
+        with open("/proc/self/uid_map") as f:
+            return f.read().split() == ["0", "0", "4294967295"]
+    except OSError:
+        return False
+
+
+def OOM_PRINT(name, extra=""):
+    return 'exec = ["/bin/sh", "-c", "/bin/busybox cat /proc/self/oom_score_adj > /marks/%s%s"]' % (name, extra)
+
+
+def oom_score_adj_and_kexec(t):
+    # Oneshots and daemons without dependents start from the parallel boot
+    # pool; `oom-custom` sets a value and so is spawned synchronously.
+    units = {
+        "oom-oneshot.gran": unit("oom-oneshot", OOM_PRINT("oom-oneshot") + '\ntype = "oneshot"'),
+        "oom-daemon.gran": unit("oom-daemon", OOM_PRINT("oom-daemon", "; exec /bin/busybox sleep 1000")),
+        "oom-custom.gran": unit("oom-custom", OOM_PRINT("oom-custom") + '\ntype = "oneshot"\noom_score_adj = 300'),
+    }
+    for i in range(20):
+        units[f"oom-many-{i:02d}.gran"] = unit(f"oom-many-{i:02d}", OOM_PRINT(f"oom-many-{i:02d}") + '\ntype = "oneshot"')
+    if full_root():
+        # Reset while still root, so the floor an unprivileged service may
+        # lower itself back to is 0 too, not PID 1's -1000.
+        script = "/bin/busybox cat /proc/self/oom_score_adj > /marks/oom-user; " \
+            "if echo -1000 > /proc/self/oom_score_adj; then echo leaked; else echo held; fi >> /marks/oom-user"
+        units["oom-user.gran"] = unit("oom-user", 'exec = ["/bin/sh", "-c", "%s"]\ntype = "oneshot"\nuser = "nobody"' % script)
+    rfs = Rootfs("oom", CONF, units)
+    m = Machine(rfs)
+    names = ["oom-oneshot", "oom-daemon", "oom-custom"] + [f"oom-many-{i:02d}" for i in range(20)]
+    if full_root():
+        names.append("oom-user")
+    rfs.marks(names)
+    m.wait_state("oom-daemon", {"running"})
+    log = selflog(rfs)
+    with open(f"/proc/{m.pid1}/oom_score_adj") as f:
+        pid1_adj = int(f.read())
+    for n in names:
+        if n in ("oom-custom", "oom-user"):
+            continue
+        got = rfs.mark_text(n).strip()
+        check(got == "0", f"{n}: oom_score_adj {got}, want 0 (inherited PID 1's value?)")
+    check(rfs.mark_text("oom-custom").strip() == "300", f"oom-custom: {rfs.mark_text('oom-custom')!r}")
+    if full_root():
+        check(rfs.mark_text("oom-user").split() == ["0", "held"], f"oom-user: {rfs.mark_text('oom-user')!r}")
+    # PID 1 of a PID namespace is not the global init, so the pool children's
+    # writes reached it too; the pool must have restored it.
+    check(pid1_adj == -1000 or "cannot set PID 1's oom_score_adj" in log, f"PID 1 oom_score_adj is {pid1_adj}")
+    t.info(f"23 services at oom_score_adj 0 / 300 while PID 1 stays at {pid1_adj}")
+
+    with open("/sys/kernel/kexec_loaded") as f:
+        loaded = f.read().strip() == "1"
+    if loaded:
+        t.info("a kexec kernel is loaded on this host: skipped the refusal check")
+    else:
+        for args in (["kexec"], ["reboot", "--kexec"]):
+            r = m.ctl(*args)
+            check(r.returncode != 0 and "no kernel is loaded" in r.stdout + r.stderr, f"{args}: rc={r.returncode} {r.stdout!r} {r.stderr!r}")
+        time.sleep(0.1)
+        check(not m.dead(), "PID 1 exited after a refused kexec")
+        check(m.status("oom-daemon")["state"] == "running", "a refused kexec stopped services")
+        t.info("kexec without a loaded kernel is refused; PID 1 and services keep running")
+    r = m.ctl("poweroff")
+    check(r.returncode == 0, f"poweroff: {r.stderr}")
+    m.wait_gone()
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -926,6 +996,7 @@ SCENARIOS = [
     daily_driver_features,
     periodic_and_env_file,
     cgroup_limits_and_kill_mode,
+    oom_score_adj_and_kexec,
 ]
 
 
