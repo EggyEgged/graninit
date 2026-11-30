@@ -246,55 +246,138 @@ fn strip_comment(s: &str) -> &str {
     s
 }
 
-/// Applies `key = value` lines of a sysctl file. Returns (applied, failed).
-///
-/// `root` is normally empty; tests point it at a scratch directory.
-pub fn apply_sysctl_into(text: &[u8], root: &str, errors: &mut Vec<String>) -> (usize, usize) {
-    let (mut ok, mut failed) = (0, 0);
-    let mut path = String::with_capacity(256);
+/// One sysctl.d(5) setting. `value` is `None` for a `-key` line without
+/// `=`, which excludes that key from glob assignments.
+struct SysctlOpt {
+    /// `/`-separated path below /proc/sys.
+    key: String,
+    value: Option<String>,
+    ignore_failure: bool,
+}
+
+/// Adds the settings of one file. A key set again replaces the earlier
+/// setting, as systemd-sysctl does across all its files.
+fn parse_sysctl(text: &[u8], opts: &mut Vec<SysctlOpt>, errors: &mut Vec<String>) {
     for raw in text.split(|&b| b == b'\n') {
         let Ok(line) = core::str::from_utf8(raw) else { continue };
         let line = strip_comment(line).trim();
         if line.is_empty() {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            errors.push(format!("sysctl: not key = value: {line}"));
-            continue;
+        let (key, value) = match line.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim().trim_matches('"').trim_matches('\'').to_string())),
+            None => (line, None),
         };
-        let key = key.trim();
-        // sysctl.d(5): a leading '-' means a failure to set it is not an error.
+        // sysctl.d(5): a leading '-' means a failure to set it is not an
+        // error; without a value, the key is only excluded from globs.
         let (ignore_failure, key) = match key.strip_prefix('-') {
             Some(k) => (true, k.trim()),
             None => (false, key),
         };
-        path.clear();
-        path.push_str(root);
-        path.push_str("/proc/sys/");
-        for c in key.chars() {
-            path.push(if c == '.' || c == '/' { '/' } else { c });
+        if value.is_none() && !ignore_failure {
+            errors.push(format!("sysctl: not key = value: {line}"));
+            continue;
         }
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        let mut buf = Vec::with_capacity(value.len() + 1);
-        buf.extend_from_slice(value.as_bytes());
-        buf.push(b'\n');
-        let result = if root.is_empty() {
-            // Live /proc/sys: the file exists or the key is unknown.
-            sys::write_attr(path.as_bytes(), &buf)
+        let key: String = key.chars().map(|c| if c == '.' { '/' } else { c }).collect();
+        if key.is_empty() || key.split('/').any(|c| c.is_empty() || c == "..") {
+            if !ignore_failure {
+                errors.push(format!("sysctl: bad key: {line}"));
+            }
+            continue;
+        }
+        opts.retain(|o| o.key != key);
+        opts.push(SysctlOpt { key, value, ignore_failure });
+    }
+}
+
+fn is_glob(s: &str) -> bool {
+    s.contains(['*', '?'])
+}
+
+/// `fnmatch` for one path component, with `*` and `?`.
+fn glob_match(pat: &[u8], name: &[u8]) -> bool {
+    match pat.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| glob_match(rest, &name[i..])),
+        Some((b'?', rest)) => !name.is_empty() && glob_match(rest, &name[1..]),
+        Some((c, rest)) => name.first() == Some(c) && glob_match(rest, &name[1..]),
+    }
+}
+
+/// Keys below `{root}/proc/sys` matching a `/`-separated glob.
+fn expand_sysctl_glob(root: &str, key: &str) -> Vec<String> {
+    let mut found = vec![String::new()];
+    for comp in key.split('/') {
+        let mut next = Vec::new();
+        for prefix in &found {
+            if !is_glob(comp) {
+                next.push(if prefix.is_empty() { comp.to_string() } else { format!("{prefix}/{comp}") });
+                continue;
+            }
+            let dir = format!("{root}/proc/sys/{prefix}");
+            let _ = sys::read_dir_each(dir.as_bytes(), |name, _| {
+                if name != b"." && name != b".." && glob_match(comp.as_bytes(), name) {
+                    if let Ok(n) = core::str::from_utf8(name) {
+                        next.push(if prefix.is_empty() { n.to_string() } else { format!("{prefix}/{n}") });
+                    }
+                }
+                true
+            });
+        }
+        found = next;
+    }
+    found.sort();
+    found.retain(|k| sys::lstat(format!("{root}/proc/sys/{k}").as_bytes()).is_ok());
+    found
+}
+
+fn write_sysctl(root: &str, key: &str, value: &str) -> Res<()> {
+    let path = format!("{root}/proc/sys/{key}");
+    let mut buf = Vec::with_capacity(value.len() + 1);
+    buf.extend_from_slice(value.as_bytes());
+    buf.push(b'\n');
+    if root.is_empty() {
+        // Live /proc/sys: the file exists or the key is unknown.
+        sys::write_attr(path.as_bytes(), &buf)
+    } else {
+        let _ = sys::mkdirs(path[..path.rfind('/').unwrap()].as_bytes(), 0o755);
+        sys::write_file(path.as_bytes(), &buf, 0o644)
+    }
+}
+
+/// Applies merged settings. A glob sets every matching key that has no
+/// setting (or exclusion) of its own, whatever the order. Returns (applied, failed).
+fn apply_sysctl_opts(opts: &[SysctlOpt], root: &str, errors: &mut Vec<String>) -> (usize, usize) {
+    let (mut ok, mut failed) = (0, 0);
+    let explicit = |k: &str| opts.iter().any(|o| o.key == k && !is_glob(&o.key));
+    for o in opts {
+        let Some(value) = o.value.as_deref() else { continue };
+        let keys = if is_glob(&o.key) {
+            expand_sysctl_glob(root, &o.key).into_iter().filter(|k| !explicit(k)).collect()
         } else {
-            let _ = sys::mkdirs(path[..path.rfind('/').unwrap()].as_bytes(), 0o755);
-            sys::write_file(path.as_bytes(), &buf, 0o644)
+            vec![o.key.clone()]
         };
-        match result {
-            Ok(()) => ok += 1,
-            Err(_) if ignore_failure => {}
-            Err(e) => {
-                failed += 1;
-                errors.push(format!("sysctl: {key}: {e}"));
+        for key in keys {
+            match write_sysctl(root, &key, value) {
+                Ok(()) => ok += 1,
+                Err(_) if o.ignore_failure => {}
+                Err(e) => {
+                    failed += 1;
+                    errors.push(format!("sysctl: {}: {e}", key.replace('/', ".")));
+                }
             }
         }
     }
     (ok, failed)
+}
+
+/// Applies `key = value` lines of a sysctl file. Returns (applied, failed).
+///
+/// `root` is normally empty; tests point it at a scratch directory.
+pub fn apply_sysctl_into(text: &[u8], root: &str, errors: &mut Vec<String>) -> (usize, usize) {
+    let mut opts = Vec::new();
+    parse_sysctl(text, &mut opts, errors);
+    apply_sysctl_opts(&opts, root, errors)
 }
 
 /// Unit action for `builtin = "sysctl"`: every `*.conf` in the standard
@@ -348,14 +431,15 @@ pub fn sysctl_all_in(root: &str) -> (usize, Vec<String>) {
     let mut files = conf_d_files(root, &SYSCTL_DIRS);
     files.push(format!("{root}/etc/sysctl.conf"));
     let mut errors = Vec::new();
-    let mut ok = 0;
+    let mut opts = Vec::new();
     for file in files {
         match sys::read_file(file.as_bytes(), 4 << 20) {
-            Ok(text) => ok += apply_sysctl_into(&text, root, &mut errors).0,
+            Ok(text) => parse_sysctl(&text, &mut opts, &mut errors),
             Err(sys::Errno::NOENT) => {}
             Err(e) => errors.push(format!("{file}: {e}")),
         }
     }
+    let (ok, _) = apply_sysctl_opts(&opts, root, &mut errors);
     (ok, errors)
 }
 
@@ -927,9 +1011,21 @@ pub fn read_vconsole(root: &str) -> Vconsole {
         return v;
     }
     v.fill(&read("/etc/rc.conf"), ["KEYMAP", "", "FONT", "FONT_MAP", "FONT_UNIMAP"]);
-    v.fill(&read("/etc/conf.d/keymaps"), ["keymap", "", "", "", ""]);
-    v.fill(&read("/etc/conf.d/consolefont"), ["", "", "consolefont", "consoletranslation", "unicodemap"]);
+    // OpenRC installs both conf.d files everywhere but applies them only
+    // when the service is in a runlevel: Alpine ships consolefont="default8x16.psf.gz"
+    // with the service off (and no such font installed).
+    if openrc_enabled(root, "keymaps") {
+        v.fill(&read("/etc/conf.d/keymaps"), ["keymap", "", "", "", ""]);
+    }
+    if openrc_enabled(root, "consolefont") {
+        v.fill(&read("/etc/conf.d/consolefont"), ["", "", "consolefont", "consoletranslation", "unicodemap"]);
+    }
     v
+}
+
+/// The OpenRC service is in one of the runlevels a boot goes through.
+fn openrc_enabled(root: &str, service: &str) -> bool {
+    ["sysinit", "boot", "default"].iter().any(|level| sys::lstat(format!("{root}/etc/runlevels/{level}/{service}").as_bytes()).is_ok())
 }
 
 /// The helper command a builtin needs right now, or `None` if there is
@@ -959,6 +1055,11 @@ pub fn helper_argv(builtin: &crate::config::Builtin, program: &str, root: &str) 
         Builtin::VconsoleFont => {
             let v = read_vconsole(root);
             let font = v.font?;
+            // Name the console: the helper has no controlling terminal, and
+            // BusyBox setfont otherwise opens /dev/tty and fails ("can't open
+            // '/dev/tty'", seen booting Alpine). kbd's setfont takes -C too.
+            argv.push("-C".to_string());
+            argv.push("/dev/tty1".to_string());
             if let Some(m) = v.font_map {
                 argv.push("-m".to_string());
                 argv.push(m);
@@ -1203,18 +1304,22 @@ mod tests {
         // Void: /etc/rc.conf.
         t.file("etc/rc.conf", "# rc.conf\nKEYMAP=\"de-latin1\"\nFONT=lat9w-16\n#FONT_MAP=x\n");
         assert_eq!(helper_argv(&Builtin::VconsoleKeymap, "/usr/bin/loadkeys", &t.root).unwrap(), vec!["/usr/bin/loadkeys", "-q", "-u", "de-latin1"]);
-        assert_eq!(helper_argv(&Builtin::VconsoleFont, "/usr/bin/setfont", &t.root).unwrap(), vec!["/usr/bin/setfont", "lat9w-16"]);
+        assert_eq!(helper_argv(&Builtin::VconsoleFont, "/usr/bin/setfont", &t.root).unwrap(), vec!["/usr/bin/setfont", "-C", "/dev/tty1", "lat9w-16"]);
 
         // vconsole.conf takes over entirely when present.
         t.file("etc/vconsole.conf", "KEYMAP=us\nKEYMAP_TOGGLE=ru\nFONT=ter-v16n\nFONT_MAP=8859-2\nFONT_UNIMAP=\n");
         assert_eq!(helper_argv(&Builtin::VconsoleKeymap, "/k", &t.root).unwrap(), vec!["/k", "-q", "-u", "us", "ru"]);
-        assert_eq!(helper_argv(&Builtin::VconsoleFont, "/f", &t.root).unwrap(), vec!["/f", "-m", "8859-2", "ter-v16n"]);
+        assert_eq!(helper_argv(&Builtin::VconsoleFont, "/f", &t.root).unwrap(), vec!["/f", "-C", "/dev/tty1", "-m", "8859-2", "ter-v16n"]);
         t.file("etc/vconsole.conf", "KEYMAP=fr\n");
         assert_eq!(helper_argv(&Builtin::VconsoleFont, "/f", &t.root), None, "no FONT: no setfont");
 
         // Gentoo/Alpine OpenRC.
         let g = crate::paths::tests::Tree::new("vconsole-openrc");
         g.file("etc/conf.d/keymaps", "keymap=\"dvorak\"\n").file("etc/conf.d/consolefont", "consolefont=\"default8x16\"\n");
+        // Installed but not in a runlevel (Alpine's default): OpenRC applies neither.
+        let v = read_vconsole(&g.root);
+        assert_eq!((v.keymap.as_deref(), v.font.as_deref()), (None, None));
+        g.link("etc/runlevels/boot/keymaps", "/etc/init.d/keymaps").link("etc/runlevels/default/consolefont", "/etc/init.d/consolefont");
         let v = read_vconsole(&g.root);
         assert_eq!((v.keymap.as_deref(), v.font.as_deref()), (Some("dvorak"), Some("default8x16")));
     }
@@ -1228,7 +1333,8 @@ mod tests {
         t.file("etc/sysctl.conf", "-vm.no_such/../../escape = 1\nvm.overcommit_memory=1\n");
         let (ok, problems) = sysctl_all_in(&t.root);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(ok, 4);
+        assert_eq!(ok, 3);
+        assert!(!t.exists("proc/escape"), "'..' never leaves /proc/sys");
         assert_eq!(t.read("proc/sys/kernel/domainname"), "admin\n", "/etc overrides /usr/lib");
         assert!(!t.exists("proc/sys/net/ipv4/ip_forward"), "the overridden file is not applied at all");
         assert_eq!(t.read("proc/sys/vm/swappiness"), "10\n");
@@ -1237,6 +1343,38 @@ mod tests {
         let mut errors = Vec::new();
         let (applied, failed) = apply_sysctl(b"-graninit.no.such.key = 1\n", &mut errors);
         assert_eq!((applied, failed, errors.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn sysctl_d_globs_and_exclusions() {
+        // Arch's /usr/lib/sysctl.d/50-default.conf (systemd), in a fake /proc/sys.
+        let t = crate::paths::tests::Tree::new("sysctl-glob");
+        for dev in ["all", "default", "lo", "eth0"] {
+            t.file(&format!("proc/sys/net/ipv4/conf/{dev}/rp_filter"), "0\n");
+            t.file(&format!("proc/sys/net/ipv4/conf/{dev}/accept_source_route"), "1\n");
+        }
+        t.file(
+            "usr/lib/sysctl.d/50-default.conf",
+            "net.ipv4.conf.default.rp_filter = 2\nnet.ipv4.conf.*.rp_filter = 2\n-net.ipv4.conf.all.rp_filter\n\
+             net.ipv4.conf.*.accept_source_route = 0\n-net.ipv4.conf.all.accept_source_route\nnet.ipv4.conf.no?such*.x = 1\n",
+        );
+        // An explicit key beats the glob even when it comes first.
+        t.file("etc/sysctl.d/10-eth0.conf", "net.ipv4.conf.eth0.rp_filter = 1\n");
+        let (ok, problems) = sysctl_all_in(&t.root);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(t.read("proc/sys/net/ipv4/conf/all/rp_filter"), "0\n", "excluded from the glob");
+        assert_eq!(t.read("proc/sys/net/ipv4/conf/default/rp_filter"), "2\n");
+        assert_eq!(t.read("proc/sys/net/ipv4/conf/lo/rp_filter"), "2\n");
+        assert_eq!(t.read("proc/sys/net/ipv4/conf/eth0/rp_filter"), "1\n");
+        assert_eq!(t.read("proc/sys/net/ipv4/conf/all/accept_source_route"), "1\n");
+        assert_eq!(t.read("proc/sys/net/ipv4/conf/lo/accept_source_route"), "0\n");
+        // eth0 (explicit), default, lo for rp_filter; default, eth0, lo for accept_source_route.
+        assert_eq!(ok, 6);
+        // A value-less key without '-' is still a mistake.
+        let mut errors = Vec::new();
+        apply_sysctl_into(b"net.ipv4.ip_forward\n", &t.root, &mut errors);
+        assert_eq!(errors, vec!["sysctl: not key = value: net.ipv4.ip_forward"]);
+        assert!(glob_match(b"e*0", b"eth0") && glob_match(b"*", b"") && !glob_match(b"e?h", b"eth0"));
     }
 
     #[test]

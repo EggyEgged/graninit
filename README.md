@@ -1,8 +1,8 @@
 # graninit
 
-A daily-drivable, single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It boots Arch, Debian/Ubuntu, Fedora, Alpine, Gentoo, Void and Granola Linux: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units.
+An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for **Granola Linux** and other minimal systems: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units. It has booted minimal Alpine, Debian and Arch images built from their stock packages in QEMU (see the [Tested matrix](#tested-matrix)), but it is **not yet a drop-in replacement for systemd, OpenRC, runit, s6 or dinit on a desktop**: there is no `systemd-tmpfiles`, no logind, no socket activation, and no journal.
 
-- **321 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~245 KiB of it, the client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
+- **331 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~253 KiB of it, the client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
 - **292–420 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
 - **1.39–1.52 ms** boot to 10 running services; **2.80–3.53 ms** boot to 50 running services (32-way zero-COW multi-core `CLONE_VM` parallel spawning)
 - **0.000 ms/s** idle CPU and **0 runtime heap allocations** in steady-state supervision
@@ -59,6 +59,9 @@ python3 tests/check_layout.py   # client-only code stays out of PID 1's pages
 ./target/x86_64-unknown-none/release/graninit selftest
 sh tests/test_install.sh        # install.sh on usr-merged and split-usr scratch roots (no root needed)
 
+# Boot Alpine, Debian and Arch in QEMU under graninit (no root needed; see "Tested matrix")
+python3 -I tests/vm/run_vm_tests.py
+
 # Run full PID 1 namespace integration tests (requires root)
 doas env GRANINIT_TEST_BUSYBOX=/path/to/busybox.static python3 -I tests/integration.py
 
@@ -69,6 +72,46 @@ doas sh scripts/install.sh --import --add-boot-entry
 See [docs/DAILY_DRIVE.md](docs/DAILY_DRIVE.md) for safe single-boot installation (`init=/usr/local/sbin/graninit`) and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the complete config & CLI reference.
 
 ---
+
+## Tested matrix
+
+**What "booted" means here.** `tests/vm/run_vm_tests.py` builds a minimal image of each distribution from its official artifacts with the distribution's own package manager, runs `graninit import` inside the image against its real init configuration, and boots it in `qemu-system-x86_64` (KVM, 512 MiB, `-snapshot`) with `init=/usr/local/sbin/graninit`. A probe unit that runs after every other unit checks the system from inside, then runs `graninit poweroff`; the runner requires QEMU to exit 0 after the kernel's `Power down` with no panic in the serial log. Checked: PID 1 is graninit; `oom_score_adj` is `-1000` for PID 1 and `0` for services; `/proc`, `/sys`, `/dev`, `/run` and `/sys/fs/cgroup` are mounted and `/` is remounted read-write (the kernel mounts it `ro`); `lo` is up with `127.0.0.1`; the hostname matches `/etc/hostname`; no unit failed; the device manager, D-Bus and the gettys are running and are still the same processes 2 s later.
+
+### Actually booted in QEMU (2026-11-30)
+
+| Distribution | Image | Kernel | Imported from the distribution | Result |
+| --- | --- | --- | --- | --- |
+| **Alpine Linux 3.24.4** | `alpine-minirootfs` + `apk add alpine-base openrc linux-virt dbus e2fsprogs`, runlevels as `setup-alpine` enables them | 6.18.65-0-virt (Alpine initramfs) | OpenRC `boot`/`default`: `bootmisc`, `syslog`, `networking`, `seedrng`, `crond` (through their scripts); `mdev`, D-Bus and BusyBox `getty` as native units | all checks pass, 22 units, ~7 s to power-off |
+| **Debian 13 (trixie)** | `debian:trixie` rootfs + `apt-get install linux-image-amd64 systemd systemd-sysv udev dbus util-linux iproute2 kmod` | 6.12.118+deb13-amd64 (initramfs-tools) | systemd: `e2scrub_reap`; timers `apt-daily`, `apt-daily-upgrade`, `dpkg-db-backup`, `e2scrub_all`, `fstrim` as `cron`; `systemd-udevd`, `dbus-daemon`, `agetty` | all checks pass, 21 units |
+| **Arch Linux** | `archlinux-bootstrap` + `pacman -S linux systemd dbus util-linux iproute2 kmod` | 7.3.6-arch1-1 (mkinitcpio, systemd hook) | systemd: nothing enabled beyond the base set; `systemd-udevd`, `dbus-daemon`, `agetty` | all checks pass, 17 units |
+
+Caveats of these runs:
+
+- Minimal images: no desktop, no display manager, no NetworkManager, no SSH. Networking is `lo` only (a virtio NIC is present, nothing configures it).
+- Not run on these systems because graninit does not do them: `tmpfiles.d` (`systemd-tmpfiles`), `systemd-logind` (no elogind in these images), socket activation, the journal (service output goes to `/var/log/graninit`), `hwclock`, `systemd-random-seed` (Alpine's `seedrng` script does run).
+- Converted timers run in UTC, systemd's in local time; `RandomizedDelaySec=`, `Persistent=` and `AccuracySec=` are not applied.
+- On Alpine, OpenRC prints `WARNING: you are stopping a boot service` while graninit stops `bootmisc`, `syslog`, `networking` and `seedrng` (cosmetic).
+- Booted with QEMU's `-kernel`/`-initrd` and the root device on the command line, not through a boot loader. Each image was booted once per run; this is not a soak test.
+- Debian and Arch were built with the rootless bootstraps (`tests/vm/{debian,arch}/bootstrap.sh`). The `mkosi.conf` builds of the same package sets have **not** been run yet (no mkosi on the test host).
+
+Bugs these boots found, all fixed: OpenRC scripts started their whole dependency tree behind graninit's back (a second `mdev`, `localmount`, `hwclock` ...; now run with `--nodeps`); daemons forked by oneshot scripts (OpenRC, SysV, systemd `Type=forking`) were sent `SIGTERM` at the start of shutdown, before their `exec_stop` could stop them in order; OpenRC's `/etc/conf.d/consolefont` and `keymaps` were applied with the service disabled; `setfont` failed without a controlling terminal; sysctl.d globs (`net.ipv4.conf.*.rp_filter`) and `-key` exclusions from systemd's `50-default.conf` were rejected; common `OnCalendar=` forms such as `*-*-* 6,18:00` and `Sun *-*-* 03:10:00` were not converted; a cron day-of-week range ending in `7` dropped Sunday.
+
+Run it yourself (no root needed; uses KVM when `/dev/kvm` is accessible, else TCG):
+
+```sh
+cargo build --release
+python3 -I tests/vm/run_vm_tests.py --distros alpine,debian,arch   # --verbose: every unit's log
+```
+
+Images are cached in `~/.cache/graninit-vm/` and reassembled (graninit + `import` + `mke2fs -d`) when the binary changes; serial logs go to `tests/vm/logs/<distro>.log`. The rootless builders need `curl`, `tar`, `zstd` (Arch), `mke2fs` ≥ 1.43, util-linux ≥ 2.38 `unshare --map-auto`, `newuidmap`/`newgidmap` and an `/etc/subuid` + `/etc/subgid` range for your user; with `mkosi` installed, Debian and Arch are built from `tests/vm/<distro>/mkosi.conf` instead (`--builder mkosi|rootless` to choose). A target whose builder cannot run is skipped with the missing dependency named.
+
+### Untested / experimental
+
+Not booted by `tests/vm`; `import` and the early-boot builtins know their layouts (unit tests with mocked trees only):
+
+- **Fedora** (`dbus-broker`, SELinux not handled), **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links), **Granola Linux**;
+- any desktop session (GNOME, KDE, Xfce through elogind or seatd), real hardware, UEFI boot through a boot loader entry written by `scripts/install.sh --add-boot-entry`;
+- root on dm-crypt, LVM, mdadm, btrfs subvolumes or ZFS; `UUID=`/`LABEL=` fstab entries on systems without udev (Alpine with `mdev` was tested with the root device only).
 
 ## Distribution compatibility
 
@@ -92,6 +135,6 @@ The binary needs only a Linux kernel: no libc and no distribution files beyond t
 - `systemd-tmpfiles`, `systemd-logind` (use elogind or seatd), socket activation (`.socket` units are reported and skipped by `import`; enable the `.service`), `hwclock`, random-seed saving;
 - systemd sandboxing and `ExecStartPost=`/`ExecReload=` (`import` lists what it did not apply in each unit's comments).
 
-`import` converts: `ExecStart` (with `ExecStartPre`, `$VAR` expansion and several commands joined in one `sh -c`), `ExecStop`, `Type` (`forking` runs as a oneshot), `After`/`Before`/`Requires`/`Wants`, `User`/`Group` (units whose user does not exist, and `DynamicUser=`, are written with `boot = false`), `Environment`/`EnvironmentFile`, `Restart`/`RestartSec`, `OOMScoreAdjust`, `Limit*`, cgroup limits, `KillMode`/`KillSignal`, `RuntimeDirectory=` and friends (`create_dirs`), `ConditionPathExists=`, and `.timer` `OnCalendar=`/`OnUnitActiveSec=`. runit services keep their `run` scripts (their `sv check` lines become `needs`); OpenRC and SysV services are started and stopped through their scripts, with `depend()`/LSB headers turned into ordering.
+`import` converts: `ExecStart` (with `ExecStartPre`, `$VAR` expansion and several commands joined in one `sh -c`), `ExecStop`, `Type` (`forking` runs as a oneshot), `After`/`Before`/`Requires`/`Wants`, `User`/`Group` (units whose user does not exist, and `DynamicUser=`, are written with `boot = false`), `Environment`/`EnvironmentFile`, `Restart`/`RestartSec`, `OOMScoreAdjust`, `Limit*`, cgroup limits, `KillMode`/`KillSignal`, `RuntimeDirectory=` and friends (`create_dirs`), `ConditionPathExists=`, and `.timer` `OnCalendar=`/`OnUnitActiveSec=`. runit services keep their `run` scripts (their `sv check` lines become `needs`); OpenRC and SysV services are started and stopped through their scripts (OpenRC with `--nodeps`, so `openrc-run` does not start their dependencies behind graninit's back), with `depend()`/LSB headers turned into ordering.
 
 The benchmark setup scripts in `bench/` build Void, Alpine and Debian roots.

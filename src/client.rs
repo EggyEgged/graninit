@@ -327,7 +327,12 @@ fn analyze_table(payload: &str) -> String {
         }
     }
     rows.sort_by_key(|r| r.2);
-    let mut out = format!("Boot completed in {} ({} units)\n", duration(boot_ns), rows.len());
+    // 0: some boot unit has not settled yet (PID 1 has no completion time).
+    let mut out = if boot_ns == 0 {
+        format!("Boot still in progress ({} units)\n", rows.len())
+    } else {
+        format!("Boot completed in {} ({} units)\n", duration(boot_ns), rows.len())
+    };
     if rows.is_empty() {
         return out;
     }

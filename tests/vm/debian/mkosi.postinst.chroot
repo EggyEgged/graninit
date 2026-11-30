@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs inside the finished Debian image (mkosi: .chroot suffix), after
+# mkosi.extra/ put graninit and the probe in /usr/local.
+set -eu
+echo graninit-debian > /etc/hostname
+# Converts what Debian's packages enabled under /etc/systemd/system, reading
+# the unit files from /usr/lib/systemd/system.
+/usr/local/sbin/graninit import --from systemd
+/usr/local/libexec/graninit-vm-probe install

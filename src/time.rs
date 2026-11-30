@@ -125,6 +125,10 @@ fn parse_cron_field(field: &str, min: u32, max: u32, names: &[&str], name_off: u
                     x = 0;
                 }
                 if y == 7 && a != b {
+                    // `5-7` is Friday through Sunday: Sunday is day 0.
+                    if x <= 7 && (7 - x) % step == 0 {
+                        mask |= 1;
+                    }
                     y = 6;
                 } else if y == 7 {
                     y = 0;
@@ -379,6 +383,13 @@ mod tests {
         let leap = CronSpec::parse("15 4 29 2 *").unwrap();
         let feb29_2028 = days_from_days_anchor(2028, 2, 29);
         assert_eq!(leap.next_after(now), Some((feb29_2028 * 86_400 + 4 * 3600 + 15 * 60) * 1_000_000_000));
+
+        // A day-of-week range ending at 7 includes Sunday (day 0), today.
+        let today_20 = Some((base_day * 86_400 + 20 * 3600) * 1_000_000_000);
+        assert_eq!(CronSpec::parse("0 20 * * 5-7").unwrap().next_after(now), today_20);
+        assert_eq!(CronSpec::parse("0 20 * * fri-7").unwrap().next_after(now), today_20);
+        assert_eq!(CronSpec::parse("0 20 * * 1-7/2").unwrap().next_after(now), today_20, "1,3,5,7");
+        assert_ne!(CronSpec::parse("0 20 * * 2-7/2").unwrap().next_after(now), today_20, "2,4,6");
 
         assert!(CronSpec::parse("*/0 * * * *").is_err());
         assert!(CronSpec::parse("60 * * * *").is_err());

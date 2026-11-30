@@ -1,0 +1,203 @@
+#!/bin/sh
+# graninit VM probe: installed into every test image as
+# /usr/local/libexec/graninit-vm-probe by tests/vm.
+#
+#   graninit-vm-probe install   (at image build time, inside the image)
+#       writes /etc/graninit/services.d/99-vm-probe.gran, a oneshot ordered
+#       after every unit the image defines.
+#   graninit-vm-probe run       (at boot, started by graninit as that unit)
+#       checks the running system, prints the results between
+#       GRANINIT_VM_PROBE_BEGIN and GRANINIT_VM_PROBE_END on /dev/console,
+#       then powers the machine off with `graninit poweroff`.
+#
+# Result lines, parsed by tests/vm/run_vm_tests.py:
+#   @@ CHECK <name> <core|compat> <PASS|FAIL> <detail>
+#   @@ UNIT <status --tsv row>          every unit graninit knows
+#   @@ FAILED <unit> <state> <last status>
+#   @@ LOG <unit> | <log line>          tail of each failed unit's log
+#   @@ INFO <text>
+#
+# POSIX sh only: it runs under BusyBox ash, dash and bash.
+
+G=/usr/local/sbin/graninit
+UNIT_FILE=/etc/graninit/services.d/99-vm-probe.gran
+
+install_unit() {
+    names=""
+    for f in /etc/graninit/services.d/*.gran; do
+        [ -f "$f" ] && [ "$f" != "$UNIT_FILE" ] || continue
+        for n in $(sed -n 's/^\[\([^]]*\)\][[:space:]]*$/\1/p' "$f"); do
+            names="$names${names:+, }\"$n\""
+        done
+    done
+    cat > "$UNIT_FILE" <<EOF
+# Written by tests/vm: checks the booted system, then powers it off.
+[vm-probe]
+type = "oneshot"
+exec = ["/usr/local/libexec/graninit-vm-probe", "run"]
+after = [$names]
+output = "console"
+EOF
+    echo "wrote $UNIT_FILE"
+}
+
+say() { echo "@@ $*"; }
+
+check() {
+    # check NAME SEVERITY STATUS(0=pass) DETAIL...
+    n=$1 sev=$2 st=$3
+    shift 3
+    if [ "$st" = 0 ]; then say "CHECK $n $sev PASS $*"; else say "CHECK $n $sev FAIL $*"; fi
+}
+
+mounted() { awk -v m="$1" '$2 == m { found = 1 } END { exit !found }' /proc/mounts; }
+
+# Every process whose comm matches one of the names: "name:pid ..."
+procs() {
+    out=""
+    for d in /proc/[0-9]*; do
+        c=$(cat "$d/comm" 2>/dev/null) || continue
+        for want in "$@"; do
+            if [ "$c" = "$want" ]; then out="$out ${c}:${d#/proc/}"; fi
+        done
+    done
+    echo "${out# }"
+}
+
+installed() {
+    for p in "$@"; do [ -x "$p" ] && return 0; done
+    return 1
+}
+
+run_probe() {
+    # Let daemons that crash shortly after starting do so before we look.
+    sleep "${GRANINIT_VM_PROBE_SETTLE:-3}"
+    echo
+    echo GRANINIT_VM_PROBE_BEGIN
+    say "INFO kernel $(uname -r)"
+    [ -r /etc/os-release ] && say "INFO os $(. /etc/os-release && echo "$PRETTY_NAME")"
+    say "INFO graninit $($G --version 2>/dev/null | head -n1)"
+    say "INFO boot $($G analyze 2>/dev/null | head -n1)"
+
+    # 1. PID 1 identity
+    exe=$(readlink /proc/1/exe 2>/dev/null)
+    comm=$(cat /proc/1/comm 2>/dev/null)
+    [ "$comm" = graninit ] || [ "${exe##*/}" = graninit ]
+    check pid1 core $? "exe=$exe comm=$comm"
+
+    # 2. OOM hardening: PID 1 is exempt, its services are not
+    p1=$(cat /proc/1/oom_score_adj)
+    me=$(cat /proc/$$/oom_score_adj)
+    [ "$p1" = -1000 ] && [ "$me" = 0 ]
+    check oom_score_adj core $? "pid1=$p1 probe=$me"
+
+    # 3. Kernel filesystems and a writable root
+    missing=""
+    for m in /proc /sys /dev /run /sys/fs/cgroup; do
+        mounted "$m" || missing="$missing $m"
+    done
+    [ -z "$missing" ]
+    check mounts core $? "missing:${missing:- none}"
+    rootopts=$(awk '$2 == "/" { o = $4 } END { print o }' /proc/mounts)
+    case "$rootopts" in rw|rw,*) st=0 ;; *) st=1 ;; esac
+    check root_rw core $st "opts=$rootopts"
+    cg=$(awk '$2 == "/sys/fs/cgroup" { print $3 }' /proc/mounts | tail -n1)
+    say "INFO cgroupfs ${cg:-none}"
+
+    # 4. Loopback and hostname
+    flags=$(cat /sys/class/net/lo/flags 2>/dev/null || echo 0)
+    up=$(( flags & 1 ))
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 addr show dev lo 2>/dev/null | grep -q 'inet 127\.0\.0\.1/'
+        addr=$?
+    else
+        grep -q '127\.0\.0\.1' /proc/net/fib_trie 2>/dev/null
+        addr=$?
+    fi
+    [ "$up" = 1 ] && [ "$addr" = 0 ]
+    check lo_up core $? "flags=$flags 127.0.0.1=$([ "$addr" = 0 ] && echo yes || echo no)"
+    want=$(sed -n '1{s/[[:space:]]*$//;p;}' /etc/hostname 2>/dev/null)
+    have=$(cat /proc/sys/kernel/hostname)
+    [ -n "$want" ] && [ "$want" = "$have" ]
+    check hostname core $? "kernel=$have etc_hostname=$want"
+
+    # 5. What graninit supervises
+    status=$($G status --tsv 2>&1)
+    sst=$?
+    [ "$sst" -le 4 ] && [ -n "$status" ]
+    check status_cmd core $? "graninit status exit=$sst"
+    failed=""
+    unsettled=""
+    total=0
+    printf '%s\n' "$status" | while IFS= read -r row; do [ -n "$row" ] && say "UNIT $row"; done
+    tab=$(printf '\t')
+    # name state kind pid started restarts last
+    while IFS="$tab" read -r name state kind pid started restarts last; do
+        [ -n "$name" ] && [ "$name" != vm-probe ] || continue
+        total=$((total + 1))
+        case "$state" in
+            failed) failed="$failed $name" ; say "FAILED $name $state ${last:-?} restarts=${restarts:-0}" ;;
+            running|done|stopped|scheduled) ;;
+            *) unsettled="$unsettled $name($state)" ;;
+        esac
+        if [ "$state" = running ] && [ "${restarts:-0}" != 0 ]; then
+            say "INFO restarted $name restarts=$restarts last=$last"
+        fi
+    done <<EOF
+$status
+EOF
+    logged="$failed"
+    # graninit_vm_probe.verbose on the kernel command line (run_vm_tests.py
+    # --verbose): every unit's log, not only the failed ones'.
+    if grep -q 'graninit_vm_probe\.verbose' /proc/cmdline; then
+        logged=$(printf '%s\n' "$status" | cut -f1 | grep -v '^vm-probe$')
+    fi
+    for u in $logged; do
+        $G logs "$u" -n 20 2>&1 | while IFS= read -r line; do say "LOG $u | $line"; done
+    done
+    # Every process but kernel threads, as "comm(pid)".
+    plist=""
+    for d in /proc/[0-9]*; do
+        # Kernel threads have an empty command line (and /proc sizes are 0).
+        [ -n "$(head -c 1 "$d/cmdline" 2>/dev/null | tr -d '\0')" ] || continue
+        plist="$plist $(cat "$d/comm" 2>/dev/null)(${d#/proc/})"
+    done
+    say "INFO processes$plist"
+    [ -z "$failed" ] && [ -z "$unsettled" ]
+    check units compat $? "total=$total failed:${failed:- none} unsettled:${unsettled:- none}"
+
+    # Real distribution daemons: running now, and still the same process later.
+    dm=$(procs systemd-udevd udevd mdev)
+    if installed /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd /sbin/udevd /usr/sbin/udevd /usr/bin/udevd; then
+        dm_want="udevd"
+    else
+        dm_want="mdev"
+    fi
+    bus=$(procs dbus-daemon dbus-broker dbus-broker-lau)
+    gettys=$(procs agetty getty)
+    sleep 2
+    dm2=$(procs systemd-udevd udevd mdev)
+    bus2=$(procs dbus-daemon dbus-broker dbus-broker-lau)
+    gettys2=$(procs agetty getty)
+
+    [ -n "$dm" ] && [ "$dm" = "$dm2" ]
+    check device_manager compat $? "want=$dm_want seen=[$dm] 2s later=[$dm2]"
+    if installed /usr/bin/dbus-daemon /bin/dbus-daemon /usr/bin/dbus-broker-launch /usr/sbin/dbus-daemon; then
+        [ -n "$bus" ] && [ "$bus" = "$bus2" ]
+        check dbus compat $? "seen=[$bus] 2s later=[$bus2]"
+    else
+        say "INFO dbus not installed"
+    fi
+    [ -n "$gettys" ] && [ "$gettys" = "$gettys2" ]
+    check getty compat $? "seen=[$gettys] 2s later=[$gettys2]"
+
+    echo GRANINIT_VM_PROBE_END
+    # 6. Clean poweroff: judged by the runner from QEMU's exit and the log.
+    exec $G poweroff
+}
+
+case "${1:-}" in
+    install) install_unit ;;
+    run) run_probe ;;
+    *) echo "usage: $0 install|run" >&2; exit 2 ;;
+esac

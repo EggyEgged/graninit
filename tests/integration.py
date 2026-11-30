@@ -984,7 +984,7 @@ after = ["fstab"]
     check(time.monotonic() - t0 < 1.4, "services came up only after modprobe finished")
     check(rfs.mark_text("modprobe-args").split() == ["-a", "-b", "br_netfilter", "vhost_net", "loop"], f"modprobe {rfs.mark_text('modprobe-args')!r}")
     check(rfs.mark_text("loadkeys").split() == ["-q", "-u", "de-latin1"], f"loadkeys {rfs.mark_text('loadkeys')!r}")
-    check(rfs.mark_text("setfont").split() == ["-m", "8859-2", "ter-v16n"], f"setfont {rfs.mark_text('setfont')!r}")
+    check(rfs.mark_text("setfont").split() == ["-C", "/dev/tty1", "-m", "8859-2", "ter-v16n"], f"setfont {rfs.mark_text('setfont')!r}")
     rfs.marks(["modprobe-done"], timeout=5)
     m.wait_state("modules", {"done"})
 

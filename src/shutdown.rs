@@ -56,6 +56,9 @@ pub struct Shutdown {
     pub wait_pid: i32,
     pub wait_deadline: u64,
     pub killed_all: bool,
+    /// When the processes left after the ordered steps were sent SIGTERM
+    /// (0: not yet), and until when they may take to exit before SIGKILL.
+    pub strays_termed_until: u64,
 }
 
 const HOOKS_DIR: &[u8] = b"/etc/graninit/shutdown.d";
@@ -73,6 +76,17 @@ const PF_KTHREAD: u64 = 0x0020_0000;
 /// Whether `pid` is a kernel thread. Kernel threads are listed in the root
 /// pid namespace but cannot be stopped, so they must not count as stragglers.
 fn is_kernel_thread(pid: i32) -> bool {
+    stat_field(pid, 6).is_some_and(|f| f & PF_KTHREAD != 0)
+}
+
+/// The parent of `pid` (0 if it cannot be read).
+fn parent_of(pid: i32) -> i32 {
+    stat_field(pid, 1).map_or(0, |p| p as i32)
+}
+
+/// Field `n` (0 = state, 1 = ppid, 6 = flags) after the command name in
+/// `/proc/<pid>/stat`, if numeric.
+fn stat_field(pid: i32, n: usize) -> Option<u64> {
     let mut path = [0u8; 32];
     let mut len = 0;
     path[..6].copy_from_slice(b"/proc/");
@@ -84,15 +98,16 @@ fn is_kernel_thread(pid: i32) -> bool {
     path[len..len + 5].copy_from_slice(b"/stat");
     len += 5;
 
-    let Ok(stat) = sys::read_file(&path[..len], 4096) else { return false };
-    // `comm` may contain spaces; fields after the last ')' are positional:
-    // state ppid pgrp session tty_nr tpgid flags ...
-    let Some(close) = stat.iter().rposition(|&b| b == b')') else { return false };
-    let flags = stat[close + 2..].split(|&b| b == b' ').nth(6);
-    flags
-        .and_then(|f| core::str::from_utf8(f).ok())
-        .and_then(|f| f.parse::<u64>().ok())
-        .is_some_and(|f| f & PF_KTHREAD != 0)
+    let stat = sys::read_file(&path[..len], 4096).ok()?;
+    parse_stat_field(&stat, n)
+}
+
+/// `comm` may contain spaces; fields after the last ')' are positional:
+/// state ppid pgrp session tty_nr tpgid flags ...
+fn parse_stat_field(stat: &[u8], n: usize) -> Option<u64> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let field = stat.get(close + 2..)?.split(|&b| b == b' ').nth(n)?;
+    core::str::from_utf8(field).ok()?.trim_end().parse::<u64>().ok()
 }
 
 fn octal_byte(digits: &[u8]) -> Option<u8> {
@@ -161,6 +176,7 @@ impl Manager {
             wait_pid: 0,
             wait_deadline: 0,
             killed_all: false,
+            strays_termed_until: 0,
         });
         say!(self, info, "stopping services");
         dbg!(self, "shutdown: {} processes live, kill at +{} ms", self.live, ms(self.cfg.shutdown_timeout_ms) / 1_000_000);
@@ -174,8 +190,12 @@ impl Manager {
         self.order = order;
         self.pending.clear();
         // Processes that are not services (login sessions, stray children) are
-        // told to leave right away rather than after the services.
-        self.signal_strays(sys::SIGTERM);
+        // told to leave right away rather than after the services. Orphans
+        // re-parented to PID 1 are spared until the ordered steps are done:
+        // they are mostly daemons a oneshot's script forked (OpenRC and SysV
+        // scripts, systemd Type=forking), which that unit's exec_stop stops
+        // in reverse dependency order.
+        self.signal_strays(sys::SIGTERM, true);
         Ok(())
     }
 
@@ -229,7 +249,20 @@ impl Manager {
                 }
             }
             Phase::Kill => {
-                if !killed_all {
+                // What is left (orphans spared above, anything an exec_stop
+                // missed) gets SIGTERM and final_timeout_ms to exit first.
+                let mut termed_until = self.shutdown.as_ref().map_or(0, |s| s.strays_termed_until);
+                if termed_until == 0 && !killed_all {
+                    self.signal_strays(sys::SIGTERM, false);
+                    termed_until = now + ms(self.cfg.final_timeout_ms).max(1);
+                    if let Some(s) = self.shutdown.as_mut() {
+                        s.strays_termed_until = termed_until;
+                    }
+                    progress = true;
+                }
+                if !killed_all && now < termed_until && self.processes_remain() {
+                    // Woken by SIGCHLD as they exit, or by the deadline.
+                } else if !killed_all {
                     let _ = sys::kill(-1, sys::SIGKILL);
                     killed_all = true;
                     // Already exited but not reaped: take care of it now.
@@ -332,10 +365,14 @@ fn parse_pid_bytes(b: &[u8]) -> Option<i32> {
 
 /// Signals every process that is not a service (and not in a service's
 /// process group, which is stopped with the service).
-fn signal_strays_inner(pids: &crate::unit::PidMap, sig: i32) {
+/// With `spare_orphans`, children of PID 1 itself are left alone.
+fn signal_strays_inner(pids: &crate::unit::PidMap, sig: i32, spare_orphans: bool) {
     let _ = sys::read_dir_each(b"/proc", |name, _| {
         let Some(pid) = parse_pid_bytes(name) else { return true };
         if pid <= 1 || pids.get(pid).is_some() {
+            return true;
+        }
+        if spare_orphans && parent_of(pid) == 1 {
             return true;
         }
         if let Ok(pgid) = sys::getpgid(pid) {
@@ -349,8 +386,8 @@ fn signal_strays_inner(pids: &crate::unit::PidMap, sig: i32) {
 }
 
 impl Manager {
-    fn signal_strays(&mut self, sig: i32) {
-        signal_strays_inner(&self.pids, sig);
+    fn signal_strays(&mut self, sig: i32, spare_orphans: bool) {
+        signal_strays_inner(&self.pids, sig, spare_orphans);
     }
 
     /// Whether any user process other than PID 1 is still alive.
@@ -582,6 +619,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("graninit-shutdown-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
+    }
+
+    #[test]
+    fn stat_fields_after_the_command_name() {
+        let stat = b"1353 (crond (busy) x) S 1 1353 1353 0 -1 4194624 97 0 0 0\n";
+        assert_eq!(parse_stat_field(stat, 1), Some(1), "ppid");
+        assert_eq!(parse_stat_field(stat, 6), Some(4194624), "flags");
+        assert_eq!(parse_stat_field(stat, 0), None, "state is not a number");
+        assert_eq!(parse_stat_field(b"7 (x) S", 1), None);
+        assert_eq!(parse_stat_field(b"garbage", 1), None);
+        // This test process has a real parent.
+        assert_eq!(parent_of(std::process::id() as i32), unsafe { libc_getppid() });
+    }
+
+    extern "C" {
+        #[link_name = "getppid"]
+        fn libc_getppid() -> i32;
     }
 
     #[test]

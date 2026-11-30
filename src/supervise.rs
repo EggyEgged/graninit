@@ -275,6 +275,9 @@ impl Manager {
             if s.wait_pid != 0 {
                 consider(s.wait_deadline);
             }
+            if s.strays_termed_until != 0 && !s.killed_all {
+                consider(s.strays_termed_until);
+            }
         }
         match earliest_ms {
             None => -1,

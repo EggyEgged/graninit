@@ -16,7 +16,7 @@ The syntax is a strict subset of TOML (`[section]`, `key = value`, basic/literal
 | `log_max_bytes` | int | `8388608` (8 MiB) | Maximum log file size before rotating to `<name>.log.1` |
 | `ctrl_alt_del` | string | `"reboot"` | Action on `SIGINT` (Ctrl-Alt-Del): `"reboot"`, `"poweroff"`, or `"ignore"` |
 | `shutdown_timeout_ms` | int | `5000` | Grace period after `SIGTERM` before `SIGKILL` during shutdown |
-| `final_timeout_ms` | int | `1000` | Wait budget after final `kill(-1, SIGKILL)` |
+| `final_timeout_ms` | int | `1000` | After the ordered steps (services, `exec_stop`, hooks): how long the processes left get after `SIGTERM`, and then after the final `kill(-1, SIGKILL)` |
 | `hook_timeout_ms` | int | `15000` | Per-hook timeout for executables in `/etc/graninit/shutdown.d` |
 | `mounts` | bool | `true` | Mount `/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/run` if absent |
 | `cgroup2` | bool | `true` | Mount unified cgroup v2 on `/sys/fs/cgroup` if absent |
@@ -104,11 +104,11 @@ These read the files every distribution uses and fall back to the older per-dist
 | --- | --- |
 | `fstab` | Remounts `/` with its fstab options (read-write unless `ro`). Runs `fsck -a` for entries whose sixth field (pass) is non-zero and that are not mounted yet, by pass number, each pass in parallel; `/` is checked only while it is still read-only. Pass `0` or a missing field means never checked (btrfs, XFS, ZFS, GRANFS ...). A failed check (exit 4 or more) leaves that filesystem unmounted (`/` read-only) and is logged. Then mounts local filesystems level by level, each level in parallel: `/home/user/data` waits for `/home`, a bind mount for its source. Skips `noauto`, `_netdev`, network and FUSE filesystems, then enables swap. `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=` resolve through `/dev/disk/by-*`; `\040` escapes are honoured |
 | `hostname` | First line of `/etc/hostname`; without that file, `hostname=` in `/etc/conf.d/hostname` (OpenRC); with neither, the kernel's name is kept |
-| `sysctl` | `*.conf` in `/etc/sysctl.d`, `/run/sysctl.d`, `/usr/local/lib/sysctl.d`, `/usr/lib/sysctl.d`, `/lib/sysctl.d` (a file overrides same-named ones in later directories; applied in file-name order), then `/etc/sysctl.conf`, written directly to `/proc/sys`. A key prefixed with `-` may fail silently |
+| `sysctl` | `*.conf` in `/etc/sysctl.d`, `/run/sysctl.d`, `/usr/local/lib/sysctl.d`, `/usr/lib/sysctl.d`, `/lib/sysctl.d` (a file overrides same-named ones in later directories; applied in file-name order), then `/etc/sysctl.conf`, written directly to `/proc/sys`. A key set again in a later file replaces the earlier setting. A key prefixed with `-` may fail silently. Globs (`net.ipv4.conf.*.rp_filter = 2`) set every matching key that has no setting of its own, and a value-less `-key` line excludes that key from globs, as systemd-sysctl does |
 | `linkup` | Sets `IFF_UP` on `device` with one rtnetlink request (`SIOCSIFFLAGS` on kernels without netlink sockets) |
 | `modules` | Modules in `modules-load.d(5)` (`/etc`, `/run`, `/usr/local/lib`, `/usr/lib`, `/lib`) and `/etc/modules`, loaded by a single `modprobe -a -b ...` started alongside services; nothing waits for it unless a unit says `after = ["modules"]` |
-| `vconsole-keymap` | `loadkeys -q -u KEYMAP [KEYMAP_TOGGLE]` from `/etc/vconsole.conf`; without it, Void's `/etc/rc.conf` or OpenRC's `/etc/conf.d/keymaps`. Runs in the background |
-| `vconsole-font` | `setfont [-m FONT_MAP] [-u FONT_UNIMAP] FONT` from the same files (OpenRC: `/etc/conf.d/consolefont`). Runs in the background |
+| `vconsole-keymap` | `loadkeys -q -u KEYMAP [KEYMAP_TOGGLE]` from `/etc/vconsole.conf`; without it, Void's `/etc/rc.conf` or OpenRC's `/etc/conf.d/keymaps` (only when the `keymaps` service is in the sysinit, boot or default runlevel, as OpenRC itself does). Runs in the background |
+| `vconsole-font` | `setfont -C /dev/tty1 [-m FONT_MAP] [-u FONT_UNIMAP] FONT` from the same files (OpenRC: `/etc/conf.d/consolefont`, only when the `consolefont` service is in a runlevel). Runs in the background |
 
 ---
 

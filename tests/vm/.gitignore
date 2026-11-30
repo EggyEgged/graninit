@@ -1,0 +1,4 @@
+# Serial logs of the last run.
+/logs/
+# Staged by run_vm_tests.py before a mkosi build.
+/*/mkosi.extra/usr/

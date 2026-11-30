@@ -521,20 +521,112 @@ fn limit_line(key: &str, v: &str) -> Option<String> {
 pub fn map_on_calendar(v: &str) -> Option<String> {
     let s = v.trim();
     match s.to_ascii_lowercase().as_str() {
-        "hourly" => Some("@hourly".into()),
-        "daily" => Some("@daily".into()),
-        "weekly" => Some("@weekly".into()),
-        "monthly" => Some("@monthly".into()),
-        "minutely" => Some("* * * * *".into()),
-        _ => {
-            // The common `*-*-* HH:MM(:SS)` form.
-            let time_part = s.strip_prefix("*-*-*")?.trim();
-            let mut cols = time_part.split(':');
-            let hh: u32 = cols.next()?.parse().ok()?;
-            let mm: u32 = cols.next()?.parse().ok()?;
-            (hh < 24 && mm < 60).then(|| format!("{mm} {hh} * * *"))
+        "hourly" => return Some("@hourly".into()),
+        "daily" => return Some("@daily".into()),
+        "weekly" => return Some("@weekly".into()),
+        "monthly" => return Some("@monthly".into()),
+        "minutely" => return Some("* * * * *".into()),
+        _ => {}
+    }
+    // systemd.time(7): [WEEKDAYS] [YYYY-MM-DD] [HH:MM[:SS]] [UTC], with
+    // `,` lists, `..` ranges and `/` steps. Seconds must be 0 (cron has
+    // minutes), the year `*`.
+    let mut words: Vec<&str> = s.split_ascii_whitespace().collect();
+    if words.last().is_some_and(|w| w.eq_ignore_ascii_case("utc")) {
+        words.pop();
+    }
+    let mut dow = String::from("*");
+    let (mut dom, mut month) = (String::from("*"), String::from("*"));
+    let (mut hour, mut minute) = (String::from("0"), String::from("0"));
+    let mut i = 0;
+    if let Some(w) = words.first().filter(|w| w.as_bytes()[0].is_ascii_alphabetic()) {
+        dow = calendar_weekdays(w)?;
+        i = 1;
+    }
+    if let Some(w) = words.get(i).filter(|w| !w.contains(':')) {
+        let parts: Vec<&str> = w.split('-').collect();
+        let (y, m, d) = match parts.as_slice() {
+            [y, m, d] => (*y, *m, *d),
+            [m, d] => ("*", *m, *d),
+            _ => return None,
+        };
+        if y != "*" {
+            return None;
+        }
+        month = calendar_field(m, 1, 12)?;
+        dom = calendar_field(d, 1, 31)?;
+        i += 1;
+    }
+    if let Some(w) = words.get(i) {
+        let parts: Vec<&str> = w.split(':').collect();
+        let (h, m, sec) = match parts.as_slice() {
+            [h, m] => (*h, *m, "0"),
+            [h, m, sec] => (*h, *m, *sec),
+            _ => return None,
+        };
+        if sec.parse::<u32>().ok()? != 0 {
+            return None;
+        }
+        hour = calendar_field(h, 0, 23)?;
+        minute = calendar_field(m, 0, 59)?;
+        i += 1;
+    }
+    if i != words.len() || i == 0 {
+        return None;
+    }
+    Some(format!("{minute} {hour} {dom} {month} {dow}"))
+}
+
+/// A numeric calendar component (`*`, `5`, `06,18`, `8..17`, `0/15`) as a
+/// cron field.
+fn calendar_field(v: &str, min: u32, max: u32) -> Option<String> {
+    if v == "*" {
+        return Some("*".into());
+    }
+    let num = |s: &str| s.parse::<u32>().ok().filter(|n| (min..=max).contains(n));
+    let mut out = Vec::new();
+    for item in v.split(',') {
+        let (range, step) = match item.split_once('/') {
+            Some((r, st)) => (r, Some(st.parse::<u32>().ok().filter(|&n| n > 0)?)),
+            None => (item, None),
+        };
+        let mut c = match range.split_once("..") {
+            _ if range == "*" => "*".to_string(),
+            Some((a, b)) => format!("{}-{}", num(a)?, num(b)?),
+            None => num(range)?.to_string(),
+        };
+        if let Some(st) = step {
+            c = format!("{c}/{st}");
+        }
+        out.push(c);
+    }
+    Some(join(&out, ","))
+}
+
+/// `Mon..Fri,Sun` as a cron day-of-week list (Sunday 0, ranges spelled out).
+fn calendar_weekdays(v: &str) -> Option<String> {
+    const DAYS: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    // `Mon` or `Monday`, any case.
+    let day = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        DAYS.iter().position(|d| s == *d || (s.len() == 3 && d.starts_with(s.as_str()))).map(|n| n as u32)
+    };
+    let mut days: Vec<u32> = Vec::new();
+    for item in v.split(',') {
+        match item.split_once("..") {
+            Some((a, b)) => {
+                // Monday-based, as systemd counts: Fri..Sun is Fri, Sat, Sun.
+                let (a, b) = ((day(a)? + 6) % 7, (day(b)? + 6) % 7);
+                if a > b {
+                    return None;
+                }
+                days.extend((a..=b).map(|d| (d + 1) % 7));
+            }
+            None => days.push(day(item)?),
         }
     }
+    let list: Vec<String> = days.iter().map(|d| d.to_string()).collect();
+    Some(join(&list, ","))
 }
 
 /// Where a program in a unit file really is: absolute paths are kept (and
@@ -797,6 +889,9 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                 "OnCalendar" if !scheduled => match map_on_calendar(&v) {
                     Some(c) => {
                         spec.extras.push(format!("cron = {}", toml_quote(&c)));
+                        if !c.starts_with('@') && !v.trim().to_ascii_lowercase().ends_with("utc") {
+                            notes.push(format!("timer OnCalendar={v}: graninit's cron runs in UTC, systemd's in local time"));
+                        }
                         scheduled = true;
                     }
                     None => notes.push(format!("timer OnCalendar={v} has no 5-field cron equivalent")),
@@ -1199,8 +1294,17 @@ fn init_script_spec(name: &str, script_path: &str, root: &str, kind: Source) -> 
     let text = sys::read_file(paths::under(root, script_path).as_bytes(), 1 << 20).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let mut spec = Spec { name: clean_name(name), oneshot: true, ..Spec::default() };
     spec.comments.push(format!("{} script {script_path}: started and stopped through the script itself", kind.name()));
-    spec.exec = vec![script_path.to_string(), "start".to_string()];
-    spec.exec_stop = vec![script_path.to_string(), "stop".to_string()];
+    if kind == Source::Openrc {
+        // --nodeps: graninit orders the units itself. Without it openrc-run
+        // starts the script's whole dependency tree on its own (localmount,
+        // hwclock, devfs, a second mdev ...) behind graninit's back, as seen
+        // booting Alpine in tests/vm.
+        spec.exec = vec![script_path.to_string(), "--nodeps".to_string(), "start".to_string()];
+        spec.exec_stop = vec![script_path.to_string(), "--nodeps".to_string(), "stop".to_string()];
+    } else {
+        spec.exec = vec![script_path.to_string(), "start".to_string()];
+        spec.exec_stop = vec![script_path.to_string(), "stop".to_string()];
+    }
     if kind == Source::Openrc {
         let (need, after) = openrc_depend(&text);
         spec.needs = need;
@@ -1692,6 +1796,26 @@ mod tests {
     }
 
     #[test]
+    fn on_calendar_to_cron() {
+        let c = |v: &str| map_on_calendar(v);
+        // Debian trixie's apt-daily.timer and e2scrub_all.timer.
+        assert_eq!(c("*-*-* 6,18:00").as_deref(), Some("0 6,18 * * *"));
+        assert_eq!(c("Sun *-*-* 03:10:00").as_deref(), Some("10 3 * * 0"));
+        assert_eq!(c("*-*-* 06:00").as_deref(), Some("0 6 * * *"));
+        assert_eq!(c("daily").as_deref(), Some("@daily"));
+        assert_eq!(c("Mon..Fri 08..17:0/15").as_deref(), Some("0/15 8-17 * * 1,2,3,4,5"));
+        assert_eq!(c("Fri..Sun,Wed *-*-01 00:00:00 UTC").as_deref(), Some("0 0 1 * 5,6,0,3"));
+        assert_eq!(c("*-12-25").as_deref(), Some("0 0 25 12 *"));
+        assert_eq!(c("Saturday").as_deref(), Some("0 0 * * 6"));
+        for v in ["*-*-* 00:00:30", "2027-*-* 00:00", "*-*~01", "Sun..Mon", "*-*-* 25:00", "Europe/Berlin", "", "Mo"] {
+            assert_eq!(c(v), None, "{v}");
+        }
+        for v in ["0/15 8-17 * * 1,2,3,4,5", "0 0 1 * 5,6,0,3", "10 3 * * 0"] {
+            assert!(crate::time::CronSpec::parse(v).is_ok(), "{v}");
+        }
+    }
+
+    #[test]
     fn exec_lines_like_systemd() {
         let l = split_exec("-/usr/bin/foo --a=\"b c\" 'd e' f\\ g");
         assert!(l.ignore_failure);
@@ -1845,7 +1969,7 @@ mod tests {
         assert!(file(&files, "10-devices.gran").contains("[\"/sbin/mdev\", \"-s\"]"));
         assert!(file(&files, "graninit.conf").contains("program = \"/sbin/getty\""));
         let crond = file(&files, "50-crond.gran");
-        assert!(crond.contains("exec = [\"/etc/init.d/crond\", \"start\"]") && crond.contains("exec_stop = [\"/etc/init.d/crond\", \"stop\"]"), "{crond}");
+        assert!(crond.contains("exec = [\"/etc/init.d/crond\", \"--nodeps\", \"start\"]") && crond.contains("exec_stop = [\"/etc/init.d/crond\", \"--nodeps\", \"stop\"]"), "{crond}");
         assert!(crond.contains("needs = [\"fstab\", \"openrc-compat\"]") && crond.contains("\"networking\""), "{crond}");
         assert!(!files.iter().any(|(n, _)| n == "50-hostname.gran"), "graninit sets the hostname itself");
         let early = file(&files, "00-early.gran");
