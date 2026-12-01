@@ -295,7 +295,7 @@ fn is_glob(s: &str) -> bool {
 }
 
 /// `fnmatch` for one path component, with `*` and `?`.
-fn glob_match(pat: &[u8], name: &[u8]) -> bool {
+pub(crate) fn glob_match(pat: &[u8], name: &[u8]) -> bool {
     match pat.split_first() {
         None => name.is_empty(),
         Some((b'*', rest)) => (0..=name.len()).any(|i| glob_match(rest, &name[i..])),
@@ -499,17 +499,33 @@ pub fn parse_fstab_line(line: &str) -> Option<FstabEntry> {
     Some(FstabEntry { spec, target, fstype, opts, passno })
 }
 
+/// A file-system or partition label as udev spells it in `/dev/disk/by-label`
+/// and `by-partlabel` (util-linux's `blkid_encode_string`): letters, digits
+/// and `#+-.:=@_` stay, so do bytes of a multi-byte character, anything else
+/// (a space, a `/`) becomes `\xHH`.
+pub fn udev_escape(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() || "#+-.:=@_".contains(c) || !c.is_ascii() {
+            out.push(c);
+        } else {
+            out.push_str(&format!("\\x{:02x}", c as u32));
+        }
+    }
+    out
+}
+
 /// Resolves `UUID=...`, `LABEL=...`, `PARTUUID=...`, `PARTLABEL=...` to their
 /// `/dev/disk/by-*` symlink path.
 pub fn resolve_mount_spec(spec: &str) -> String {
     if let Some(v) = spec.strip_prefix("UUID=") {
         format!("/dev/disk/by-uuid/{}", v.trim_matches('"'))
     } else if let Some(v) = spec.strip_prefix("LABEL=") {
-        format!("/dev/disk/by-label/{}", v.trim_matches('"'))
+        format!("/dev/disk/by-label/{}", udev_escape(v.trim_matches('"')))
     } else if let Some(v) = spec.strip_prefix("PARTUUID=") {
         format!("/dev/disk/by-partuuid/{}", v.trim_matches('"'))
     } else if let Some(v) = spec.strip_prefix("PARTLABEL=") {
-        format!("/dev/disk/by-partlabel/{}", v.trim_matches('"'))
+        format!("/dev/disk/by-partlabel/{}", udev_escape(v.trim_matches('"')))
     } else {
         spec.to_string()
     }
@@ -645,7 +661,7 @@ pub fn plan_fstab(text: &str) -> FstabPlan {
     plan
 }
 
-fn is_mounted_dir(target: &[u8]) -> bool {
+pub(crate) fn is_mounted_dir(target: &[u8]) -> bool {
     let Ok(st) = sys::stat(target) else { return false };
     let parent = match target.iter().rposition(|&b| b == b'/') {
         Some(0) | None => b"/" as &[u8],
@@ -768,7 +784,7 @@ pub fn run_parallel_within<T: 'static>(jobs: &[T], op: ParallelOp<T>, timeout_ns
     results
 }
 
-fn mount_job(job: &MountJob) -> Res<()> {
+pub(crate) fn mount_job(job: &MountJob) -> Res<()> {
     let fs = if job.flags & sys::MS_BIND != 0 { None } else { Some(job.fstype.as_bytes()) };
     let data = if job.data.is_empty() { None } else { Some(job.data.as_bytes()) };
     match sys::mount(Some(job.spec.as_bytes()), job.target.as_bytes(), fs, job.flags, data) {
@@ -811,7 +827,7 @@ pub fn fsck_outcome(wait_status: i32) -> FsckOutcome {
 /// outcome per device. PID 1 does wait here: a filesystem must not be
 /// mounted before its check is over. Callers only get here for entries with
 /// a non-zero pass that are not mounted yet.
-fn run_fsck(fsck: &str, devices: &[&str], io: FsckIo) -> Vec<FsckOutcome> {
+pub(crate) fn run_fsck(fsck: &str, devices: &[&str], io: FsckIo) -> Vec<FsckOutcome> {
     let env = [("PATH".to_string(), crate::manager::DEFAULT_PATH.to_string())];
     let fds = [(io.stdin, 0), (io.out, 1), (io.out, 2)];
     let mut pids = Vec::with_capacity(devices.len());
@@ -837,17 +853,42 @@ fn run_fsck(fsck: &str, devices: &[&str], io: FsckIo) -> Vec<FsckOutcome> {
 /// the usual setting for btrfs, XFS, ZFS, GRANFS and other filesystems that
 /// do not use an offline check — cost nothing beyond the mount.
 pub fn mount_fstab(path: &[u8], io: FsckIo) -> Res<(usize, Vec<String>)> {
+    mount_fstab_scoped(path, io, Scope::All, None)
+}
+
+/// Which part of `/etc/fstab` [`mount_fstab_scoped`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything: `/`, the other filesystems, swap.
+    All,
+    /// The `/` entry only: what has to happen before the device manager runs
+    /// (`builtin = "fstab-root"`).
+    RootOnly,
+    /// Everything but `/` (`graninit mount-local`, once devices exist).
+    LocalOnly,
+}
+
+/// Lets the caller point the planned jobs and swap areas at devices before
+/// anything is checked or mounted (waiting for udev, reading superblocks).
+pub type Resolver<'a> = &'a dyn Fn(&mut [MountJob], &mut [(String, bool)]);
+
+pub fn mount_fstab_scoped(path: &[u8], io: FsckIo, scope: Scope, resolve: Option<Resolver>) -> Res<(usize, Vec<String>)> {
     let text = match sys::read_file(path, 1 << 20) {
         Ok(t) => t,
         Err(sys::Errno::NOENT) => {
             // Even without /etc/fstab, ensure root is writable.
-            let _ = sys::mount(None, b"/", None, sys::MS_REMOUNT, None);
+            if scope != Scope::LocalOnly {
+                let _ = sys::mount(None, b"/", None, sys::MS_REMOUNT, None);
+            }
             return Ok((0, Vec::new()));
         }
         Err(e) => return Err(e),
     };
     let s = core::str::from_utf8(&text).map_err(|_| Errno::INVAL)?;
-    let plan = plan_fstab(s);
+    let mut plan = plan_fstab(s);
+    // Opaque to the optimizer: `graninit mount-local` passes a closure that
+    // lives in the client-only segment, which PID 1's copy must never call.
+    let resolve = core::hint::black_box(resolve);
     let mut mounted = 0usize;
     let mut errors = Vec::new();
     let mut fsck_path: Option<Option<String>> = None;
@@ -865,7 +906,9 @@ pub fn mount_fstab(path: &[u8], io: FsckIo) -> Res<(usize, Vec<String>)> {
 
     // `/` first: everything else is mounted below it.
     let mut root_ok = true;
-    if let Some(root) = &plan.root {
+    if scope == Scope::LocalOnly {
+        // Not ours: `fstab-root` did it.
+    } else if let Some(root) = &plan.root {
         let read_only = sys::fs_flags(b"/").map_or(false, |f| f & sys::ST_RDONLY != 0);
         if root.wants_fsck() && read_only {
             if let Some(fsck) = find_fsck(&mut errors) {
@@ -897,6 +940,12 @@ pub fn mount_fstab(path: &[u8], io: FsckIo) -> Res<(usize, Vec<String>)> {
         }
     } else {
         let _ = sys::mount(None, b"/", None, sys::MS_REMOUNT, None);
+    }
+    if scope == Scope::RootOnly {
+        return Ok((mounted, errors));
+    }
+    if let Some(r) = resolve {
+        r(&mut plan.mounts, &mut plan.swaps);
     }
 
     // What is already mounted (by the initramfs, or a previous run) is left
@@ -1111,6 +1160,17 @@ pub fn helper_argv(builtin: &crate::config::Builtin, program: &str, root: &str) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn udev_escapes_labels_like_blkid() {
+        assert_eq!(udev_escape("plain-1.2_x"), "plain-1.2_x");
+        assert_eq!(udev_escape("My Data"), "My\\x20Data");
+        assert_eq!(udev_escape("a/b"), "a\\x2fb");
+        assert_eq!(udev_escape("Büro"), "Büro");
+        assert_eq!(resolve_mount_spec("LABEL=\"My Data\""), "/dev/disk/by-label/My\\x20Data");
+        assert_eq!(resolve_mount_spec("PARTLABEL=a b"), "/dev/disk/by-partlabel/a\\x20b");
+        assert_eq!(resolve_mount_spec("UUID=1234-ABCD"), "/dev/disk/by-uuid/1234-ABCD");
+    }
+
     use super::*;
 
     #[test]

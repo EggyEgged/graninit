@@ -1,0 +1,19 @@
+# The rest of /etc/fstab, then tmpfiles.d(5). `graninit import` writes this
+# file with the path of graninit filled in.
+
+[fstab]
+# Mounts the local file systems other than / (levels in parallel, fsck first
+# where the pass field says so) and enables swap. UUID=, LABEL=, PARTUUID= and
+# PARTLABEL= devices are waited for in /dev/disk/by-* (up to 5 s), then looked
+# for by reading the disks: it also works with BusyBox mdev.
+type = "oneshot"
+exec = ["/usr/sbin/graninit", "mount-local"]
+after = ["udev-trigger"]
+rescue = true
+
+[tmpfiles]
+# {/etc,/run,/usr/local/lib,/usr/lib,/lib}/tmpfiles.d/*.conf
+type = "oneshot"
+exec = ["/usr/sbin/graninit", "tmpfiles", "--create", "--remove", "--boot"]
+after = ["fstab"]
+rescue = true

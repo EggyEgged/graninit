@@ -487,6 +487,11 @@ impl Manager {
         }
         self.inbuf = buf;
         if eof {
+            // What the service wrote without a final newline is its last line:
+            // it must not stay in the slot to be glued to the next run's first.
+            if self.units[idx as usize].partial_len > 0 {
+                self.log_output(idx, b"\n");
+            }
             // The last writer is gone. Always retire the descriptor here: a
             // pipe left registered at end-of-file would wake PID 1 forever.
             if self.units[idx as usize].out_fd == Some(fd) {
@@ -555,6 +560,8 @@ impl Manager {
         }
         if sys::write_all(fd, out.as_bytes()).is_err() {
             self.stats.log_write_errors += 1;
+        } else {
+            self.log_flushed += out.len() as u64;
         }
         out.clear();
     }
@@ -573,7 +580,7 @@ impl Manager {
 
     /// Turns a chunk of service output into timestamped lines. Lines are
     /// assembled in preallocated demand-paged buffers only.
-    fn log_output(&mut self, idx: u32, chunk: &[u8]) {
+    pub(crate) fn log_output(&mut self, idx: u32, chunk: &[u8]) {
         let logged = self.ensure_log(idx);
         let fd = if logged { self.units[idx as usize].log.as_ref().map_or(self.console, |l| l.fd) } else { self.console };
         if !logged {
@@ -581,12 +588,12 @@ impl Manager {
             return;
         }
         let now = time::realtime_ns();
+        let flushed_before = self.log_flushed;
         let slot = self.units[idx as usize].partial_slot as usize;
         let mut plen = self.units[idx as usize].partial_len as usize;
         let mut slab = core::mem::replace(&mut self.partial_slab, MmapBuf::empty());
         let has_slot = slot != u32::MAX as usize && (slot + 1) * PARTIAL_CAP <= slab.len();
         let mut outbuf = core::mem::replace(&mut self.outbuf, MmapRegion::empty());
-        let mut total = 0usize;
         {
             let mut out = Out::new(&mut outbuf);
             let mut rest = chunk;
@@ -597,26 +604,22 @@ impl Manager {
                     b""
                 };
                 self.emit_log(&mut out, now, head, &rest[..p], fd);
-                total += 25 + head.len() + p + 1;
                 plen = 0;
                 rest = &rest[p + 1..];
             }
             if !rest.is_empty() {
                 if !has_slot {
                     self.emit_log(&mut out, now, b"", rest, fd);
-                    total += 25 + rest.len() + 1;
                 } else {
                     let base = slot * PARTIAL_CAP;
                     if plen + rest.len() > PARTIAL_CAP {
                         // Overlong line: emit what we have as its own record.
                         if plen > 0 {
                             self.emit_log(&mut out, now, &slab[base..base + plen], b"", fd);
-                            total += 25 + plen + 1;
                             plen = 0;
                         }
                         if rest.len() > PARTIAL_CAP {
                             self.emit_log(&mut out, now, b"", rest, fd);
-                            total += 25 + rest.len() + 1;
                             rest = b"";
                         }
                     }
@@ -632,34 +635,63 @@ impl Manager {
         self.partial_slab = slab;
         self.units[idx as usize].partial_len = plen as u16;
 
-        // Rotate by size: keep one previous log.
-        let rotate = {
-            let u = &mut self.units[idx as usize];
-            match u.log.as_mut() {
-                Some(log) => {
-                    log.written += total as u64;
-                    log.written > self.cfg.log_max_bytes && u.log_rotated.is_some()
-                }
-                None => false,
+        // Rotate by size: keep `log_keep` previous logs (`.1` newest).
+        let written = self.log_flushed - flushed_before;
+        let (max, keep) = {
+            let u = &self.units[idx as usize];
+            (u.cfg.log_max_bytes(self.cfg.log_max_bytes), u.cfg.log_keep(self.cfg.log_keep))
+        };
+        let rotate = match self.units[idx as usize].log.as_mut() {
+            Some(log) => {
+                log.written += written;
+                log.written > max
             }
+            None => false,
         };
         if rotate {
-            let mut a = [0u8; 1024];
-            let mut b = [0u8; 1024];
-            let (la, lb) = {
-                let u = &self.units[idx as usize];
-                let p = u.log_path.as_deref().unwrap_or(b"");
-                let r = u.log_rotated.as_deref().unwrap_or(b"");
-                let (la, lb) = (p.len().min(a.len()), r.len().min(b.len()));
-                a[..la].copy_from_slice(&p[..la]);
-                b[..lb].copy_from_slice(&r[..lb]);
-                (la, lb)
+            let mut path = [0u8; 1024];
+            let n = {
+                let p = self.units[idx as usize].log_path.as_deref().unwrap_or(b"");
+                let n = p.len().min(path.len());
+                path[..n].copy_from_slice(&p[..n]);
+                n
             };
+            // The file is closed first: every line already written is in it,
+            // and the next one reopens a fresh `<name>.log`.
             if let Some(log) = self.units[idx as usize].log.take() {
                 sys::close_quiet(log.fd);
-                let _ = sys::rename(&a[..la], &b[..lb]);
+                rotate_files(&path[..n], keep);
             }
         }
+    }
+}
+
+/// Shifts `base.N-1` to `base.N` ... `base` to `base.1`, dropping the oldest;
+/// with `keep == 0` the log is simply removed. A missing file in the chain is
+/// skipped. Allocation-free: the names are built on the stack.
+pub(crate) fn rotate_files(base: &[u8], keep: u8) {
+    let mut a = [0u8; 1100];
+    let mut b = [0u8; 1100];
+    if base.len() > 1024 {
+        return;
+    }
+    if keep == 0 {
+        let _ = sys::unlink(base);
+        return;
+    }
+    let name = |buf: &mut [u8; 1100], n: u8| -> usize {
+        let mut out = Out::new(buf);
+        out.push_bytes(base);
+        if n > 0 {
+            out.byte(b'.');
+            out.uint(n as u64);
+        }
+        out.len()
+    };
+    for n in (0..keep).rev() {
+        let la = name(&mut a, n);
+        let lb = name(&mut b, n + 1);
+        let _ = sys::rename(&a[..la], &b[..lb]);
     }
 }
 

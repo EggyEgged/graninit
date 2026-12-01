@@ -192,7 +192,8 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
         for d in list {
             if d != &spec.name && known(d) {
                 push_unique(&mut kept, d);
-            } else if d != &spec.name {
+            } else if d != &spec.name && d != "tmpfiles" {
+                // (`tmpfiles` is an implicit ordering, only there if the unit is.)
                 push_unique(dropped, d);
             }
         }
@@ -459,7 +460,8 @@ pub const NETWORK_ONLINE: &str = "network-online";
 pub fn map_systemd_dep(dep: &str) -> Result<String, String> {
     let core = |n: &str| Ok(n.to_string());
     match dep {
-        "local-fs.target" | "local-fs-pre.target" | "sysinit.target" | "basic.target" | "swap.target" | "systemd-remount-fs.service" => core("fstab"),
+        "local-fs.target" | "local-fs-pre.target" | "swap.target" | "systemd-remount-fs.service" => core("fstab"),
+        "sysinit.target" | "basic.target" | "systemd-tmpfiles-setup.service" | "systemd-tmpfiles-setup-dev.service" => core("tmpfiles"),
         "dbus.service" | "dbus.socket" | "dbus-broker.service" | "messagebus.service" => core("dbus"),
         "systemd-udevd.service" | "systemd-udevd-control.socket" | "systemd-udevd-kernel.socket" => core("udevd"),
         "systemd-udev-trigger.service" | "systemd-udev-settle.service" => core("udev-trigger"),
@@ -963,6 +965,7 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
 
     if default_deps {
         push_unique(&mut spec.after, "fstab");
+        push_unique(&mut spec.after, "tmpfiles");
     }
 
     // The command: one program, or a shell line when systemd would have run
@@ -1216,6 +1219,7 @@ fn import_runit(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
             spec.comments.push("NOTE: its log service is not needed: graninit logs the output itself".into());
         }
         push_unique(&mut spec.after, "fstab");
+        push_unique(&mut spec.after, "tmpfiles");
         push_unique(&mut spec.after, "hostname");
         push_unique(&mut spec.after, "udev-trigger");
         specs.push(spec);
@@ -1227,10 +1231,10 @@ fn import_runit(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
 
 /// What graninit does itself (or must not run twice).
 fn rc_skipped(name: &str) -> bool {
-    const NAMES: [&str; 36] = [
+    const NAMES: [&str; 38] = [
         "hostname", "modules", "sysctl", "localmount", "fsck", "root", "swap", "procfs", "sysfs", "devfs", "dmesg", "mdev", "udev", "udev-trigger",
         "udev-settle", "udev-postmount", "hwdrivers", "loopback", "keymaps", "consolefont", "termencoding", "save-keymaps", "save-termencoding",
-        "mtab", "killprocs", "savecache", "mount-ro", "dbus", "cgroups", "sendsigs", "umountfs", "umountroot", "halt", "reboot", "checkroot", "mountall",
+        "tmpfiles.setup", "tmpfiles.dev", "mtab", "killprocs", "savecache", "mount-ro", "dbus", "cgroups", "sendsigs", "umountfs", "umountroot", "halt", "reboot", "checkroot", "mountall",
     ];
     NAMES.contains(&name) || name.starts_with("agetty") || name.starts_with("getty") || name.starts_with("udev") || name.starts_with("mountall") || name.starts_with("checkfs")
         || matches!(name, "kmod" | "procps" | "hostname.sh" | "keyboard-setup" | "keyboard-setup.sh" | "console-setup" | "console-setup.sh" | "bootlogs" | "rmnologin" | "stop-bootlogd" | "single" | "umountnfs.sh" | "checkroot.sh" | "mountkernfs.sh" | "mountdevsubfs.sh" | "elogind")
@@ -1326,6 +1330,7 @@ fn init_script_spec(name: &str, script_path: &str, root: &str, kind: Source) -> 
         spec.after = lsb_depends(&text);
     }
     push_unique(&mut spec.after, "fstab");
+    push_unique(&mut spec.after, "tmpfiles");
     push_unique(&mut spec.after, "hostname");
     push_unique(&mut spec.after, "udev-trigger");
     spec
@@ -1414,13 +1419,19 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
         s
     };
     let mut early = Vec::new();
-    let mut fstab = builtin("fstab", "fstab");
-    fstab.comments.push("early boot: done by PID 1 itself, no processes".into());
+    // `/` is done by PID 1 before the device manager; the other file systems
+    // (whose `UUID=`/`LABEL=` devices need it) by `graninit mount-local`
+    // afterwards, as the unit `fstab`, which everything else orders after.
+    // Without a `graninit` to run, PID 1 does it all at once, as before.
+    let graninit = paths::find(root, &["graninit"]);
+    let root_fs = if graninit.is_some() { "fstab-root" } else { "fstab" };
+    let mut fstab = builtin(root_fs, root_fs);
+    fstab.comments.push(if graninit.is_some() { "early boot: / only, done by PID 1 itself, no processes" } else { "early boot: done by PID 1 itself, no processes" }.into());
     fstab.extras.push("rescue = true".into());
     early.push(fstab);
     for (name, kind) in [("hostname", "hostname"), ("sysctl", "sysctl")] {
         let mut s = builtin(name, kind);
-        s.after.push("fstab".into());
+        s.after.push(root_fs.into());
         s.extras.push("rescue = true".into());
         early.push(s);
     }
@@ -1444,7 +1455,7 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
             }
         }
         if after_fstab {
-            s.after.push("fstab".into());
+            s.after.push(root_fs.into());
         }
         s.extras.push("rescue = true".into());
         early.push(s);
@@ -1456,7 +1467,7 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
             let mut d = Spec { name: "udevd".into(), ..Spec::default() };
             d.comments.push("device manager".into());
             d.exec = vec![daemon];
-            d.after.push("fstab".into());
+            d.after.push(root_fs.into());
             d.extras.push("oom_score_adj = -1000".into());
             d.extras.push("rescue = true".into());
             devices.push(d);
@@ -1477,7 +1488,7 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
             let mut c = Spec { name: "udev-trigger".into(), oneshot: true, ..Spec::default() };
             c.comments.push("BusyBox mdev: populate /dev (named udev-trigger so dependents need not care)".into());
             c.exec = vec![path.clone(), "-s".into()];
-            c.after.push("fstab".into());
+            c.after.push(root_fs.into());
             c.extras.push("rescue = true".into());
             devices.push(c);
             let mut d = Spec { name: "mdev".into(), ..Spec::default() };
@@ -1511,7 +1522,7 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
             }
         }
         d.create_dirs.push("/run/dbus".into());
-        for a in ["fstab", "hostname", "udev-trigger"] {
+        for a in ["fstab", "tmpfiles", "hostname", "udev-trigger"] {
             d.after.push(a.into());
         }
         d.extras.push("ready = \"notify\"".into());
@@ -1526,7 +1537,23 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
             system.push(e);
         }
     }
-    vec![("00-early.gran", early), ("10-devices.gran", devices), ("20-system.gran", system)]
+    // The rest of /etc/fstab, once devices exist, then tmpfiles.d(5).
+    let mut mounts = Vec::new();
+    if let Some(g) = graninit {
+        let mut f = Spec { name: "fstab".into(), oneshot: true, ..Spec::default() };
+        f.comments.push("the other local file systems and swap: UUID=/LABEL= devices exist now (udev links, or read from the disks)".into());
+        f.exec = vec![g.clone(), "mount-local".into()];
+        f.after.push(if devices.iter().any(|d| d.name == "udev-trigger") { "udev-trigger" } else { root_fs }.into());
+        f.extras.push("rescue = true".into());
+        mounts.push(f);
+        let mut t = Spec { name: "tmpfiles".into(), oneshot: true, ..Spec::default() };
+        t.comments.push("tmpfiles.d(5): the directories, files and links packages expect".into());
+        t.exec = vec![g, "tmpfiles".into(), "--create".into(), "--remove".into(), "--boot".into()];
+        t.after.push("fstab".into());
+        t.extras.push("rescue = true".into());
+        mounts.push(t);
+    }
+    vec![("00-early.gran", early), ("10-devices.gran", devices), ("15-mounts.gran", mounts), ("20-system.gran", system)]
 }
 
 /// `network-online`, written when an imported unit orders itself after

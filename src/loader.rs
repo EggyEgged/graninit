@@ -15,6 +15,95 @@ pub struct Loaded {
     pub cyclic: Vec<u32>,
 }
 
+/// Where `graninit enable/disable/mask/edit` keep their changes: drop-ins in
+/// `<unit>.d/*.conf` and masks as `<unit>.mask`. Nothing in the unit files is
+/// ever modified.
+pub const OVERRIDES_DIR: &str = "/etc/graninit/overrides.d";
+
+/// Settings of a load that do not live in the unit files.
+#[derive(Default)]
+pub struct LoadOpts<'a> {
+    /// Directory of drop-ins and `.mask` files, if any.
+    pub overrides: Option<&'a str>,
+    /// Units masked from the kernel command line (`graninit.mask=`).
+    pub masks: &'a [String],
+}
+
+/// Drop-in directories and masks found next to the unit files and in the
+/// overrides directory, in precedence order (lowest first).
+#[derive(Default)]
+pub struct Layers {
+    /// (unit, directory) for every `<unit>.d`.
+    dropins: Vec<(String, String)>,
+    masked: Vec<String>,
+}
+
+/// Looks for `*.d` directories (and `*.mask` entries) in `dir`, once per
+/// directory: a boot without drop-ins costs no further system call per unit.
+fn scan_layer(dir: &str, layers: &mut Layers, masks: bool) {
+    let Ok(entries) = sys::read_dir(dir.as_bytes()) else { return };
+    let mut found: Vec<(String, String)> = Vec::new();
+    for ent in entries {
+        if let Some(unit) = ent.name.strip_suffix(".d") {
+            if matches!(ent.dtype, sys::DT_DIR | sys::DT_LNK | sys::DT_UNKNOWN) {
+                found.push((unit.to_string(), format!("{}/{}", dir.trim_end_matches('/'), ent.name)));
+            }
+        } else if masks {
+            if let Some(unit) = ent.name.strip_suffix(".mask") {
+                layers.masked.push(unit.to_string());
+            }
+        }
+    }
+    found.sort();
+    layers.dropins.extend(found);
+}
+
+pub fn scan_layers(dirs: &[String], opts: &LoadOpts) -> Layers {
+    let mut layers = Layers::default();
+    for d in dirs {
+        scan_layer(d, &mut layers, false);
+    }
+    if let Some(o) = opts.overrides {
+        scan_layer(o, &mut layers, true);
+    }
+    for m in opts.masks {
+        layers.masked.push(m.clone());
+    }
+    layers
+}
+
+/// Applies every drop-in of `name` to `table`, in precedence order, then
+/// files by name within a directory.
+fn apply_dropins(name: &str, table: &mut config::Table, layers: &Layers, errors: &mut Vec<String>) {
+    for (_, dir) in layers.dropins.iter().filter(|(u, _)| u == name) {
+        let Ok(entries) = sys::read_dir(dir.as_bytes()) else { continue };
+        let mut files: Vec<String> = entries.into_iter().map(|e| e.name).filter(|n| n.ends_with(".conf") && !n.starts_with('.')).collect();
+        files.sort();
+        for f in files {
+            let path = format!("{dir}/{f}");
+            let bytes = match sys::read_file(path.as_bytes(), 1 << 20) {
+                Ok(b) => b,
+                Err(e) => {
+                    errors.push(format!("{path}: cannot read: {e}"));
+                    continue;
+                }
+            };
+            match config::parse(&bytes) {
+                Err(e) => errors.push(format!("{path}:{e}")),
+                // `[name]` or bare `key = value` lines.
+                Ok(mut overlay) => match overlay.take(name) {
+                    Some(config::Value::Table(t)) => table.merge_overlay(t),
+                    Some(other) => {
+                        overlay.entries.push((name.to_string(), other));
+                        table.merge_overlay(overlay);
+                    }
+                    None => table.merge_overlay(overlay),
+                },
+            }
+        }
+    }
+}
+
 /// Reads `*.gran` files from `dirs` (sorted by name) and returns their tables.
 pub fn read_unit_files(dirs: &[String], errors: &mut Vec<String>) -> Vec<(String, config::Table)> {
     let mut files = Vec::new();
@@ -123,16 +212,30 @@ impl NameIndex {
 /// Turns parsed tables into validated units. Invalid units are reported and
 /// dropped; the rest of the configuration still boots.
 pub fn build_units(files: Vec<(String, config::Table)>, errors: &mut Vec<String>) -> Vec<UnitCfg> {
+    build_units_with(files, &Layers::default(), errors)
+}
+
+pub fn build_units_with(files: Vec<(String, config::Table)>, layers: &Layers, errors: &mut Vec<String>) -> Vec<UnitCfg> {
     let cap: usize = files.iter().map(|(_, t)| t.entries.len()).sum();
     let mut units: Vec<UnitCfg> = Vec::with_capacity(cap);
     let mut seen = NameIndex::with_capacity(cap);
     for (file, root) in files {
         for (name, value) in root.entries {
-            let config::Value::Table(table) = value else {
+            let config::Value::Table(mut table) = value else {
                 errors.push(format!("{file}: top-level keys are not allowed in unit files"));
                 continue;
             };
-            match UnitCfg::from_table(&name, table, &file) {
+            let built = if layers.masked.iter().any(|m| *m == name) {
+                // Kept, so that what needs it fails with a reason; never started.
+                let mut u = UnitCfg::new(&name, &file);
+                u.masked = true;
+                u.boot = false;
+                Ok(u)
+            } else {
+                apply_dropins(&name, &mut table, layers, errors);
+                UnitCfg::from_table(&name, table, &file)
+            };
+            match built {
                 Ok(unit) => {
                     let idx = units.len();
                     units.push(unit);
@@ -252,8 +355,14 @@ pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>
 /// Everything a boot needs, read from disk. Never fails as a whole: problems
 /// are reported through `errors` and the valid units are still returned.
 pub fn load(dirs: &[String], errors: &mut Vec<String>) -> Loaded {
+    load_with(dirs, &LoadOpts::default(), errors)
+}
+
+/// [`load`] with drop-ins, masks and command-line masks.
+pub fn load_with(dirs: &[String], opts: &LoadOpts, errors: &mut Vec<String>) -> Loaded {
     let files = read_unit_files(dirs, errors);
-    let mut units = build_units(files, errors);
+    let layers = scan_layers(dirs, opts);
+    let mut units = build_units_with(files, &layers, errors);
     link_before(&mut units);
     let (mut order, cyclic) = order(&units, errors);
     order.extend(cyclic.iter().copied());
@@ -334,6 +443,58 @@ pub fn kind_char(kind: Kind) -> char {
 
 #[cfg(test)]
 mod tests {
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("graninit-loader-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn drop_ins_and_masks_layer_over_the_unit_file() {
+        let root = scratch("layers");
+        let svc = root.join("services.d");
+        let ov = root.join("overrides.d");
+        std::fs::create_dir_all(svc.join("web.d")).unwrap();
+        std::fs::create_dir_all(ov.join("web.d")).unwrap();
+        std::fs::write(svc.join("10-web.gran"), "[web]\nexec = [\"/bin/web\"]\nrestart = \"always\"\nneeds = [\"db\"]\nenv = { A = \"1\" }\n[db]\nexec = [\"/bin/db\"]\n[off]\nexec = [\"/bin/off\"]\n[cli]\nexec = [\"/bin/cli\"]\n").unwrap();
+        // Next to the unit: bare keys; files apply by name; non-.conf files are ignored.
+        std::fs::write(svc.join("web.d/20-b.conf"), "restart = \"never\"\nenv = { B = \"2\" }\n").unwrap();
+        std::fs::write(svc.join("web.d/10-a.conf"), "[web]\nrestart = \"on-failure\"\nnice = 3\n").unwrap();
+        std::fs::write(svc.join("web.d/30-ignored.txt"), "restart = \"always\"\n").unwrap();
+        // The overrides directory wins over it and can clear lists.
+        std::fs::write(ov.join("web.d/10-admin.conf"), "needs = []\n").unwrap();
+        std::os::unix::fs::symlink("/dev/null", ov.join("off.mask")).unwrap();
+        let masks = vec!["cli".to_string()];
+        let opts = LoadOpts { overrides: Some(ov.to_str().unwrap()), masks: &masks };
+        let mut errors = Vec::new();
+        let loaded = load_with(&[svc.to_str().unwrap().to_string()], &opts, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let get = |n: &str| loaded.units.iter().find(|u| u.name == n).unwrap();
+        let web = get("web");
+        assert_eq!((web.restart, web.nice), (crate::config::Restart::Never, Some(3)), "the later file wins, the earlier one still applies");
+        assert!(web.needs.is_empty(), "overrides.d cleared needs");
+        assert_eq!(web.env, vec![("A".to_string(), "1".to_string()), ("B".to_string(), "2".to_string())]);
+        assert!(get("off").masked && get("cli").masked, "a mask file and graninit.mask= both mask");
+        assert!(!get("db").masked && !get("web").masked);
+
+        // A broken drop-in is reported and the unit stays as it was.
+        std::fs::write(svc.join("web.d/40-broken.conf"), "restart = \n").unwrap();
+        let mut errors = Vec::new();
+        let loaded = load_with(&[svc.to_str().unwrap().to_string()], &opts, &mut errors);
+        assert!(errors.iter().any(|e| e.contains("40-broken.conf")), "{errors:?}");
+        assert!(loaded.units.iter().any(|u| u.name == "web"));
+        // Without the options the drop-ins next to the unit still apply, but
+        // neither overrides.d nor the masks do.
+        let mut errors = Vec::new();
+        let plain = load(&[svc.to_str().unwrap().to_string()], &mut errors);
+        let web = plain.units.iter().find(|u| u.name == "web").unwrap();
+        assert_eq!(web.restart, crate::config::Restart::Never);
+        assert_eq!(web.needs, vec!["db".to_string()]);
+        assert!(plain.units.iter().all(|u| !u.masked));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     fn unit(name: &str, needs: &[&str], after: &[&str], before: &[&str]) -> UnitCfg {

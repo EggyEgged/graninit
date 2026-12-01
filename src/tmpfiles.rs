@@ -1,0 +1,1452 @@
+//! `graninit tmpfiles`: tmpfiles.d(5) without systemd.
+//!
+//! Distributions ship `/usr/lib/tmpfiles.d/*.conf` for the directories,
+//! files, symlinks and permissions their packages expect at boot (`/run/lock`,
+//! `/var/tmp`, `/var/log/journal`, ...). `graninit import` writes a oneshot
+//! that runs `graninit tmpfiles --create --remove --boot` early.
+//!
+//! Supported types: `d D q Q e f p L w z Z r R`, the modifiers `+ ! - = ^ ~ $ ?`, the
+//! specifiers `%t %T %V %S %C %L %u %U %g %G %h %H %m %b %v %%`, globs (`*`
+//! and `?`) in `w z Z r R` paths. Ages are read and ignored (nothing is
+//! cleaned by age). Types that need more than a file-system call (`C`, `c`,
+//! `b`, `a`, `h`, `t`...) are counted and skipped.
+//!
+//! Everything that touches the file system goes through descriptors, one
+//! path component at a time, never through a symlink the leaf or an
+//! intermediate component could have been swapped for by someone else: the
+//! only symlinks followed are those owned by root (`/var/run` -> `../run`,
+//! `/bin` -> `usr/bin`), which nobody else can create. Recursion is bounded
+//! in depth and never crosses into another file system.
+//!
+//! PID 1 never runs it: link/cold.ld keeps this module in the client-only
+//! segment.
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::sys::{self, Errno, RawFd, Res};
+
+/// Help text, kept with this module's code rather than in PID 1's `.rodata`.
+#[link_section = ".graninit.cold"]
+static USAGE_BYTES: [u8; USAGE.len()] = crate::fmt::const_bytes(USAGE);
+
+const USAGE: &str = "\
+usage: graninit tmpfiles [--create] [--remove] [--boot] [--root DIR]
+                         [--prefix PATH]... [FILE...]
+
+Applies tmpfiles.d(5) configuration: {/etc,/run,/usr/local/lib,/usr/lib,/lib}/
+tmpfiles.d/*.conf (a file name in an earlier directory hides the same name in
+a later one), or the FILEs given.
+  --create    create and adjust what d D q Q e f p L w z Z lines describe
+  --remove    remove what r R lines name and the contents of D directories
+  --boot      also apply lines whose type has the '!' modifier
+  --root DIR  work below DIR instead of /
+  --prefix P  only lines whose path is P or below it (repeatable)
+Ages are ignored. Exits 1 if a line without the '-' modifier failed.
+";
+
+/// Directories searched, highest precedence first.
+const DIRS: [&str; 5] = ["/etc/tmpfiles.d", "/run/tmpfiles.d", "/usr/local/lib/tmpfiles.d", "/usr/lib/tmpfiles.d", "/lib/tmpfiles.d"];
+
+/// Deepest tree `R`, `Z` and `D --remove` descend into.
+const MAX_DEPTH: u32 = 32;
+/// Symlinks followed while resolving one path.
+const MAX_LINKS: u32 = 16;
+
+fn print(fd: RawFd, s: &[u8]) {
+    let _ = sys::write_all(fd, s);
+}
+
+// ------------------------------------------------------------------ parsing
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Item {
+    pub typ: u8,
+    /// `+`: replace what is there (`f+` truncates, `w+` appends, `L+` relinks).
+    pub plus: bool,
+    /// `!`: only at boot.
+    pub boot: bool,
+    /// `-`: failures are not errors.
+    pub quiet: bool,
+    /// `=`: remove what is there if it is of another type.
+    pub replace: bool,
+    /// `^`: the argument names a credential whose content is the data (the line
+    /// is skipped when there is none).
+    pub credential: bool,
+    /// `~`: the argument is base64.
+    pub base64: bool,
+    /// `$`: a user or group that does not exist skips the line.
+    pub soft_ids: bool,
+    /// `?`: for `L`, only if the target exists.
+    pub optional: bool,
+    /// `:` before the user or group: only when the file is created.
+    pub owner_create_only: bool,
+    pub path: String,
+    pub mode: Option<u32>,
+    /// A `:` before the mode: only when the file is created.
+    pub mode_create_only: bool,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub arg: Option<String>,
+    /// `file:line`, for messages.
+    pub src: String,
+}
+
+/// Types this implementation knows what to do with.
+fn supported(t: u8) -> bool {
+    matches!(t, b'd' | b'D' | b'q' | b'Q' | b'e' | b'f' | b'p' | b'L' | b'w' | b'z' | b'Z' | b'r' | b'R')
+}
+
+/// Types that only describe cleaning or attributes: skipped silently.
+fn ignorable(t: u8) -> bool {
+    matches!(t, b'x' | b'X')
+}
+
+/// One whitespace-separated field; `"..."` and `'...'` group, and inside
+/// double quotes the usual C escapes apply. Returns (field, rest).
+fn field(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    let first = s.chars().next()?;
+    if first == '"' || first == '\'' {
+        chars.next();
+        while let Some((i, c)) = chars.next() {
+            if c == first {
+                return Some((out, &s[i + 1..]));
+            }
+            if c == '\\' && first == '"' {
+                match chars.next() {
+                    Some((_, 'n')) => out.push('\n'),
+                    Some((_, 't')) => out.push('\t'),
+                    Some((_, other)) => out.push(other),
+                    None => break,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return None; // unterminated quote
+    }
+    for (i, c) in chars {
+        if c.is_ascii_whitespace() {
+            return Some((out, &s[i..]));
+        }
+        out.push(c);
+    }
+    Some((out, ""))
+}
+
+/// `\n`, `\t`, `\\`, `\xHH`, `\NNN` (octal) as in a C string.
+pub fn c_unescape(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match b[i] {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'\\' => out.push(b'\\'),
+            b'x' if i + 2 < b.len() => {
+                let h = core::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(h, 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'x'),
+                }
+            }
+            c @ b'0'..=b'7' => {
+                let mut v = (c - b'0') as u32;
+                let mut n = 1;
+                while n < 3 && i + 1 < b.len() && (b'0'..=b'7').contains(&b[i + 1]) {
+                    v = v * 8 + (b[i + 1] - b'0') as u32;
+                    i += 1;
+                    n += 1;
+                }
+                out.push(v as u8);
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Decodes standard base64 (padding and whitespace allowed).
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\t' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// What `%x` stands for.
+pub struct Specs {
+    pub hostname: String,
+    pub machine_id: String,
+    pub boot_id: String,
+    pub kernel: String,
+    pub root: String,
+}
+
+impl Specs {
+    fn read(file: &str) -> String {
+        sys::read_file(file.as_bytes(), 256).ok().and_then(|v| String::from_utf8(v).ok()).map(|s| s.trim().to_string()).unwrap_or_default()
+    }
+
+    pub fn load(root: &str) -> Specs {
+        Specs {
+            hostname: Self::read("/proc/sys/kernel/hostname"),
+            machine_id: Self::read(&format!("{root}/etc/machine-id")),
+            boot_id: Self::read("/proc/sys/kernel/random/boot_id"),
+            kernel: Self::read("/proc/sys/kernel/osrelease"),
+            root: root.to_string(),
+        }
+    }
+
+    pub fn expand(&self, s: &str) -> Result<String, String> {
+        if !s.contains('%') {
+            return Ok(s.to_string());
+        }
+        let mut out = String::with_capacity(s.len() + 16);
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            let v: &str = match it.next() {
+                Some('%') => "%",
+                Some('t') => "/run",
+                Some('T') => "/tmp",
+                Some('V') => "/var/tmp",
+                Some('S') => "/var/lib",
+                Some('C') => "/var/cache",
+                Some('L') => "/var/log",
+                Some('u') | Some('g') => "root",
+                Some('U') | Some('G') => "0",
+                Some('h') => "/root",
+                Some('H') => &self.hostname,
+                Some('m') => &self.machine_id,
+                Some('b') => &self.boot_id,
+                Some('v') => &self.kernel,
+                Some(other) => return Err(format!("unknown specifier '%{other}'")),
+                None => return Err("a lone '%' at the end".to_string()),
+            };
+            if v.is_empty() {
+                return Err(format!("specifier in '{s}' has no value on this system"));
+            }
+            out.push_str(v);
+        }
+        Ok(out)
+    }
+}
+
+/// Parses one non-comment line. `Ok(None)` for a type that is skipped.
+pub fn parse_line(line: &str, src: &str, specs: &Specs, skipped: &mut Vec<u8>) -> Result<Option<Item>, String> {
+    let (ty, rest) = field(line).ok_or("empty line")?;
+    let mut tb = ty.bytes();
+    let typ = tb.next().ok_or("empty type")?;
+    let mut it = Item { typ, src: src.to_string(), ..Item::default() };
+    for m in tb {
+        match m {
+            b'+' => it.plus = true,
+            b'!' => it.boot = true,
+            b'-' => it.quiet = true,
+            b'=' => it.replace = true,
+            b'^' => it.credential = true,
+            b'~' => it.base64 = true,
+            b'$' => it.soft_ids = true,
+            b'?' => it.optional = true,
+            _ => return Err(format!("unknown modifier '{}' in type '{ty}'", m as char)),
+        }
+    }
+    if ignorable(typ) {
+        return Ok(None);
+    }
+    if !supported(typ) {
+        if !skipped.contains(&typ) {
+            skipped.push(typ);
+        }
+        return Ok(None);
+    }
+    let (path, rest) = field(rest).ok_or("missing path")?;
+    let (mode, rest) = field(rest).unzip();
+    let (user, rest) = match rest.and_then(field) {
+        Some((u, r)) => (Some(u), r),
+        None => (None, ""),
+    };
+    let (group, rest) = match field(rest) {
+        Some((g, r)) => (Some(g), r),
+        None => (None, ""),
+    };
+    let (_age, rest) = match field(rest) {
+        Some((a, r)) => (Some(a), r),
+        None => (None, ""),
+    };
+    let arg = rest.trim();
+    let arg = if (arg.starts_with('"') && arg.ends_with('"') && arg.len() >= 2) || (arg.starts_with('\'') && arg.ends_with('\'') && arg.len() >= 2) { &arg[1..arg.len() - 1] } else { arg };
+
+    it.path = specs.expand(&path)?;
+    if !it.path.starts_with('/') {
+        return Err(format!("path '{}' is not absolute", it.path));
+    }
+    if let Some(real) = crate::config::legacy_run_alias(&it.path) {
+        it.path = real;
+    }
+    if let Some(m) = mode.filter(|m| !m.is_empty() && m != "-") {
+        let digits = match m.strip_prefix(':') {
+            Some(d) => {
+                it.mode_create_only = true;
+                d
+            }
+            None => &m,
+        };
+        let digits = digits.trim_start_matches('~');
+        let v = u32::from_str_radix(digits, 8).map_err(|_| format!("bad mode '{m}'"))?;
+        if v > 0o7777 {
+            return Err(format!("bad mode '{m}'"));
+        }
+        it.mode = Some(v);
+    }
+    // `:name` applies the owner only when the file is created.
+    let owner = |v: Option<String>, create_only: &mut bool| -> Result<Option<String>, String> {
+        match v.filter(|v| v != "-" && !v.is_empty()) {
+            Some(v) => {
+                let name = match v.strip_prefix(':') {
+                    Some(n) => {
+                        *create_only = true;
+                        n.to_string()
+                    }
+                    None => v,
+                };
+                if name.is_empty() {
+                    return Ok(None);
+                }
+                specs.expand(&name).map(Some)
+            }
+            None => Ok(None),
+        }
+    };
+    let mut create_only = false;
+    it.user = owner(user, &mut create_only)?;
+    it.group = owner(group, &mut create_only)?;
+    it.owner_create_only = create_only;
+    if !arg.is_empty() && arg != "-" {
+        it.arg = Some(specs.expand(arg)?);
+    }
+    Ok(Some(it))
+}
+
+/// Parses a file. Lines that fail are reported through `errors`.
+pub fn parse_file(file: &str, text: &str, specs: &Specs, skipped: &mut Vec<u8>, errors: &mut Vec<String>) -> Vec<Item> {
+    let mut items = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
+            continue;
+        }
+        match parse_line(l, &format!("{file}:{}", n + 1), specs, skipped) {
+            Ok(Some(it)) => items.push(it),
+            Ok(None) => {}
+            Err(e) => errors.push(format!("{file}:{}: {e}", n + 1)),
+        }
+    }
+    items
+}
+
+// -------------------------------------------------------------- ownership
+
+/// A numeric id, or the id of `name` in a passwd/group file (`name:x:ID:...`).
+fn lookup_id(root: &str, file: &str, name: &str) -> Option<u32> {
+    if let Ok(n) = name.parse::<u32>() {
+        return Some(n);
+    }
+    let text = sys::read_file(format!("{root}{file}").as_bytes(), 1 << 20).ok()?;
+    let text = core::str::from_utf8(&text).ok()?;
+    text.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == name).then(|| f.nth(1)?.parse().ok()).flatten()
+    })
+}
+
+// ---------------------------------------------------------- the file system
+
+/// Directory descriptors of the path walked so far.
+struct Walk {
+    chain: Vec<RawFd>,
+}
+
+impl Walk {
+    fn cur(&self) -> RawFd {
+        *self.chain.last().unwrap_or(&-1)
+    }
+    fn reset(&mut self) {
+        while self.chain.len() > 1 {
+            if let Some(fd) = self.chain.pop() {
+                sys::close_quiet(fd);
+            }
+        }
+    }
+    fn up(&mut self) {
+        if self.chain.len() > 1 {
+            if let Some(fd) = self.chain.pop() {
+                sys::close_quiet(fd);
+            }
+        }
+    }
+    /// Closes everything but the descriptor of the directory reached.
+    fn finish(mut self) -> RawFd {
+        let cur = self.chain.pop().unwrap_or(-1);
+        for fd in self.chain.drain(..) {
+            sys::close_quiet(fd);
+        }
+        cur
+    }
+}
+
+pub struct Fs {
+    root: RawFd,
+    /// Where `root` is, for passwd/group and messages.
+    pub root_path: String,
+}
+
+// Plain loops rather than iterator adapters: generic code instantiated for
+// this module's closures would be placed with PID 1's (see link/cold.ld).
+
+/// The components of `path` without empty ones and `.`.
+fn split_path(path: &[u8]) -> Vec<&[u8]> {
+    let mut v = Vec::new();
+    let mut start = 0;
+    for i in 0..=path.len() {
+        if i == path.len() || path[i] == b'/' {
+            let c = &path[start..i];
+            if !c.is_empty() && c != b"." {
+                v.push(c);
+            }
+            start = i + 1;
+        }
+    }
+    v
+}
+
+fn has_dotdot(path: &[u8]) -> bool {
+    let mut start = 0;
+    for i in 0..=path.len() {
+        if i == path.len() || path[i] == b'/' {
+            if &path[start..i] == b".." {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    false
+}
+
+/// The components, last first (a stack to pop from).
+fn components(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    for c in split_path(path).into_iter().rev() {
+        v.push(c.to_vec());
+    }
+    v
+}
+
+impl Fs {
+    pub fn open(root: &str) -> Res<Fs> {
+        let p: &[u8] = if root.is_empty() { b"/" } else { root.as_bytes() };
+        let fd = sys::open(p, sys::o::RDONLY | sys::o::DIRECTORY | sys::o::CLOEXEC, 0)?;
+        Ok(Fs { root: fd, root_path: root.trim_end_matches('/').to_string() })
+    }
+
+    fn reopen_root(&self) -> Res<RawFd> {
+        sys::openat(self.root, b".", sys::o::RDONLY | sys::o::DIRECTORY, 0)
+    }
+
+    /// Opens the directory that holds the last component of `path` (creating
+    /// missing ones with `create`) and returns it with that component.
+    /// Components are opened without following symlinks, except those owned
+    /// by root; the last one is followed too if `follow_leaf` and such a link.
+    pub fn open_parent(&self, path: &[u8], create: bool, follow_leaf: bool) -> Res<(RawFd, Vec<u8>)> {
+        if has_dotdot(path) {
+            return Err(Errno::INVAL);
+        }
+        let mut queue = components(path);
+        let mut w = Walk { chain: vec![self.reopen_root()?] };
+        let mut links = 0;
+        loop {
+            let Some(comp) = queue.pop() else {
+                return Ok((w.finish(), b".".to_vec()));
+            };
+            let last = queue.is_empty();
+            if comp == b".." {
+                // Only reachable through a followed symlink.
+                w.up();
+                if last {
+                    return Ok((w.finish(), b".".to_vec()));
+                }
+                continue;
+            }
+            if last && !follow_leaf {
+                return Ok((w.finish(), comp));
+            }
+            let cur = w.cur();
+            let opened = if last {
+                // Is the leaf a root-owned symlink to follow?
+                match sys::fstatat_in(cur, &comp, sys::AT_SYMLINK_NOFOLLOW) {
+                    Ok(st) if st.is_symlink() => Err(Errno::LOOP),
+                    _ => return Ok((w.finish(), comp)),
+                }
+            } else {
+                match sys::open_dir_nofollow(cur, &comp, sys::o::RDONLY) {
+                    Err(Errno::NOENT) if create => match sys::mkdirat(cur, &comp, 0o755) {
+                        Ok(()) | Err(Errno::EXIST) => sys::open_dir_nofollow(cur, &comp, sys::o::RDONLY),
+                        Err(e) => Err(e),
+                    },
+                    r => r,
+                }
+            };
+            match opened {
+                Ok(fd) => w.chain.push(fd),
+                Err(Errno::LOOP) => {
+                    let st = sys::fstatat_in(cur, &comp, sys::AT_SYMLINK_NOFOLLOW)?;
+                    links += 1;
+                    if st.uid != 0 || links > MAX_LINKS {
+                        sys::close_quiet(w.finish());
+                        return Err(Errno::LOOP);
+                    }
+                    let target = match sys::readlinkat(cur, &comp) {
+                        Ok(Some(t)) => t,
+                        _ => {
+                            sys::close_quiet(w.finish());
+                            return Err(Errno::LOOP);
+                        }
+                    };
+                    if target.first() == Some(&b'/') {
+                        // An absolute target starts again at the root.
+                        w.reset();
+                    }
+                    for c in split_path(&target).into_iter().rev() {
+                        queue.push(c.to_vec());
+                    }
+                }
+                Err(e) => {
+                    sys::close_quiet(w.finish());
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Calls `f(parent, name)` for what `path` names: once, or for each match
+    /// if its components contain `*` or `?`.
+    fn each(&self, path: &[u8], create: bool, follow_leaf: bool, f: &mut dyn FnMut(RawFd, &[u8]) -> Res<()>) -> Res<()> {
+        let comps = split_path(path);
+        let mut first = None;
+        for (i, c) in comps.iter().enumerate() {
+            if has_glob(c) {
+                first = Some(i);
+                break;
+            }
+        }
+        let Some(first_glob) = first else {
+            let (dir, leaf) = self.open_parent(path, create, follow_leaf)?;
+            let r = f(dir, &leaf);
+            sys::close_quiet(dir);
+            return r;
+        };
+        // Everything before the first glob is an ordinary path to a directory.
+        let mut prefix = vec![b'/'];
+        for c in &comps[..first_glob] {
+            prefix.extend_from_slice(c);
+            prefix.push(b'/');
+        }
+        let (parent, leaf) = self.open_parent(&prefix, false, true)?;
+        let dir = if leaf == b"." { Ok(parent) } else { sys::open_dir_nofollow(parent, &leaf, sys::o::RDONLY).map(|fd| { sys::close_quiet(parent); fd }) };
+        let dir = dir?;
+        let r = glob_walk(dir, &comps[first_glob..], 0, f);
+        sys::close_quiet(dir);
+        r
+    }
+}
+
+impl Drop for Fs {
+    fn drop(&mut self) {
+        sys::close_quiet(self.root);
+    }
+}
+
+fn has_glob(c: &[u8]) -> bool {
+    for &b in c {
+        if b == b'*' || b == b'?' {
+            return true;
+        }
+    }
+    false
+}
+
+/// Matches the remaining components below `dir`. A directory that cannot be
+/// opened (not a directory, a symlink, gone) is skipped, not an error.
+fn glob_walk(dir: RawFd, comps: &[&[u8]], depth: u32, f: &mut dyn FnMut(RawFd, &[u8]) -> Res<()>) -> Res<()> {
+    let Some((pat, rest)) = comps.split_first() else { return Ok(()) };
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
+    let names = list_dir(dir);
+    let mut result = Ok(());
+    for name in names {
+        if !crate::builtins::glob_match(pat, &name) {
+            continue;
+        }
+        let r = if rest.is_empty() {
+            f(dir, &name)
+        } else if let Ok(sub) = sys::open_dir_nofollow(dir, &name, sys::o::RDONLY) {
+            let r = glob_walk(sub, rest, depth + 1, f);
+            sys::close_quiet(sub);
+            r
+        } else {
+            Ok(())
+        };
+        if r.is_err() && result.is_ok() {
+            result = r;
+        }
+    }
+    result
+}
+
+/// Names in an open directory (not `.` or `..`).
+fn list_dir(fd: RawFd) -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    let _ = sys::seek_to(fd, 0);
+    let _ = sys::read_dir_each_fd(fd, |name, _| {
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+        true
+    });
+    names
+}
+
+/// Removes `name` below `parent`, directories with what they contain. Does
+/// not cross into another file system (`dev` is the one it started on).
+fn remove_all(parent: RawFd, name: &[u8], depth: u32, dev: u64) -> Res<()> {
+    if name == b"." || name == b".." || name.is_empty() {
+        return Err(Errno::INVAL);
+    }
+    let st = match sys::fstatat_in(parent, name, sys::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !st.is_dir() {
+        return sys::unlinkat(parent, name, 0).or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) });
+    }
+    if st.dev != dev {
+        return Ok(()); // a mount point: not ours to empty
+    }
+    if depth >= MAX_DEPTH {
+        return Err(Errno::NAMETOOLONG);
+    }
+    let sub = sys::open_dir_nofollow(parent, name, sys::o::RDONLY)?;
+    let mut result = Ok(());
+    for child in list_dir(sub) {
+        if let Err(e) = remove_all(sub, &child, depth + 1, dev) {
+            result = Err(e);
+        }
+    }
+    sys::close_quiet(sub);
+    result?;
+    sys::unlinkat(parent, name, sys::AT_REMOVEDIR)
+}
+
+// ------------------------------------------------------------ applying lines
+
+pub struct Run<'a> {
+    fs: &'a Fs,
+    create: bool,
+    remove: bool,
+    boot: bool,
+}
+
+/// Mode, owner and group of `fd` set to what a line asks for, if different.
+fn adjust(fd: RawFd, st: &sys::Stat, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>) -> Res<()> {
+    let (u, g) = (uid.filter(|&u| u != st.uid), gid.filter(|&g| g != st.gid));
+    if u.is_some() || g.is_some() {
+        // Before the mode: chown may clear setuid/setgid.
+        sys::fchown(fd, u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX))?;
+    }
+    if let Some(m) = mode {
+        if st.mode & 0o7777 != m || u.is_some() || g.is_some() {
+            sys::chmod(fd, m)?;
+        }
+    }
+    Ok(())
+}
+
+impl<'a> Run<'a> {
+    fn ids(&self, it: &Item) -> Res<(Option<u32>, Option<u32>)> {
+        let root = &self.fs.root_path;
+        let uid = match &it.user {
+            Some(u) => Some(lookup_id(root, "/etc/passwd", u).ok_or(Errno::INVAL)?),
+            None => None,
+        };
+        let gid = match &it.group {
+            Some(g) => Some(lookup_id(root, "/etc/group", g).ok_or(Errno::INVAL)?),
+            None => None,
+        };
+        Ok((uid, gid))
+    }
+
+    /// The data of an `f`/`w` line: the argument, its base64 decoding or the
+    /// credential it names. `None`: there is none and the line is skipped.
+    fn payload(&self, it: &Item) -> Res<Option<Vec<u8>>> {
+        let Some(arg) = it.arg.as_deref() else { return Ok(Some(Vec::new())) };
+        if it.credential {
+            if arg.is_empty() || arg.contains('/') || arg.starts_with('.') {
+                return Err(Errno::INVAL);
+            }
+            let root = &self.fs.root_path;
+            for dir in ["/run/credentials/@system", "/run/credstore", "/etc/credstore"] {
+                if let Ok(data) = sys::read_file(format!("{root}{dir}/{arg}").as_bytes(), 1 << 20) {
+                    return Ok(Some(data));
+                }
+            }
+            return Ok(None);
+        }
+        if it.base64 {
+            return base64_decode(arg).map(Some).ok_or(Errno::INVAL);
+        }
+        Ok(Some(c_unescape(arg)))
+    }
+
+    /// Applies one line. Which part runs depends on `--create`/`--remove`.
+    pub fn apply(&self, it: &Item) -> Res<()> {
+        if it.boot && !self.boot {
+            return Ok(());
+        }
+        // `$`: an owner that does not exist (yet) is no error.
+        if it.soft_ids && self.ids(it).is_err() {
+            return Ok(());
+        }
+        // `L?`: only if what it would point at is there.
+        if it.optional && it.typ == b'L' {
+            if let Some(target) = it.arg.as_deref() {
+                let full = if target.starts_with('/') {
+                    format!("{}{target}", self.fs.root_path)
+                } else {
+                    let dir = it.path.rsplit_once('/').map_or("", |(d, _)| d);
+                    format!("{}{dir}/{target}", self.fs.root_path)
+                };
+                if sys::lstat(full.as_bytes()).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        let path = it.path.as_bytes();
+        match it.typ {
+            b'r' | b'R' => {
+                if !self.remove {
+                    return Ok(());
+                }
+                self.fs.each(path, false, false, &mut |dir, leaf| {
+                    let r = if it.typ == b'R' {
+                        let dev = sys::fstatat_in(dir, b".", 0).map(|s| s.dev).unwrap_or(0);
+                        remove_all(dir, leaf, 0, dev)
+                    } else if leaf == b"." {
+                        Err(Errno::INVAL)
+                    } else {
+                        match sys::unlinkat(dir, leaf, 0) {
+                            Err(Errno::ISDIR) | Err(Errno::PERM) => sys::unlinkat(dir, leaf, sys::AT_REMOVEDIR),
+                            r => r,
+                        }
+                    };
+                    r.or_else(|e| if e == Errno::NOENT || e == Errno::NOTEMPTY { Ok(()) } else { Err(e) })
+                })
+                .or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) })
+            }
+            b'D' if self.remove && !self.create => self.empty_dir(it),
+            _ if !self.create && !(it.typ == b'D' && self.remove) => Ok(()),
+            b'd' | b'D' | b'q' | b'Q' => {
+                self.make_dir(it)?;
+                if it.typ == b'D' && self.remove {
+                    self.empty_dir(it)?;
+                }
+                Ok(())
+            }
+            b'f' => self.make_file(it),
+            b'p' => self.make_fifo(it),
+            b'L' => self.make_link(it),
+            b'w' => self.write(it),
+            b'e' | b'z' | b'Z' => self.fix(it),
+            _ => Ok(()),
+        }
+    }
+
+    fn make_dir(&self, it: &Item) -> Res<()> {
+        let (uid, gid) = self.ids(it)?;
+        let (dir, leaf) = self.fs.open_parent(it.path.as_bytes(), true, true)?;
+        let r = (|| {
+            let mut created = false;
+            match sys::mkdirat(dir, &leaf, it.mode.unwrap_or(0o755)) {
+                Ok(()) => created = true,
+                Err(Errno::EXIST) => {}
+                Err(e) => return Err(e),
+            }
+            let fd = match sys::open_dir_nofollow(dir, &leaf, sys::o::RDONLY) {
+                Err(Errno::NOTDIR) | Err(Errno::LOOP) if it.replace => {
+                    sys::unlinkat(dir, &leaf, 0)?;
+                    sys::mkdirat(dir, &leaf, it.mode.unwrap_or(0o755))?;
+                    created = true;
+                    sys::open_dir_nofollow(dir, &leaf, sys::o::RDONLY)?
+                }
+                r => r?,
+            };
+            let st = sys::fstat(fd)?;
+            let mode = if created || !it.mode_create_only { it.mode } else { None };
+            let (u, g) = if created || !it.owner_create_only { (uid, gid) } else { (None, None) };
+            let r = adjust(fd, &st, mode, u, g);
+            sys::close_quiet(fd);
+            r
+        })();
+        sys::close_quiet(dir);
+        r
+    }
+
+    /// `D` with `--remove`: what is inside goes, the directory stays.
+    fn empty_dir(&self, it: &Item) -> Res<()> {
+        let r = self.fs.open_parent(it.path.as_bytes(), false, true);
+        let (dir, leaf) = match r {
+            Ok(v) => v,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let r = (|| {
+            let fd = match if leaf == b"." { sys::openat(dir, b".", sys::o::RDONLY | sys::o::DIRECTORY, 0) } else { sys::open_dir_nofollow(dir, &leaf, sys::o::RDONLY) } {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) | Err(Errno::NOTDIR) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let dev = sys::fstat(fd)?.dev;
+            let mut result = Ok(());
+            for child in list_dir(fd) {
+                if let Err(e) = remove_all(fd, &child, 1, dev) {
+                    result = Err(e);
+                }
+            }
+            sys::close_quiet(fd);
+            result
+        })();
+        sys::close_quiet(dir);
+        r
+    }
+
+    fn make_file(&self, it: &Item) -> Res<()> {
+        use sys::o;
+        let (uid, gid) = self.ids(it)?;
+        let Some(data) = self.payload(it)? else { return Ok(()) };
+        let data = if it.arg.is_some() { Some(data) } else { None };
+        let (dir, leaf) = self.fs.open_parent(it.path.as_bytes(), true, false)?;
+        let r = (|| {
+            let mode = it.mode.unwrap_or(0o644);
+            let mut created = true;
+            let mut fd = match sys::openat(dir, &leaf, o::WRONLY | o::CREAT | o::EXCL | o::NOFOLLOW, mode) {
+                Ok(fd) => fd,
+                Err(Errno::EXIST) => {
+                    created = false;
+                    let flags = if it.plus { o::WRONLY } else { o::RDONLY };
+                    match sys::openat(dir, &leaf, flags | o::NOFOLLOW | o::NONBLOCK, 0) {
+                        Ok(fd) => fd,
+                        Err(Errno::LOOP) | Err(Errno::NXIO) if it.replace => {
+                            sys::unlinkat(dir, &leaf, 0)?;
+                            created = true;
+                            sys::openat(dir, &leaf, o::WRONLY | o::CREAT | o::EXCL | o::NOFOLLOW, mode)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            let mut st = sys::fstat(fd)?;
+            if !st.is_regular() {
+                if !it.replace {
+                    sys::close_quiet(fd);
+                    return Err(Errno::EXIST);
+                }
+                sys::close_quiet(fd);
+                sys::unlinkat(dir, &leaf, if st.is_dir() { sys::AT_REMOVEDIR } else { 0 })?;
+                created = true;
+                fd = sys::openat(dir, &leaf, o::WRONLY | o::CREAT | o::EXCL | o::NOFOLLOW, mode)?;
+                st = sys::fstat(fd)?;
+            }
+            let mut result = Ok(());
+            if created || it.plus {
+                if !created {
+                    result = sys::ftruncate(fd, 0);
+                }
+                if result.is_ok() {
+                    if let Some(d) = &data {
+                        result = sys::write_all(fd, d);
+                    }
+                }
+            }
+            if result.is_ok() {
+                let m = if created || !it.mode_create_only { it.mode } else { None };
+                let (u, g) = if created || !it.owner_create_only { (uid, gid) } else { (None, None) };
+                result = adjust(fd, &st, m, u, g);
+            }
+            sys::close_quiet(fd);
+            result
+        })();
+        sys::close_quiet(dir);
+        r
+    }
+
+    fn make_fifo(&self, it: &Item) -> Res<()> {
+        let (uid, gid) = self.ids(it)?;
+        let (dir, leaf) = self.fs.open_parent(it.path.as_bytes(), true, false)?;
+        let r = (|| {
+            let mode = it.mode.unwrap_or(0o644);
+            match sys::mkfifoat(dir, &leaf, mode) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e),
+            }
+            let st = sys::fstatat_in(dir, &leaf, sys::AT_SYMLINK_NOFOLLOW)?;
+            if st.mode & 0o170000 != sys::S_IFIFO {
+                return Err(Errno::EXIST);
+            }
+            // O_PATH descriptors cannot be chmod'ed; a FIFO opened O_RDWR does not block.
+            let fd = sys::openat(dir, &leaf, sys::o::RDWR | sys::o::NOFOLLOW | sys::o::NONBLOCK, 0)?;
+            let r = adjust(fd, &st, it.mode, uid, gid);
+            sys::close_quiet(fd);
+            r
+        })();
+        sys::close_quiet(dir);
+        r
+    }
+
+    fn make_link(&self, it: &Item) -> Res<()> {
+        let target = match &it.arg {
+            Some(t) => t.clone(),
+            None => format!("/usr/share/factory/{}", it.path.trim_start_matches('/')),
+        };
+        let (dir, leaf) = self.fs.open_parent(it.path.as_bytes(), true, false)?;
+        let r = (|| match sys::symlinkat(target.as_bytes(), dir, &leaf) {
+            Ok(()) => Ok(()),
+            Err(Errno::EXIST) => {
+                if sys::readlinkat(dir, &leaf)?.as_deref() == Some(target.as_bytes()) {
+                    return Ok(());
+                }
+                if !(it.plus || it.replace) {
+                    return Ok(()); // something else is there: left alone
+                }
+                let dev = sys::fstatat_in(dir, b".", 0)?.dev;
+                remove_all(dir, &leaf, 0, dev)?;
+                sys::symlinkat(target.as_bytes(), dir, &leaf)
+            }
+            Err(e) => Err(e),
+        })();
+        sys::close_quiet(dir);
+        r
+    }
+
+    fn write(&self, it: &Item) -> Res<()> {
+        use sys::o;
+        let Some(data) = self.payload(it)? else { return Ok(()) };
+        // `w` replaces the content (as `echo > file`), `w+` appends.
+        let flags = o::WRONLY | o::NOFOLLOW | o::NONBLOCK | if it.plus { o::APPEND } else { o::TRUNC };
+        self.fs
+            .each(it.path.as_bytes(), false, false, &mut |dir, leaf| {
+                let fd = match sys::openat(dir, leaf, flags, 0) {
+                    Ok(fd) => fd,
+                    // Not there (this kernel does not have it): nothing to write to.
+                    Err(Errno::NOENT) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                let r = sys::write_all(fd, &data);
+                sys::close_quiet(fd);
+                r
+            })
+            .or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) })
+    }
+
+    /// `z`, `Z`, `e`: mode and owner of what exists. Symlinks are never followed.
+    fn fix(&self, it: &Item) -> Res<()> {
+        let (uid, gid) = self.ids(it)?;
+        if it.mode.is_none() && uid.is_none() && gid.is_none() {
+            return Ok(());
+        }
+        let recursive = it.typ == b'Z';
+        let dirs_only = it.typ == b'e';
+        self.fs
+            .each(it.path.as_bytes(), false, false, &mut |dir, leaf| {
+                if leaf == b"." {
+                    return Ok(());
+                }
+                let dev = sys::fstatat_in(dir, b".", 0).map(|s| s.dev).unwrap_or(0);
+                fix_one(dir, leaf, it, uid, gid, recursive, dirs_only, 0, dev)
+            })
+            .or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) })
+    }
+}
+
+/// Directories keep their search bit wherever they can be read, as with
+/// `chmod -R u=rwX`: a mode meant for the files of a tree must not lock the tree.
+fn dir_mode(m: u32) -> u32 {
+    m | ((m & 0o444) >> 2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fix_one(dir: RawFd, name: &[u8], it: &Item, uid: Option<u32>, gid: Option<u32>, recursive: bool, dirs_only: bool, depth: u32, dev: u64) -> Res<()> {
+    use sys::o;
+    let st = match sys::fstatat_in(dir, name, sys::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if st.is_symlink() || st.dev != dev {
+        return Ok(());
+    }
+    let is_dir = st.is_dir();
+    if dirs_only && !is_dir {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    // Regular files and directories only: a FIFO or device would be opened.
+    if is_dir || st.is_regular() {
+        let fd = if is_dir { sys::open_dir_nofollow(dir, name, o::RDONLY) } else { sys::openat(dir, name, o::RDONLY | o::NOFOLLOW | o::NONBLOCK, 0) };
+        match fd {
+            Ok(fd) => {
+                let mode = it.mode.map(|m| if is_dir && recursive { dir_mode(m) } else { m });
+                result = adjust(fd, &st, mode, uid, gid);
+                if is_dir && recursive && depth < MAX_DEPTH {
+                    for child in list_dir(fd) {
+                        if let Err(e) = fix_one(fd, &child, it, uid, gid, recursive, false, depth + 1, dev) {
+                            result = Err(e);
+                        }
+                    }
+                }
+                sys::close_quiet(fd);
+            }
+            Err(Errno::NOENT) => {}
+            Err(e) => result = Err(e),
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------- the command
+
+/// `path` is `prefix` or below it.
+fn under(path: &str, prefix: &str) -> bool {
+    let p = prefix.trim_end_matches('/');
+    p.is_empty() || path == p || (path.starts_with(p) && path.as_bytes().get(p.len()) == Some(&b'/'))
+}
+
+#[cold]
+#[inline(never)]
+pub fn run(args: &[&str]) -> i32 {
+    let (mut create, mut remove, mut boot) = (false, false, false);
+    let mut root = String::new();
+    let mut prefixes: Vec<&str> = Vec::new();
+    let mut files: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--create" => create = true,
+            "--remove" => remove = true,
+            "--boot" => boot = true,
+            "--root" | "--prefix" => {
+                let which = args[i];
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    print(2, format!("graninit: tmpfiles: {which} needs an argument\n").as_bytes());
+                    return 2;
+                };
+                if which == "--root" {
+                    root = v.trim_end_matches('/').to_string();
+                } else {
+                    prefixes.push(v);
+                }
+            }
+            "-h" | "--help" => {
+                print(1, &USAGE_BYTES);
+                return 0;
+            }
+            s if s.starts_with("--") => {
+                print(2, format!("graninit: tmpfiles: unknown option '{s}'\n").as_bytes());
+                print(2, &USAGE_BYTES);
+                return 2;
+            }
+            s => files.push(s),
+        }
+        i += 1;
+    }
+    if !create && !remove {
+        print(2, b"graninit: tmpfiles: nothing to do: give --create and/or --remove\n");
+        print(2, &USAGE_BYTES);
+        return 2;
+    }
+
+    let paths: Vec<String> = if files.is_empty() {
+        crate::builtins::conf_d_files(&root, &DIRS)
+    } else {
+        files.iter().map(|f| f.to_string()).collect()
+    };
+    let specs = Specs::load(&root);
+    let (mut skipped, mut errors) = (Vec::new(), Vec::new());
+    let mut items: Vec<Item> = Vec::new();
+    for p in &paths {
+        match sys::read_file(p.as_bytes(), 1 << 20) {
+            Ok(text) => match core::str::from_utf8(&text) {
+                Ok(t) => items.extend(parse_file(p, t, &specs, &mut skipped, &mut errors)),
+                Err(_) => errors.push(format!("{p}: not UTF-8")),
+            },
+            Err(e) => errors.push(format!("{p}: cannot read: {e}")),
+        }
+    }
+
+    let fs = match Fs::open(&root) {
+        Ok(fs) => fs,
+        Err(e) => {
+            print(2, format!("graninit: tmpfiles: cannot open {}: {e}\n", if root.is_empty() { "/" } else { &root }).as_bytes());
+            return 1;
+        }
+    };
+    // Modes are exactly what the lines say.
+    sys::umask(0);
+    let run = Run { fs: &fs, create, remove, boot };
+    // The first line for a path wins (z/Z/e adjust what others create, so
+    // they are counted apart).
+    let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
+    let mut applied = 0usize;
+    for it in &items {
+        if !prefixes.is_empty() && !prefixes.iter().any(|p| under(&it.path, p)) {
+            continue;
+        }
+        let adjusting = matches!(it.typ, b'z' | b'Z' | b'e');
+        if !seen.insert((it.path.clone(), adjusting)) {
+            continue;
+        }
+        match run.apply(it) {
+            Ok(()) => applied += 1,
+            Err(e) if it.quiet => {
+                let _ = e;
+            }
+            Err(e) => errors.push(format!("{}: {} {}: {e}", it.src, it.typ as char, it.path)),
+        }
+    }
+    for e in &errors {
+        print(2, format!("graninit: tmpfiles: {e}\n").as_bytes());
+    }
+    let mut summary = format!("graninit: tmpfiles: {applied} lines applied from {} files", paths.len());
+    if !skipped.is_empty() {
+        let list: Vec<String> = skipped.iter().map(|&t| (t as char).to_string()).collect();
+        summary.push_str(&format!(", types not supported and skipped: {}", list.join(" ")));
+    }
+    summary.push('\n');
+    print(1, summary.as_bytes());
+    if errors.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    fn specs() -> Specs {
+        Specs { hostname: "box".into(), machine_id: "abc123".into(), boot_id: "b00t".into(), kernel: "6.1.0".into(), root: String::new() }
+    }
+
+    fn parse(line: &str) -> Result<Option<Item>, String> {
+        parse_line(line, "t:1", &specs(), &mut Vec::new())
+    }
+
+    #[test]
+    fn lines_modifiers_and_specifiers() {
+        let it = parse("d! /run/%m 0750 root - -").unwrap().unwrap();
+        assert_eq!((it.typ, it.boot, it.path.as_str(), it.mode, it.user.as_deref(), it.group.as_deref()), (b'd', true, "/run/abc123", Some(0o750), Some("root"), None));
+        let it = parse("f+- /etc/motd - - - - \"hello world\\n\"").unwrap().unwrap();
+        assert!(it.plus && it.quiet);
+        assert_eq!(it.arg.as_deref(), Some("hello world\\n"));
+        assert_eq!(c_unescape(it.arg.as_deref().unwrap()), b"hello world\n");
+        let it = parse("L /etc/x - - - - /usr/lib/x").unwrap().unwrap();
+        assert_eq!((it.typ, it.arg.as_deref()), (b'L', Some("/usr/lib/x")));
+        let it = parse("w /sys/kernel/mm/x - - - - madvise").unwrap().unwrap();
+        assert_eq!(it.arg.as_deref(), Some("madvise"));
+        // Quoted paths with spaces; `:` makes a mode creation-only; /var/run is /run.
+        let it = parse("d \"/var/run/my dir\" :0700 - - -").unwrap().unwrap();
+        assert_eq!((it.path.as_str(), it.mode, it.mode_create_only), ("/run/my dir", Some(0o700), true));
+        assert_eq!(parse("d %t/%H").unwrap().unwrap().path, "/run/box");
+        assert!(parse("d relative 0755").is_err());
+        assert!(parse("d /x 0999").is_err());
+        assert!(parse("d /x 77777").is_err());
+        assert!(parse("d# /x").is_err(), "unknown modifier");
+        assert!(parse("d /x%z").is_err(), "unknown specifier");
+        assert!(parse("d \"/unterminated").is_err());
+        assert!(parse("d").is_err());
+    }
+
+    #[test]
+    fn unsupported_types_are_skipped_and_reported() {
+        let mut skipped = Vec::new();
+        assert_eq!(parse_line("C /etc/x - - - - /usr/share/x", "t:1", &specs(), &mut skipped), Ok(None));
+        assert_eq!(parse_line("C /etc/y - - - - /usr/share/y", "t:2", &specs(), &mut skipped), Ok(None));
+        assert_eq!(parse_line("x /tmp/keep", "t:3", &specs(), &mut skipped), Ok(None));
+        assert_eq!(skipped, vec![b'C']);
+        let mut errors = Vec::new();
+        let items = parse_file("f.conf", "# c\n\nd /a 0755\nbogus line\nd rel\nd /b\n", &specs(), &mut skipped, &mut errors);
+        assert_eq!(items.len(), 2);
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].starts_with("f.conf:5:") || errors[0].starts_with("f.conf:4:"), "{errors:?}");
+    }
+
+    #[test]
+    fn escapes() {
+        assert_eq!(c_unescape("a\\tb\\\\c\\x41\\101\\n"), b"a\tb\\cAA\n");
+        assert_eq!(c_unescape("trailing\\"), b"trailing\\");
+        assert_eq!(c_unescape("\\xZZ"), b"xZZ");
+    }
+
+    fn tmp(name: &str) -> String {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("graninit-tmpfiles-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.to_string_lossy().into_owned()
+    }
+
+    /// Applies `conf` below a fresh root; returns (root, errors).
+    fn apply(conf: &str, root: &str, create: bool, remove: bool) -> Vec<String> {
+        let fs = Fs::open(root).unwrap();
+        let run = Run { fs: &fs, create, remove, boot: true };
+        let mut errors = Vec::new();
+        let items = parse_file("t", conf, &specs(), &mut Vec::new(), &mut errors);
+        for it in &items {
+            if let Err(e) = run.apply(it) {
+                errors.push(format!("{}: {e}", it.src));
+            }
+        }
+        errors
+    }
+
+    #[test]
+    fn creates_files_dirs_links_and_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("create");
+        let conf = "\
+d /run/lock 1777 - - -
+d /var/tmp/a/b 0750 - - -
+f /etc/motd 0640 - - - first\\n
+f /etc/motd 0600 - - - second
+f+ /etc/trunc 0644 - - - fresh
+L /etc/link - - - - /etc/motd
+p /run/fifo 0600 - - -
+w /etc/motd - - - - ignored-for-a-different-reason
+";
+        std::fs::create_dir_all(format!("{root}/etc")).unwrap();
+        std::fs::write(format!("{root}/etc/trunc"), "old old old").unwrap();
+        let errors = apply(conf, &root, true, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mode = |p: &str| std::fs::metadata(format!("{root}{p}")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode("/run/lock"), 0o1777, "umask must not apply");
+        assert_eq!(mode("/var/tmp/a/b"), 0o750);
+        assert_eq!(mode("/var/tmp/a"), 0o755, "parents get the default");
+        assert_eq!(mode("/etc/motd"), 0o600, "f adjusts the mode of an existing file");
+        assert_eq!(std::fs::read_to_string(format!("{root}/etc/motd")).unwrap(), "ignored-for-a-different-reason", "w overwrites, f never does");
+        assert_eq!(std::fs::read_to_string(format!("{root}/etc/trunc")).unwrap(), "fresh");
+        assert_eq!(std::fs::read_link(format!("{root}/etc/link")).unwrap().to_str(), Some("/etc/motd"));
+        assert_eq!(mode("/run/fifo"), 0o600);
+        // A second run changes nothing and reports nothing.
+        assert!(apply(conf, &root, true, false).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f_writes_only_when_creating() {
+        let root = tmp("fonce");
+        let errors = apply("f /a 0644 - - - one\nf /a 0644 - - - two\nf+ /b - - - - x\nf+ /b - - - - y\nw+ /b - - - - z\n", &root, true, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(std::fs::read_to_string(format!("{root}/a")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(format!("{root}/b")).unwrap(), "yz");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_and_clean() {
+        let root = tmp("remove");
+        for (p, c) in [("/tmp/keep/f", "1"), ("/tmp/keep/sub/g", "2"), ("/tmp/gone/h", "3"), ("/var/x.1", "4"), ("/var/x.2", "5"), ("/var/y", "6"), ("/one", "7")] {
+            let full = format!("{root}{p}");
+            std::fs::create_dir_all(std::path::Path::new(&full).parent().unwrap()).unwrap();
+            std::fs::write(full, c).unwrap();
+        }
+        let errors = apply("D /tmp/keep 0755 - - -\nR /tmp/gone - - - -\nr /var/x.* - - - -\nr /one - - - -\nr /nonexistent/file - - - -\nr /tmp - - - -\n", &root, false, true);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ex = |p: &str| std::path::Path::new(&format!("{root}{p}")).exists();
+        assert!(ex("/tmp/keep") && !ex("/tmp/keep/f") && !ex("/tmp/keep/sub"), "D empties but keeps the directory");
+        assert!(!ex("/tmp/gone"), "R removes the tree");
+        assert!(!ex("/var/x.1") && !ex("/var/x.2") && ex("/var/y"), "r with a glob");
+        assert!(!ex("/one"));
+        assert!(ex("/tmp"), "r never removes a directory that is not empty");
+        // Without --remove none of it happens.
+        std::fs::write(format!("{root}/two"), "").unwrap();
+        assert!(apply("r /two - - - -\n", &root, true, false).is_empty());
+        assert!(ex("/two"));
+        // `--create` of a D keeps the contents.
+        std::fs::write(format!("{root}/tmp/keep/again"), "").unwrap();
+        assert!(apply("D /tmp/keep 0700 - - -\n", &root, true, false).is_empty());
+        assert!(ex("/tmp/keep/again"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adjusts_modes_recursively_and_never_through_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tmp("adjust");
+        std::fs::create_dir_all(format!("{root}/data/sub")).unwrap();
+        std::fs::write(format!("{root}/data/f"), "").unwrap();
+        std::fs::write(format!("{root}/data/sub/g"), "").unwrap();
+        std::fs::write(format!("{root}/outside"), "").unwrap();
+        std::fs::set_permissions(format!("{root}/outside"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        symlink(format!("{root}/outside"), format!("{root}/data/link")).unwrap();
+        let errors = apply("Z /data 0640 - - -\nz /data/link 0600 - - -\n", &root, true, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mode = |p: &str| std::fs::metadata(format!("{root}{p}")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!((mode("/data/f"), mode("/data/sub/g")), (0o640, 0o640));
+        assert_eq!((mode("/data"), mode("/data/sub")), (0o750, 0o750), "directories keep the search bit");
+        assert_eq!(mode("/outside"), 0o666, "a symlink is not followed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlinks_planted_by_others_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("trap");
+        let victim = tmp("victim");
+        std::fs::create_dir_all(format!("{root}/tmp")).unwrap();
+        // The test runs as an ordinary user: its own symlinks are not root's.
+        if sys::geteuid() == 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&victim);
+            return;
+        }
+        symlink(&victim, format!("{root}/tmp/mid")).unwrap();
+        symlink(format!("{victim}/f"), format!("{root}/tmp/leaf")).unwrap();
+        let errors = apply("d /tmp/mid/new 0755 - - -\nf /tmp/leaf 0644 - - - pwned\nw /tmp/leaf - - - - pwned\nR /tmp/mid - - - -\n", &root, true, true);
+        assert_eq!(errors.len(), 3, "d, f and w must fail: {errors:?}");
+        assert!(!std::path::Path::new(&format!("{victim}/new")).exists(), "created through a symlink");
+        assert!(!std::path::Path::new(&format!("{victim}/f")).exists(), "written through a symlink");
+        // R removes the link itself, not what it points to.
+        assert!(std::fs::symlink_metadata(format!("{root}/tmp/mid")).is_err());
+        assert!(std::path::Path::new(&victim).exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&victim);
+    }
+
+    #[test]
+    fn follows_links_owned_by_root_only() {
+        // `..` and absolute targets inside a followed link resolve below the root.
+        if sys::geteuid() != 0 {
+            return;
+        }
+        use std::os::unix::fs::symlink;
+        let root = tmp("rootlinks");
+        std::fs::create_dir_all(format!("{root}/run/lock")).unwrap();
+        std::fs::create_dir_all(format!("{root}/var")).unwrap();
+        symlink("../run", format!("{root}/var/run")).unwrap();
+        symlink("/run/lock", format!("{root}/var/lock")).unwrap();
+        let errors = apply("d /var/run/x 0755 - - -\nd /var/lock/y 0755 - - -\n", &root, true, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(std::path::Path::new(&format!("{root}/run/x")).is_dir() && std::path::Path::new(&format!("{root}/run/lock/y")).is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newer_modifiers_and_create_only_owners() {
+        // What /usr/lib/tmpfiles.d of Debian and Arch contain.
+        let it = parse("d- /root :0700 root :root -").unwrap().unwrap();
+        assert!(it.quiet && it.mode_create_only && it.owner_create_only);
+        assert_eq!((it.user.as_deref(), it.group.as_deref()), (Some("root"), Some("root")));
+        let it = parse("f^ /root/.ssh/authorized_keys :0600 root :root - ssh.authorized_keys.root").unwrap().unwrap();
+        assert!(it.credential);
+        assert_eq!(it.arg.as_deref(), Some("ssh.authorized_keys.root"));
+        assert!(parse("d$ /run/systemd/netif 0755 systemd-network systemd-network -").unwrap().unwrap().soft_ids);
+        assert!(parse("L? /run/systemd/x - - - - /run/host/x").unwrap().unwrap().optional);
+        assert!(parse("R! /var/lib/machines/.#* - - - -").unwrap().unwrap().boot);
+        assert!(parse("f~ /x - - - - aGk=").unwrap().unwrap().base64);
+        assert_eq!(base64_decode("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert_eq!(base64_decode("aGk").unwrap(), b"hi");
+        assert!(base64_decode("a$b").is_none());
+    }
+
+    #[test]
+    fn credentials_unknown_owners_and_optional_links() {
+        let root = tmp("modifiers");
+        std::fs::create_dir_all(format!("{root}/etc/credstore")).unwrap();
+        std::fs::write(format!("{root}/etc/credstore/have"), "from-credential").unwrap();
+        std::fs::write(format!("{root}/etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
+        std::fs::write(format!("{root}/etc/group"), "root:x:0:\n").unwrap();
+        let conf = "\
+f^ /a - - - - have
+f^ /b - - - - missing
+f~ /c - - - - aGk=
+d$ /d 0755 no-such-user no-such-group -
+d /e 0755 no-such-user - -
+L? /link1 - - - - /nowhere
+L? /link2 - - - - /a
+d- /f :0700 - - -
+";
+        let errors = apply(conf, &root, true, false);
+        assert_eq!(errors.len(), 1, "only /e (a missing owner without $) fails: {errors:?}");
+        let rd = |p: &str| std::fs::read_to_string(format!("{root}{p}"));
+        assert_eq!(rd("/a").unwrap(), "from-credential");
+        assert!(rd("/b").is_err(), "a missing credential skips the line");
+        assert_eq!(rd("/c").unwrap(), "hi");
+        assert!(!std::path::Path::new(&format!("{root}/d")).exists(), "$ skips a line whose owner is unknown");
+        assert!(std::fs::symlink_metadata(format!("{root}/link1")).is_err(), "? skips a link to nothing");
+        assert!(std::fs::symlink_metadata(format!("{root}/link2")).is_ok());
+        assert!(std::path::Path::new(&format!("{root}/f")).is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_line_per_path_wins_and_prefixes() {
+        assert!(under("/run/a", "/run") && under("/run", "/run/") && !under("/runx", "/run") && under("/x", "/"));
+    }
+}

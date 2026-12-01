@@ -116,6 +116,35 @@ pub fn logs(args: &[&str]) -> i32 {
         print(1, &data);
         return 0;
     }
+    // Right after a rotation the live log is short: the lines before it are
+    // in `<name>.log.1`.
+    let have = data.iter().filter(|&&b| b == b'\n').count();
+    let mut data = data;
+    if have < lines {
+        if let Ok(older) = sys::read_file(format!("{path}.1").as_bytes(), 16 << 20) {
+            let mut start = older.len();
+            let mut need = lines - have;
+            if start > 0 && older[start - 1] == b'\n' {
+                need += 1;
+            }
+            while start > 0 && need > 0 {
+                start -= 1;
+                if older[start] == b'\n' {
+                    need -= 1;
+                    if need == 0 {
+                        start += 1;
+                        break;
+                    }
+                }
+            }
+            let mut joined = older[start..].to_vec();
+            if joined.last().map_or(false, |&b| b != b'\n') {
+                joined.push(b'\n');
+            }
+            joined.extend_from_slice(&data);
+            data = joined;
+        }
+    }
     // Walk backwards from the end to find the last `lines` newlines.
     let mut pos = data.len();
     if pos > 0 && data[pos - 1] == b'\n' {
@@ -647,7 +676,7 @@ pub fn render_systemd_gran(unit_name: &str, service: &[u8], timer: Option<&[u8]>
     let mut spec = crate::import::parse_systemd(&unit, &text, timer.as_deref(), "", "/bin/sh");
     // The implicit ordering after early boot only makes sense next to the
     // units `graninit import` writes.
-    spec.after.retain(|a| a != "fstab");
+    spec.after.retain(|a| a != "fstab" && a != "tmpfiles");
     // `network-online` only exists where `graninit import` wrote it: depending
     // on a unit nobody defines would keep this one from ever starting, so it
     // is listed in a comment instead.

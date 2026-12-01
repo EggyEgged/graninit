@@ -93,6 +93,8 @@ pub mod nr {
     pub const KCMP: usize = 312;
     pub const GETRANDOM: usize = 318;
     pub const STATFS: usize = 137;
+    pub const FTRUNCATE: usize = 77;
+    pub const MKNODAT: usize = 259;
 }
 
 // The `syscall` instruction, one wrapper per arity. A result in
@@ -317,6 +319,8 @@ pub mod o {
 
 pub const AT_FDCWD: RawFd = i32::MIN as RawFd;
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+pub const AT_REMOVEDIR: i32 = 0x200;
+pub const S_IFIFO: u32 = 0o010000;
 
 pub const SIGCHLD: i32 = 17;
 pub const SIGINT: i32 = 2;
@@ -679,7 +683,7 @@ fn fstatat(path: &[u8], flags: i32) -> Res<Stat> {
     fstatat_in(AT_FDCWD, path, flags)
 }
 
-fn fstatat_in(dirfd: RawFd, path: &[u8], flags: i32) -> Res<Stat> {
+pub fn fstatat_in(dirfd: RawFd, path: &[u8], flags: i32) -> Res<Stat> {
     let mut b = [0u64; SIZEOF_STAT / 8];
     with_path(path, |p| unsafe {
         ck(sc4(nr::NEWFSTATAT, dirfd as usize, p as usize, b.as_mut_ptr() as usize, flags as usize))
@@ -980,7 +984,7 @@ pub fn fchown(fd: RawFd, uid: u32, gid: u32) -> Res<()> {
 /// Opens directory `name` inside `dirfd` without following a symlink there.
 /// A symlink is reported as `ELOOP` whatever the open mode: with `O_PATH`
 /// the kernel says `ENOTDIR` for it, which also covers plain files.
-fn open_dir_nofollow(dirfd: RawFd, name: &[u8], flags: i32) -> Res<RawFd> {
+pub fn open_dir_nofollow(dirfd: RawFd, name: &[u8], flags: i32) -> Res<RawFd> {
     match openat(dirfd, name, flags | o::DIRECTORY | o::NOFOLLOW, 0) {
         Err(Errno::NOTDIR) | Err(Errno::LOOP) => match fstatat_in(dirfd, name, AT_SYMLINK_NOFOLLOW) {
             Ok(st) if st.is_symlink() => Err(Errno::LOOP),
@@ -1046,8 +1050,55 @@ pub fn mkdirs_nofollow(path: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Res
     res
 }
 
+/// `unlinkat(2)`: removes `name` inside `dirfd` (`AT_REMOVEDIR` for a directory).
+pub fn unlinkat(dirfd: RawFd, name: &[u8], flags: i32) -> Res<()> {
+    with_path(name, |p| unsafe { ck(sc3(nr::UNLINKAT, dirfd as usize, p as usize, flags as usize)) }).map(|_| ())
+}
+
+/// `symlinkat(2)`: creates `name` inside `dirfd` pointing at `target`.
+pub fn symlinkat(target: &[u8], dirfd: RawFd, name: &[u8]) -> Res<()> {
+    with_path(target, |a| with_path(name, |l| unsafe { ck(sc3(nr::SYMLINKAT, a as usize, dirfd as usize, l as usize)) })).map(|_| ())
+}
+
+/// `readlinkat(2)`; `Ok(None)` if `name` is not a symlink.
+pub fn readlinkat(dirfd: RawFd, name: &[u8]) -> Res<Option<Vec<u8>>> {
+    let mut buf = [0u8; PATH_MAX];
+    let r = with_path(name, |p| unsafe { ck(sc4(nr::READLINKAT, dirfd as usize, p as usize, buf.as_mut_ptr() as usize, buf.len())) });
+    match r {
+        Ok(n) => Ok(Some(buf[..n].to_vec())),
+        Err(Errno::INVAL) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `mknodat(2)` of a FIFO (`mode` carries only permission bits).
+pub fn mkfifoat(dirfd: RawFd, name: &[u8], mode: u32) -> Res<()> {
+    with_path(name, |p| unsafe { ck(sc4(nr::MKNODAT, dirfd as usize, p as usize, (S_IFIFO | mode) as usize, 0)) }).map(|_| ())
+}
+
+pub fn ftruncate(fd: RawFd, len: u64) -> Res<()> {
+    unsafe { ck(sc2(nr::FTRUNCATE, fd as usize, len as usize)) }.map(|_| ())
+}
+
+/// Reads exactly `buf.len()` bytes at `off` (a block device or image).
+pub fn read_exact_at(fd: RawFd, off: u64, buf: &mut [u8]) -> bool {
+    if seek_to(fd, off).is_err() {
+        return false;
+    }
+    let mut done = 0;
+    while done < buf.len() {
+        match read(fd, &mut buf[done..]) {
+            Ok(0) => return false,
+            Ok(n) => done += n,
+            Err(Errno::INTR) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 pub fn rmdir(path: &[u8]) -> Res<()> {
-    with_path(path, |p| unsafe { ck(sc3(nr::UNLINKAT, AT_FDCWD as usize, p as usize, 0x200 /* AT_REMOVEDIR */)) }).map(|_| ())
+    with_path(path, |p| unsafe { ck(sc3(nr::UNLINKAT, AT_FDCWD as usize, p as usize, AT_REMOVEDIR as usize)) }).map(|_| ())
 }
 
 /// Changes a file's permission bits by path. (`fchmod` on a socket

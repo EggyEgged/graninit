@@ -567,6 +567,10 @@ impl Manager {
     /// reopened afterwards (see `open_selflog`).
     pub(crate) fn release_writers(&mut self) {
         for idx in 0..self.units.len() as u32 {
+            // A last line without its newline is written before the file goes.
+            if self.units[idx as usize].partial_len > 0 {
+                self.log_output(idx, b"\n");
+            }
             if let Some(log) = self.units[idx as usize].log.take() {
                 sys::close_quiet(log.fd);
             }

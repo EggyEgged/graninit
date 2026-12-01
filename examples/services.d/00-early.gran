@@ -3,24 +3,26 @@
 # background, only when something is configured, and are never waited for.
 # `graninit import` writes this file with the helpers' paths filled in.
 
-[fstab]
-# Remount / read-write, fsck entries whose 6th field (pass) is non-zero and
-# that are not mounted yet, mount the rest level by level (in parallel within
-# a level), then swapon. Pass 0 (btrfs, XFS, ZFS, GRANFS ...) is never checked.
-builtin = "fstab"
+[fstab-root]
+# Remount / read-write (fsck first if its 6th field, pass, is non-zero and it
+# is still read-only). The other file systems and swap are `fstab` in
+# 15-mounts.gran, once devices exist: UUID=/LABEL= disks need them.
+# `builtin = "fstab"` still does everything in one pass, for systems without
+# a device manager.
+builtin = "fstab-root"
 rescue = true
 
 [hostname]
 # /etc/hostname, or OpenRC's /etc/conf.d/hostname.
 builtin = "hostname"
-after = ["fstab"]
+after = ["fstab-root"]
 rescue = true
 
 [sysctl]
 # sysctl.d(5): /etc, /run, /usr/local/lib, /usr/lib and /lib sysctl.d/*.conf,
 # then /etc/sysctl.conf, written straight to /proc/sys.
 builtin = "sysctl"
-after = ["fstab"]
+after = ["fstab-root"]
 rescue = true
 
 [lo]
@@ -37,11 +39,11 @@ rescue = true
 [vconsole-keymap]
 # KEYMAP from /etc/vconsole.conf (or /etc/rc.conf, /etc/conf.d/keymaps).
 builtin = "vconsole-keymap"
-after = ["fstab"]
+after = ["fstab-root"]
 rescue = true
 
 [vconsole-font]
 # FONT, FONT_MAP, FONT_UNIMAP from the same files, via setfont.
 builtin = "vconsole-font"
-after = ["fstab"]
+after = ["fstab-root"]
 rescue = true

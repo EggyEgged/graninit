@@ -83,6 +83,8 @@ pub enum Last {
     Cycle,
     /// Its configuration could not be turned into a process (reported at boot).
     Invalid,
+    /// The unit is masked and cannot be started.
+    Masked,
     Builtin(sys::Errno),
 }
 
@@ -115,6 +117,7 @@ impl Last {
             }
             Last::Cycle => out.push_str("dependency cycle"),
             Last::Invalid => out.push_str("invalid configuration"),
+            Last::Masked => out.push_str("masked"),
             Last::Builtin(e) => {
                 out.push_str("builtin failed: ");
                 out.push_str(e.name());
@@ -187,8 +190,6 @@ pub struct Unit {
     pub tty_path: Option<Vec<u8>>,
     pub notify_path: Option<Vec<u8>>,
     pub log_path: Option<Vec<u8>>,
-    /// `log_path` with `.1` appended: the previous log after rotation.
-    pub log_rotated: Option<Vec<u8>>,
     pub state: State,
     pub want: bool,
     pub pid: i32,
@@ -232,7 +233,6 @@ impl Unit {
             tty_path: None,
             notify_path: None,
             log_path: None,
-            log_rotated: None,
             state: State::Dead,
             want: false,
             pid: 0,

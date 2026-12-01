@@ -207,7 +207,8 @@ printf '#!/bin/sh\n' > "$R/usr/bin/udevd"; chmod 755 "$R/usr/bin/udevd"
 printf '#!/bin/sh\nexec sshd -D\n' > "$R/etc/sv/sshd/run"; chmod 755 "$R/etc/sv/sshd/run"
 ln -s /etc/sv/sshd "$R/var/service/sshd"
 check "--import" run_install --import
-check "--import: early boot units" grep -q 'builtin = "fstab"' "$R/etc/graninit/services.d/00-early.gran"
+check "--import: early boot units" grep -q 'builtin = "fstab-root"' "$R/etc/graninit/services.d/00-early.gran"
+check "--import: mounts and tmpfiles units" grep -q '"mount-local"' "$R/etc/graninit/services.d/15-mounts.gran"
 # /sbin is searched before /usr/bin; on this usr-merged tree both lead to it.
 check "--import: device manager" grep -Eq '"/(sbin|usr/bin)/udevd"' "$R/etc/graninit/services.d/10-devices.gran"
 check "--import: runit service" grep -q '"/etc/sv/sshd/run"' "$R/etc/graninit/services.d/50-sshd.gran"

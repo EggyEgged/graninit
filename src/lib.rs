@@ -16,6 +16,7 @@ extern crate alloc;
 #[global_allocator]
 static ALLOC: heap::Alloc = heap::Alloc;
 
+pub mod blkid;
 pub mod boot;
 pub mod builtins;
 pub mod cgroups;
@@ -28,6 +29,7 @@ pub mod heap;
 pub mod import;
 pub mod init;
 pub mod loader;
+pub mod mountlocal;
 pub mod manager;
 pub mod online;
 pub mod paths;
@@ -35,6 +37,7 @@ pub mod shutdown;
 pub mod supervise;
 pub mod sys;
 pub mod time;
+pub mod tmpfiles;
 pub mod tools;
 pub mod unit;
 
@@ -52,9 +55,7 @@ pub fn entry(stack: *const usize) -> ! {
         for i in 1..argc.min(64) {
             let p = unsafe { *stack.add(1 + i) } as *const u8;
             if let Ok(s) = core::str::from_utf8(unsafe { c_bytes(p) }) {
-                let parsed = boot::parse_cmdline(s);
-                cli.rescue |= parsed.rescue;
-                cli.quiet |= parsed.quiet;
+                cli.merge(&boot::parse_cmdline(s));
             }
         }
         init::run(t0, cli)

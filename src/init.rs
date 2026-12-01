@@ -38,14 +38,14 @@ pub fn load_config(errors: &mut Vec<String>) -> Option<GlobalCfg> {
 /// Boots the system. `t0` is the boot clock read when the process started.
 pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
     let mut opts = boot::read_cmdline_opts();
-    opts.rescue |= cli.rescue;
-    opts.quiet |= cli.quiet;
+    opts.merge(&cli);
 
     let mut errors: Vec<String> = Vec::new();
     let mut cfg = load_config(&mut errors).unwrap_or_default();
     if opts.quiet {
         cfg.quiet = true;
     }
+    cfg.debug |= opts.debug;
 
     let _ = boot::ensure_stdio();
     boot::name_pid1();
@@ -65,6 +65,7 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
         Ok(m) => m,
         Err(e) => emergency_shell(&format!("cannot start the service manager: {e}")),
     };
+    mgr.cli = opts;
     // Open the log file eagerly unless running quiet without debug (errors
     // always open it lazily on first write).
     if !mgr.cfg.quiet || mgr.cfg.debug {

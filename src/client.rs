@@ -46,6 +46,9 @@ usage: graninit COMMAND
                         (systemd, runit, OpenRC or SysV); see 'import --help'
   selftest              exercise the kernel interfaces graninit relies on
   wait-online [--timeout S]  wait for a default route (network-online)
+  mount-local [--timeout S]  mount the local file systems of /etc/fstab but /
+                        and enable swap (what the 'fstab' unit runs)
+  tmpfiles OPTIONS      apply tmpfiles.d(5) configuration; see 'tmpfiles --help'
   version | help
 
 Options:
@@ -183,6 +186,8 @@ pub fn run(argv: &[String]) -> i32 {
             Some("selftest") => return crate::tools::selftest(),
             Some("logs") => return crate::tools::logs(&args[1..]),
             Some("wait-online") => return crate::online::run(&args[1..]),
+            Some("mount-local") => return crate::mountlocal::run(&args[1..]),
+            Some("tmpfiles") => return crate::tmpfiles::run(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),
             _ => {}
         }

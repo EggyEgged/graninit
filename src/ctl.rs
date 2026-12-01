@@ -322,6 +322,13 @@ impl Manager {
                         n += 1;
                     }
                 }
+                // graninit.log too; it is reopened at once so that what
+                // PID 1 says next lands in the file logrotate just made.
+                if let Some(fd) = self.selflog.take() {
+                    sys::close_quiet(fd);
+                    n += 1;
+                    self.open_selflog();
+                }
                 kv(out, "reopened", n as u64);
                 (true, EXIT_OK)
             }

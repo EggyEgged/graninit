@@ -8,7 +8,7 @@
 
 [udevd]
 exec = ["udevd"]          # systemd distributions: ["systemd-udevd"]
-after = ["fstab"]
+after = ["fstab-root"]
 oom_score_adj = -1000
 rescue = true
 

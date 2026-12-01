@@ -115,22 +115,118 @@ pub fn read_cmdline_opts() -> Cmdline {
     }
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+/// Longest unit name a kernel command-line override can carry.
+pub const CMDLINE_NAME: usize = 48;
+/// Most `graninit.mask=` units one command line can name.
+pub const CMDLINE_MASKS: usize = 8;
+
+/// What the kernel command line asks of graninit. Fixed-size and `Copy`: it
+/// is read before the heap is in use and never allocates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cmdline {
-    /// `single` / `graninit.rescue`: only the units marked `rescue` plus a shell.
+    /// `single` / `graninit.rescue` / `graninit.unit=rescue`: only the units
+    /// marked `rescue` plus a shell.
     pub rescue: bool,
     /// `quiet` / `graninit.quiet`: no progress messages on the console.
     pub quiet: bool,
+    /// `graninit.debug[=1]`: log every spawn, exit, timer and shutdown step.
+    pub debug: bool,
+    unit: [u8; CMDLINE_NAME],
+    unit_len: u8,
+    masks: [[u8; CMDLINE_NAME]; CMDLINE_MASKS],
+    mask_len: [u8; CMDLINE_MASKS],
+    nmasks: u8,
+}
+
+impl Default for Cmdline {
+    fn default() -> Self {
+        Cmdline {
+            rescue: false,
+            quiet: false,
+            debug: false,
+            unit: [0; CMDLINE_NAME],
+            unit_len: 0,
+            masks: [[0; CMDLINE_NAME]; CMDLINE_MASKS],
+            mask_len: [0; CMDLINE_MASKS],
+            nmasks: 0,
+        }
+    }
+}
+
+impl Cmdline {
+    /// `graninit.unit=NAME`, or `""`.
+    pub fn unit(&self) -> &str {
+        core::str::from_utf8(&self.unit[..self.unit_len as usize]).unwrap_or("")
+    }
+
+    pub fn mask_count(&self) -> usize {
+        self.nmasks as usize
+    }
+
+    /// The `i`th `graninit.mask=` unit.
+    pub fn mask(&self, i: usize) -> &str {
+        core::str::from_utf8(&self.masks[i][..self.mask_len[i] as usize]).unwrap_or("")
+    }
+
+    fn set_unit(&mut self, name: &str) {
+        if name.len() <= CMDLINE_NAME {
+            self.unit[..name.len()].copy_from_slice(name.as_bytes());
+            self.unit_len = name.len() as u8;
+        }
+    }
+
+    fn push_mask(&mut self, name: &str) {
+        if name.is_empty() || name.len() > CMDLINE_NAME || (0..self.mask_count()).any(|i| self.mask(i) == name) {
+            return;
+        }
+        let i = self.nmasks as usize;
+        if i < CMDLINE_MASKS {
+            self.masks[i][..name.len()].copy_from_slice(name.as_bytes());
+            self.mask_len[i] = name.len() as u8;
+            self.nmasks += 1;
+        }
+    }
+
+    /// Adds what `other` asked for (the command line comes from two places:
+    /// `/proc/cmdline` and the arguments the kernel passed to PID 1).
+    pub fn merge(&mut self, other: &Cmdline) {
+        self.rescue |= other.rescue;
+        self.quiet |= other.quiet;
+        self.debug |= other.debug;
+        if self.unit_len == 0 && other.unit_len != 0 {
+            self.unit = other.unit;
+            self.unit_len = other.unit_len;
+        }
+        for i in 0..other.mask_count() {
+            self.push_mask(other.mask(i));
+        }
+    }
 }
 
 pub fn parse_cmdline(s: &str) -> Cmdline {
     let mut c = Cmdline::default();
     for token in s.split_ascii_whitespace() {
-        // Only the key matters; the kernel writes `key=value` pairs.
-        let key = token.split('=').next().unwrap_or("");
+        let (key, val) = match token.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (token, None),
+        };
         match key {
             "single" | "rescue" | "graninit.rescue" | "graninit-rescue" => c.rescue = true,
             "quiet" | "graninit.quiet" | "graninit-quiet" => c.quiet = true,
+            "graninit.debug" | "graninit-debug" => c.debug = !matches!(val, Some("0" | "false" | "no" | "off")),
+            "graninit.unit" | "graninit-unit" => {
+                if let Some(v) = val {
+                    if matches!(v, "rescue" | "rescue.target" | "single") {
+                        c.rescue = true;
+                    }
+                    c.set_unit(v);
+                }
+            }
+            "graninit.mask" | "graninit-mask" => {
+                for name in val.unwrap_or("").split(',') {
+                    c.push_mask(name);
+                }
+            }
             _ => {}
         }
     }
@@ -244,6 +340,27 @@ mod tests {
         assert!(parse_cmdline("ro graninit-quiet").quiet);
         assert!(parse_cmdline("ro quiet").quiet);
         assert!(!parse_cmdline("root=/dev/sda1 resume=UUID=1").quiet);
+    }
+
+    #[test]
+    fn graninit_overrides() {
+        let c = parse_cmdline("ro graninit.unit=rescue graninit.debug graninit.mask=a,b graninit.mask=c,a");
+        assert!(c.rescue && c.debug && !c.quiet);
+        assert_eq!(c.unit(), "rescue");
+        assert_eq!((0..c.mask_count()).map(|i| c.mask(i)).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert!(parse_cmdline("graninit.debug=1").debug && parse_cmdline("graninit.debug=true").debug);
+        assert!(!parse_cmdline("graninit.debug=0").debug && !parse_cmdline("ro").debug);
+        let other = parse_cmdline("graninit.unit=multi-user.target graninit.mask=x");
+        assert!(!other.rescue);
+        let mut m = c;
+        m.merge(&other);
+        assert_eq!(m.unit(), "rescue", "the first unit wins");
+        assert_eq!(m.mask_count(), 4);
+        // Too many and too long names are dropped, never a panic.
+        let many: String = (0..20).map(|i| format!("graninit.mask=u{i} ")).collect();
+        assert_eq!(parse_cmdline(&many).mask_count(), CMDLINE_MASKS);
+        assert_eq!(parse_cmdline(&format!("graninit.mask={}", "x".repeat(100))).mask_count(), 0);
+        assert!(parse_cmdline("graninit.mask=").mask_count() == 0);
     }
 
 }

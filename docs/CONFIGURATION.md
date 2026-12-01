@@ -13,7 +13,8 @@ The syntax is a strict subset of TOML (`[section]`, `key = value`, basic/literal
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `log_dir` | string | `"/var/log/graninit"` | Directory for `graninit.log` and per-unit `<name>.log` files |
-| `log_max_bytes` | int | `8388608` (8 MiB) | Maximum log file size before rotating to `<name>.log.1` |
+| `log_max_bytes` | int | `8388608` (8 MiB) | Maximum size of a log file (units' and `graninit.log`) before it is rotated. At least 4096 |
+| `log_keep` | int | `1` | Rotated archives kept per log: `<name>.log.1` (newest) ... `<name>.log.N`, `0`..`32`. `0` keeps none: the full log is dropped. Both settings can also be given per unit |
 | `ctrl_alt_del` | string | `"reboot"` | Action on `SIGINT` (Ctrl-Alt-Del): `"reboot"`, `"poweroff"`, or `"ignore"`. PID 1 turns off the kernel's own immediate reset at boot, so the key always comes here (an orderly shutdown) |
 | `shutdown_timeout_ms` | int | `5000` | Grace period after `SIGTERM` before `SIGKILL` during shutdown |
 | `final_timeout_ms` | int | `1000` | After the ordered steps (services, `exec_stop`, hooks): how long the processes left get after `SIGTERM`, and then after the final `kill(-1, SIGKILL)` |
@@ -48,7 +49,8 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `type` | string | `"daemon"` | `"daemon"` (long-running supervised process) or `"oneshot"` (runs to exit 0) |
 | `exec` | array | — | Command and arguments (direct `execve`, no shell). A program without `/` is looked up once when the configuration loads, in the unit's `PATH` then `/usr/lib/systemd` and `/lib/systemd`; absolute paths (what `graninit import` writes) skip that |
 | `exec_stop` | array | — | Optional teardown command run in reverse start order during shutdown |
-| `builtin` | string | — | Work done by PID 1 itself: `"remount-rw"`, `"fstab"`, `"hostname"`, `"sysctl"`, `"linkup"`; or with a background helper: `"modules"`, `"vconsole-keymap"`, `"vconsole-font"` (see [Early boot](#early-boot-builtins)) |
+| `log_max_bytes`, `log_keep` | int | *(global)* | This unit's own rotation settings (see `[graninit]`) |
+| `builtin` | string | — | Work done by PID 1 itself: `"remount-rw"`, `"fstab"`, `"fstab-root"`, `"hostname"`, `"sysctl"`, `"linkup"`; or with a background helper: `"modules"`, `"vconsole-keymap"`, `"vconsole-font"` (see [Early boot](#early-boot-builtins)) |
 | `program` | string | *(searched)* | Helper of a `modules` / `vconsole-*` builtin (`modprobe`, `loadkeys`, `setfont`). Unset, it is searched for only when there is something to do |
 | `device` | string | — | Network interface name (required when `builtin = "linkup"`) |
 | `env` | inline table | `{}` | Per-unit environment variables (override `[env]` and `env_file`) |
@@ -96,13 +98,28 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 
 ---
 
+## Drop-ins and masks
+
+A unit file is never edited to change a setting: layers are applied over it, key by key, in this order (later wins):
+
+1. the unit in `<services_dir>/*.gran`;
+2. `<services_dir>/<unit>.d/*.conf`, by file name;
+3. `/etc/graninit/overrides.d/<unit>.d/*.conf`, by file name (the administrator's layer).
+
+A drop-in holds either `[<unit>]` and its keys or the keys alone. A scalar or array **replaces** the earlier value, `key = []` clears a list, an inline table (`env = { B = "2" }`) is merged entry by entry and `env = {}` clears it. A drop-in with an error is reported and skipped; the unit stays as the layers before it made it. They are read at boot and by `graninit daemon-reload`.
+
+A unit is **masked** by `/etc/graninit/overrides.d/<unit>.mask` (a link to `/dev/null`, or an empty file) or by `graninit.mask=` on the kernel command line: it is never started, `graninit status` shows `failed (masked)`, and what `needs` it fails.
+
+---
+
 ## Early boot builtins
 
 These read the files every distribution uses and fall back to the older per-distribution ones. Missing configuration costs one failed `open()` and no process.
 
 | Builtin | What it does |
 | --- | --- |
-| `fstab` | Remounts `/` with its fstab options (read-write unless `ro`). Runs `fsck -a` for entries whose sixth field (pass) is non-zero and that are not mounted yet, by pass number, each pass in parallel; `/` is checked only while it is still read-only. Pass `0` or a missing field means never checked (btrfs, XFS, ZFS, GRANFS ...). A failed check (exit 4 or more) leaves that filesystem unmounted (`/` read-only) and is logged. Then mounts local filesystems level by level, each level in parallel: `/home/user/data` waits for `/home`, a bind mount for its source. Skips `noauto`, `_netdev`, network and FUSE filesystems, then enables swap. `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=` resolve through `/dev/disk/by-*`; `\040` escapes are honoured |
+| `fstab-root` | Only the `/` line of `/etc/fstab`: remount (and `fsck`, as below), what must happen before the device manager runs. The other file systems are `graninit mount-local`'s (below), run as the unit `fstab` once devices exist |
+| `fstab` | Remounts `/` with its fstab options (read-write unless `ro`). Runs `fsck -a` for entries whose sixth field (pass) is non-zero and that are not mounted yet, by pass number, each pass in parallel; `/` is checked only while it is still read-only. Pass `0` or a missing field means never checked (btrfs, XFS, ZFS, GRANFS ...). A failed check (exit 4 or more) leaves that filesystem unmounted (`/` read-only) and is logged. Then mounts local filesystems level by level, each level in parallel: `/home/user/data` waits for `/home`, a bind mount for its source. Skips `noauto`, `_netdev`, network and FUSE filesystems, then enables swap. `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=` resolve through `/dev/disk/by-*` (spaces and other special characters in labels are written `\x20` there, as udev does), which only exist once the device manager has run: use `fstab-root` plus `graninit mount-local` rather than this single-pass builtin when a disk other than `/` is named that way; `\040` escapes are honoured |
 | `hostname` | First line of `/etc/hostname`; without that file, `hostname=` in `/etc/conf.d/hostname` (OpenRC); with neither, the kernel's name is kept |
 | `sysctl` | `*.conf` in `/etc/sysctl.d`, `/run/sysctl.d`, `/usr/local/lib/sysctl.d`, `/usr/lib/sysctl.d`, `/lib/sysctl.d` (a file overrides same-named ones in later directories; applied in file-name order), then `/etc/sysctl.conf`, written directly to `/proc/sys`. A key set again in a later file replaces the earlier setting. A key prefixed with `-` may fail silently. Globs (`net.ipv4.conf.*.rp_filter = 2`) set every matching key that has no setting of its own, and a value-less `-key` line excludes that key from globs, as systemd-sysctl does |
 | `linkup` | Sets `IFF_UP` on `device` with one rtnetlink request (`SIOCSIFFLAGS` on kernels without netlink sockets) |
@@ -136,6 +153,8 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit convert-systemd FILE [TIMER]` | Convert a systemd `.service` (and `.timer`) into `.gran` TOML |
 | `graninit import [--root DIR] [--out DIR] [--from auto\|systemd\|runit\|openrc\|sysv\|none] [--dry-run] [--force]` | Write units for the system under `--root` (default `/`) into `--out` (default `/etc/graninit/services.d`): `00-early.gran`, `10-devices.gran` (systemd-udevd, eudev or mdev), `20-system.gran` (D-Bus, ready once it accepts connections, and elogind), `50-<name>.gran` per enabled service of the current init system, `30-network-online.gran` when one of them orders itself after `network-online.target` (see `wait-online`), and `graninit.conf` with `[getty] program` if there is none. Never overwrites an existing file (unless `--force`) and never defines a unit twice; dependencies on units that do not exist are left out with a comment |
 | `graninit wait-online [--timeout SECONDS]` | Wait until there is a default route (IPv4 or IPv6) on an interface other than `lo`; exit `0` then, or `1` after `SECONDS` (default 30). Woken by rtnetlink route changes, no polling loop. It is what the `network-online` oneshot written by `import` runs unless NetworkManager is imported (then it runs `nm-online -q -t 30`); units are ordered `after` it, so an offline machine still boots |
+| `graninit mount-local [--timeout SECONDS]` | Mount the local file systems of `/etc/fstab` other than `/` and enable swap, once devices exist (the unit `fstab` that `import` writes runs it after `udev-trigger`). `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=` devices are waited for in `/dev/disk/by-*` up to `SECONDS` (default 5), then looked for by reading superblocks (ext2/3/4, XFS, btrfs, FAT, swap) and GPT/MBR partition tables, so it also works with BusyBox `mdev`, which makes no such links. Exits `1` if something not marked `nofail` failed |
+| `graninit tmpfiles [--create] [--remove] [--boot] [--root DIR] [--prefix PATH]... [FILE...]` | Apply `tmpfiles.d(5)` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and `/lib` `tmpfiles.d/*.conf` (a file name in an earlier directory hides the same name in a later one; an empty file or a link to `/dev/null` masks): types `d D q Q e f p L w z Z r R`, modifiers `+ ! - =`, specifiers `%t %T %V %S %C %L %u %U %g %G %h %H %m %b %v`, globs in `w z Z r R`. `--create` makes and adjusts, `--remove` removes (`r`, `R`, the contents of `D`), `--boot` also applies `!` lines. Never follows a symlink that is not owned by root (so a user cannot redirect a `/tmp` entry), stays on one file system when it recurses and goes at most 32 levels deep. Ages are ignored: nothing is cleaned by age. Types needing more (`C`, `c`, `b`, `a`, `h`...) are counted and skipped. The `tmpfiles` unit that `import` writes runs it with `--create --remove --boot` |
 | `graninit selftest` | Exercise every Linux kernel interface `graninit` depends on |
 
 Pass `--tsv` to any command for script-friendly tab-separated output.
@@ -146,3 +165,6 @@ Pass `--tsv` to any command for script-friendly tab-separated output.
 
 - `single`, `rescue`, `graninit.rescue`, `graninit-rescue`: boot only units with `rescue = true` plus `rescue-sh` on `/dev/console`.
 - `quiet`, `graninit.quiet`, `graninit-quiet`: suppress routine boot progress on `/dev/console`.
+- `graninit.debug`, `graninit.debug=1|true`: debug logging, as `debug = true` (`graninit.debug=0` leaves it to the configuration).
+- `graninit.mask=NAME[,NAME...]` (repeatable, up to 8 names of 48 characters): units that are never started, whatever the configuration, so a crashing unit cannot keep the machine from booting. `graninit status NAME` shows them as failed (`masked`) and what needs them fails with a reason.
+- `graninit.unit=rescue`: same as `rescue`. Other values are recorded for named targets.

@@ -13,7 +13,7 @@ use crate::ctl::Ctl;
 use crate::exec::{EnvBlock, ExecSetup, SpawnError, SpawnPool, Stage};
 use crate::fmt::Out;
 use crate::heap::{MmapBuf, MmapRegion};
-use crate::loader::{self, NameIndex};
+use crate::loader::{self, LoadOpts, NameIndex};
 use crate::shutdown::Shutdown;
 use crate::sys::{self, EpollEvent, RawFd};
 use crate::time;
@@ -149,6 +149,12 @@ pub struct Manager {
     pub(crate) owner: u32,
     /// `graninit check`: collect problems instead of printing them.
     pub silent: bool,
+    /// What the kernel command line asked for: kept for `daemon-reload`.
+    pub(crate) cli: crate::boot::Cmdline,
+    /// Bytes `flush_log` has written so far (the caller takes differences).
+    pub(crate) log_flushed: u64,
+    /// Size of `graninit.log` (rotated at `log_max_bytes`).
+    pub(crate) selflog_written: u64,
 }
 
 struct BootPool {
@@ -208,6 +214,9 @@ impl Manager {
             rescue: false,
             owner: sys::geteuid(),
             silent: false,
+            cli: crate::boot::Cmdline::default(),
+            log_flushed: 0,
+            selflog_written: 0,
         };
         m.fd_register(sigfd, FD_SIGNAL, 0, sys::EPOLIN)?;
         Ok(m)
@@ -266,9 +275,33 @@ impl Manager {
         out.push_str("debug: ");
         out.push_bytes(bytes);
         out.push_str("\n");
-        if let Some(fd) = self.selflog {
-            let _ = sys::write_all(fd, out.as_bytes());
+        self.selflog_write(out.as_bytes());
+    }
+
+    /// Writes to `graninit.log` and rotates it like a unit's log (`log_max_bytes`,
+    /// `log_keep`). Paths are built on the stack: nothing here allocates.
+    pub(crate) fn selflog_write(&mut self, text: &[u8]) {
+        let Some(fd) = self.selflog else { return };
+        if sys::write_all(fd, text).is_ok() {
+            self.selflog_written += text.len() as u64;
         }
+        if self.selflog_written > self.cfg.log_max_bytes {
+            let mut path = [0u8; 512];
+            let n = self.selflog_path(&mut path);
+            if let Some(fd) = self.selflog.take() {
+                sys::close_quiet(fd);
+            }
+            crate::supervise::rotate_files(&path[..n], self.cfg.log_keep);
+            self.selflog_written = 0;
+            self.open_selflog();
+        }
+    }
+
+    fn selflog_path(&self, buf: &mut [u8; 512]) -> usize {
+        let mut out = Out::new(buf);
+        out.push_str(self.cfg.log_dir.trim_end_matches('/'));
+        out.push_str("/graninit.log");
+        out.len()
     }
 
     /// Routine progress; shown on the console unless `quiet = true`.
@@ -285,9 +318,7 @@ impl Manager {
         if !self.cfg.quiet {
             let _ = sys::write_all(self.console, text);
         }
-        if let Some(fd) = self.selflog {
-            let _ = sys::write_all(fd, text);
-        }
+        self.selflog_write(text);
     }
 
     /// Something the operator must see; always printed.
@@ -305,9 +336,7 @@ impl Manager {
         if self.selflog.is_none() {
             self.open_selflog();
         }
-        if let Some(fd) = self.selflog {
-            let _ = sys::write_all(fd, text);
-        }
+        self.selflog_write(text);
     }
 
     pub(crate) fn open_selflog(&mut self) {
@@ -320,10 +349,8 @@ impl Manager {
             return;
         }
         let mut path_buf = [0u8; 512];
-        let mut out = Out::new(&mut path_buf);
-        out.push_str(self.cfg.log_dir.trim_end_matches('/'));
-        out.push_str("/graninit.log");
-        let path = out.as_bytes();
+        let n = self.selflog_path(&mut path_buf);
+        let path = &path_buf[..n];
         let flags = sys::o::WRONLY | sys::o::CREAT | sys::o::APPEND;
         match sys::open(path, flags, 0o640) {
             Ok(fd) => self.selflog = Some(fd),
@@ -333,6 +360,16 @@ impl Manager {
             }
             Err(_) => {}
         }
+        if let Some(fd) = self.selflog {
+            self.selflog_written = sys::fstat(fd).map(|s| s.size).unwrap_or(0);
+        }
+    }
+
+    /// Unit files, drop-ins and masks (`overrides.d`, `graninit.mask=`).
+    fn load_units(&self, errors: &mut Vec<String>) -> loader::Loaded {
+        let masks: Vec<String> = (0..self.cli.mask_count()).map(|i| self.cli.mask(i).to_string()).collect();
+        let opts = LoadOpts { overrides: Some(loader::OVERRIDES_DIR), masks: &masks };
+        loader::load_with(&self.cfg.services_dirs, &opts, errors)
     }
 
     // ------------------------------------------------------------------ load
@@ -355,7 +392,7 @@ impl Manager {
         }
 
         let mut errors: Vec<String> = Vec::new();
-        let loaded = loader::load(&self.cfg.services_dirs, &mut errors);
+        let loaded = self.load_units(&mut errors);
         let mut cfgs = loaded.units;
         let n_user = cfgs.len();
 
@@ -470,6 +507,12 @@ impl Manager {
     fn build_unit(&mut self, cfg: UnitCfg, shared_env: &Rc<EnvBlock>) -> Result<Unit, String> {
         let name = cfg.name.clone();
         let mut cfg = cfg;
+        if cfg.masked {
+            let mut u = Unit::new(cfg);
+            u.state = State::Failed;
+            u.last = Last::Masked;
+            return Ok(u);
+        }
         if !cfg.create_dirs().is_empty() {
             cfg.normalize_create_dirs(crate::config::run_alias_holds);
         }
@@ -566,11 +609,7 @@ impl Manager {
             p.push(b'/');
             p.extend_from_slice(nb);
             p.extend_from_slice(b".log");
-            let mut r = Vec::with_capacity(p.len() + 2);
-            r.extend_from_slice(&p);
-            r.extend_from_slice(b".1");
             u.log_path = Some(p);
-            u.log_rotated = Some(r);
         }
         Ok(u)
     }
@@ -738,6 +777,9 @@ impl Manager {
     }
 
     pub(crate) fn request_start(&mut self, idx: u32) {
+        if self.units[idx as usize].cfg.masked {
+            return;
+        }
         let state = self.units[idx as usize].state;
         match state {
             State::Dead | State::Failed => {
@@ -925,7 +967,12 @@ impl Manager {
                 }
                 r
             }
-            Some(Builtin::Fstab) => match crate::builtins::mount_fstab(b"/etc/fstab", crate::builtins::FsckIo { stdin: self.devnull, out: self.console }) {
+            Some(b @ (Builtin::Fstab | Builtin::FstabRoot)) => match crate::builtins::mount_fstab_scoped(
+                b"/etc/fstab",
+                crate::builtins::FsckIo { stdin: self.devnull, out: self.console },
+                if *b == Builtin::Fstab { crate::builtins::Scope::All } else { crate::builtins::Scope::RootOnly },
+                None,
+            ) {
                 Ok((mounted, problems)) => {
                     self.open_selflog();
                     for p in &problems {
@@ -1292,8 +1339,10 @@ impl Manager {
         let mut errors: Vec<String> = Vec::new();
         if let Some(cfg) = crate::init::load_config(&mut errors) {
             self.cfg = cfg;
+            self.cfg.debug |= self.cli.debug;
+            self.cfg.quiet |= self.cli.quiet;
         }
-        let loaded = loader::load(&self.cfg.services_dirs, &mut errors);
+        let loaded = self.load_units(&mut errors);
         let mut cfgs = loaded.units;
         let n_user = cfgs.len();
 
@@ -1355,7 +1404,7 @@ impl Manager {
                     preserved_partials.push((pos, old_slab[base..base + old_len].to_vec()));
                 }
                 // Preserve live runtime state and open descriptors.
-                if dst.last != Last::Invalid || old.pid != 0 {
+                if (dst.last != Last::Invalid && dst.last != Last::Masked) || old.pid != 0 {
                     dst.state = old.state;
                     dst.want = old.want;
                     dst.pid = old.pid;
@@ -1385,7 +1434,6 @@ impl Manager {
                     dst.notify = old.notify.take();
                     dst.log = old.log.take();
                     dst.log_path = old.log_path.take();
-                    dst.log_rotated = old.log_rotated.take();
                     dst.log_warned = old.log_warned;
                     dst.cfg.output = old.cfg.output;
                 }

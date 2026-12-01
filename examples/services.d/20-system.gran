@@ -9,7 +9,7 @@
 exec = ["dbus-daemon", "--system", "--nofork", "--nopidfile", "--print-address=3"]
 ready = "notify"
 create_dirs = ["/run/dbus"]
-after = ["fstab", "hostname", "udev-trigger"]
+after = ["fstab", "tmpfiles", "hostname", "udev-trigger"]
 limit_nofile = 65536
 
 [sshd]

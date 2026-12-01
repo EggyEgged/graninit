@@ -39,6 +39,19 @@ impl Table {
         Some(self.entries.remove(i).1)
     }
 
+    /// Applies a drop-in over this table, key by key: a scalar or array
+    /// replaces the earlier value (an empty array clears it), a non-empty
+    /// inline table (`env`) is merged entry by entry and an empty one clears.
+    pub fn merge_overlay(&mut self, overlay: Table) {
+        for (key, value) in overlay.entries {
+            match (self.get_mut(&key), value) {
+                (Some(Value::Table(base)), Value::Table(over)) if !over.entries.is_empty() => base.merge_overlay(over),
+                (Some(slot), value) => *slot = value,
+                (None, value) => self.entries.push((key, value)),
+            }
+        }
+    }
+
     fn insert(&mut self, key: String, value: Value) -> Result<(), String> {
         if self.get(&key).is_some() {
             return Err(format!("duplicate key '{key}'"));
@@ -502,6 +515,9 @@ pub enum Builtin {
     RemountRw,
     /// Remount `/` rw, mount local `/etc/fstab` filesystems, and enable swap.
     Fstab,
+    /// Only the `/` entry of `/etc/fstab` (remount, `fsck`): what must be done
+    /// before the device manager runs. `graninit mount-local` does the rest.
+    FstabRoot,
     /// Load `/etc/modules-load.d/*.conf` (and `/etc/modules`) with one
     /// background `modprobe -a`.
     Modules,
@@ -581,6 +597,8 @@ pub struct UnitCfg {
     pub cron: Option<crate::time::CronSpec>,
     /// Whether a scheduled (`cron`/`every`) unit also runs immediately at boot.
     pub on_boot: bool,
+    /// Masked (`overrides.d/NAME.mask` or `graninit.mask=`): never started.
+    pub masked: bool,
     /// Started at boot (false: only on request).
     pub boot: bool,
     /// Also started in rescue mode.
@@ -597,11 +615,25 @@ pub struct UnitExtra {
     /// Directories created (and given to `user`) before every start, like
     /// systemd's `RuntimeDirectory=`/`StateDirectory=`.
     pub create_dirs: Vec<String>,
+    /// `log_max_bytes` of this unit's log (default: the global one).
+    pub log_max_bytes: Option<u64>,
+    /// `log_keep` of this unit's log (default: the global one).
+    pub log_keep: Option<u8>,
 }
 
 impl UnitCfg {
     pub fn program(&self) -> Option<&str> {
         self.extra.as_ref().and_then(|e| e.program.as_deref())
+    }
+
+    /// Size at which this unit's log is rotated.
+    pub fn log_max_bytes(&self, global: u64) -> u64 {
+        self.extra.as_ref().and_then(|e| e.log_max_bytes).unwrap_or(global)
+    }
+
+    /// Archives (`.1` ... `.N`) kept of this unit's log.
+    pub fn log_keep(&self, global: u8) -> u8 {
+        self.extra.as_ref().and_then(|e| e.log_keep).unwrap_or(global)
     }
 
     pub fn create_dirs(&self) -> &[String] {
@@ -657,6 +689,7 @@ impl UnitCfg {
             every_ns: None,
             cron: None,
             on_boot: true,
+            masked: false,
             boot: true,
             rescue: false,
         }
@@ -687,6 +720,8 @@ pub struct GettyCfg {
 pub struct GlobalCfg {
     pub log_dir: String,
     pub log_max_bytes: u64,
+    /// Rotated log files kept per log (`<name>.log.1` ... `.N`).
+    pub log_keep: u8,
     pub ctrl_alt_del: CtrlAltDel,
     pub shutdown_timeout_ms: u32,
     pub final_timeout_ms: u32,
@@ -706,6 +741,7 @@ impl Default for GlobalCfg {
         GlobalCfg {
             log_dir: "/var/log/graninit".to_string(),
             log_max_bytes: 8 << 20,
+            log_keep: 1,
             ctrl_alt_del: CtrlAltDel::Reboot,
             shutdown_timeout_ms: 5_000,
             final_timeout_ms: 1_000,
@@ -984,6 +1020,10 @@ impl GlobalCfg {
                                 Value::Int(i) if (4096..=1 << 40).contains(&i) => cfg.log_max_bytes = i as u64,
                                 _ => return Err(format!("{w}: 'log_max_bytes' must be an integer number of bytes")),
                             },
+                            "log_keep" => match v {
+                                Value::Int(i) if (0..=32).contains(&i) => cfg.log_keep = i as u8,
+                                _ => return Err(format!("{w}: 'log_keep' must be an integer 0..=32")),
+                            },
                             "ctrl_alt_del" => {
                                 cfg.ctrl_alt_del = match want_str(&key, &v, &w)? {
                                     "reboot" => CtrlAltDel::Reboot,
@@ -1065,6 +1105,7 @@ impl UnitCfg {
                         "linkup" => Builtin::LinkUp(String::new()),
                         "remount-rw" => Builtin::RemountRw,
                         "fstab" => Builtin::Fstab,
+                        "fstab-root" => Builtin::FstabRoot,
                         "modules" => Builtin::Modules,
                         "vconsole-keymap" => Builtin::VconsoleKeymap,
                         "vconsole-font" => Builtin::VconsoleFont,
@@ -1088,6 +1129,14 @@ impl UnitCfg {
                     }
                     u.extra_mut().create_dirs = dirs;
                 }
+                "log_max_bytes" => match v {
+                    Value::Int(i) if (4096..=1 << 40).contains(&i) => u.extra_mut().log_max_bytes = Some(i as u64),
+                    _ => return Err(format!("{}: 'log_max_bytes' must be an integer number of bytes (4096 or more)", w())),
+                },
+                "log_keep" => match v {
+                    Value::Int(i) if (0..=32).contains(&i) => u.extra_mut().log_keep = Some(i as u8),
+                    _ => return Err(format!("{}: 'log_keep' must be an integer 0..=32", w())),
+                },
                 "env" => u.env = want_env(&v, &w())?,
                 "env_file" => u.env_file = want_names(&key, &v, &w())?,
                 "chdir" => u.chdir = Some(want_str(&key, &v, &w())?.to_string()),
@@ -1498,6 +1547,33 @@ cgroup_delegate = true
             let src = format!("[u]\nexec = [\"x\"]\ncreate_dirs = [\"{bad}\"]\n");
             assert!(one_unit(src.as_bytes()).unwrap_err().contains("create_dirs"), "{bad}");
         }
+    }
+
+    #[test]
+    fn drop_ins_merge_key_by_key() {
+        let parse_tbl = |s: &str| parse(s.as_bytes()).unwrap();
+        let mut base = parse_tbl("[a]\nexec = [\"/bin/x\"]\nrestart = \"always\"\nneeds = [\"p\", \"q\"]\nenv = { A = \"1\", B = \"2\" }\n");
+        let Some(Value::Table(a)) = base.get_mut("a") else { panic!() };
+        a.merge_overlay(parse_tbl("restart = \"never\"\nneeds = []\nenv = { B = \"3\", C = \"4\" }\nnice = 5\n"));
+        let u = UnitCfg::from_table("a", a.clone(), "f").unwrap();
+        assert_eq!((u.restart, u.nice), (Restart::Never, Some(5)));
+        assert!(u.needs.is_empty(), "an empty array clears");
+        assert_eq!(u.env, vec![("A".to_string(), "1".to_string()), ("B".to_string(), "3".to_string()), ("C".to_string(), "4".to_string())]);
+        a.merge_overlay(parse_tbl("env = {}\n"));
+        assert!(UnitCfg::from_table("a", a.clone(), "f").unwrap().env.is_empty(), "an empty table clears env");
+    }
+
+    #[test]
+    fn log_rotation_settings() {
+        let g = GlobalCfg::from_table(parse(b"[graninit]\nlog_keep = 5\nlog_max_bytes = 65536\n").unwrap(), "c").unwrap();
+        assert_eq!((g.log_keep, g.log_max_bytes), (5, 65536));
+        assert_eq!(GlobalCfg::default().log_keep, 1);
+        assert!(GlobalCfg::from_table(parse(b"[graninit]\nlog_keep = 33\n").unwrap(), "c").is_err());
+        let u = one_unit(b"[n]\nexec = [\"x\"]\nlog_keep = 3\nlog_max_bytes = 8192\n").unwrap();
+        assert_eq!((u.log_keep(1), u.log_max_bytes(1 << 20)), (3, 8192));
+        let d = one_unit(b"[n]\nexec = [\"x\"]\n").unwrap();
+        assert_eq!((d.log_keep(7), d.log_max_bytes(9999)), (7, 9999));
+        assert!(one_unit(b"[n]\nexec = [\"x\"]\nlog_max_bytes = 10\n").is_err());
     }
 
     #[test]

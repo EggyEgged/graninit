@@ -1597,6 +1597,174 @@ def inherit_stdout_survives_cloexec(t):
     t.info("PID 1 started without fd 1: its replacement is inheritable and the service has a stdout")
 
 
+def tmpfiles_and_dropins(t):
+    """`graninit tmpfiles` (as the imported oneshot runs it) and drop-in overrides."""
+    units = {
+        "05-tmpfiles.gran": unit("tmpfiles", 'exec = ["/bin/graninit", "tmpfiles", "--create", "--remove", "--boot"]\ntype = "oneshot"'),
+        "envprobe.gran": unit("envprobe", 'exec = ["/bin/sh", "-c", "echo \\"$GREETING\\" > /marks/greeting"]\ntype = "oneshot"\nenv = { GREETING = "base", KEEP = "yes" }\nafter = ["tmpfiles"]'),
+        "keepme.gran": daemon("keepme", 'restart = "never"'),
+        "off.gran": daemon("off"),
+    }
+    rfs = Rootfs("tmpfiles", CONF, units)
+    # The administrator's layer: a drop-in next to the unit, one in overrides.d
+    # (which wins), and a mask.
+    write(rfs.path("etc/graninit/services.d/envprobe.d/10-greeting.conf"), 'env = { GREETING = "from-dropin" }\n')
+    write(rfs.path("etc/graninit/overrides.d/envprobe.d/20-admin.conf"), '[envprobe]\nenv = { GREETING = "from-admin" }\n')
+    os.makedirs(rfs.path("etc/graninit/overrides.d"), exist_ok=True)
+    os.symlink("/dev/null", rfs.path("etc/graninit/overrides.d/off.mask"))
+    # What there is to do: lines in /etc and /usr/lib (the /etc file wins by name).
+    for d in ("marks/tf/clean/sub", "marks/tf/gone/deep"):
+        os.makedirs(rfs.path(d), exist_ok=True)
+    write(rfs.path("marks/tf/clean/sub/f"), "x")
+    write(rfs.path("marks/tf/gone/deep/f"), "x")
+    write(rfs.path("marks/tf/old"), "x")
+    write(rfs.path("marks/tf/adjust"), "x", 0o666)
+    write(rfs.path("marks/tf/wfile"), "old content")
+    write(rfs.path("etc/tmpfiles.d/test.conf"), """
+# type path mode user group age argument
+d /marks/tf/dir 0750 svc svc - -
+f /marks/tf/file 0640 - - - hello\\n
+f /marks/tf/file 0600 - - - ignored: the first line for a path wins
+L /marks/tf/link - - - - /marks/tf/file
+d! /marks/tf/bootonly 0700 - - -
+d /var/run/tf-alias 0755 - - -
+D /marks/tf/clean 0755 - - -
+R /marks/tf/gone - - - -
+r /marks/tf/old
+z /marks/tf/adjust 0640 - - -
+w /marks/tf/wfile - - - - \\x21
+C /marks/tf/copy - - - - /etc/hostname
+d /marks/tf/ro-%H 0755 - - -
+""")
+    write(rfs.path("usr/lib/tmpfiles.d/test.conf"), "d /marks/tf/shadowed 0755 - - -\n")
+    write(rfs.path("usr/lib/tmpfiles.d/other.conf"), "d /marks/tf/from-usr 0755 - - -\n")
+    m = Machine(rfs)
+    rfs.marks(["keepme"])
+    m.wait_state("tmpfiles", ("done",))
+    m.wait_state("envprobe", ("done",))
+
+    def mode(rel):
+        return os.stat(rfs.path(rel)).st_mode & 0o7777
+
+    check(mode("marks/tf/dir") == 0o750, f"d: {mode('marks/tf/dir'):o}")
+    st = os.stat(rfs.path("marks/tf/dir"))
+    check((st.st_uid, st.st_gid) == (991, 991), f"d owner: {st.st_uid}:{st.st_gid}")
+    with open(rfs.path("marks/tf/file")) as f:
+        check(f.read() == "hello\n", "f wrote its argument once")
+    with open(rfs.path("marks/tf/wfile")) as f:
+        check(f.read() == "!", "w replaces the content")
+    check(mode("marks/tf/file") == 0o640, "the first line for a path wins (f 0640)")
+    check(os.readlink(rfs.path("marks/tf/link")) == "/marks/tf/file", "L")
+    check(os.path.isdir(rfs.path("marks/tf/bootonly")), "d! should apply with --boot")
+    check(os.path.isdir(rfs.path("marks/tf/clean")) and not os.listdir(rfs.path("marks/tf/clean")), "D --remove empties the directory")
+    check(not os.path.exists(rfs.path("marks/tf/gone")), "R")
+    check(not os.path.exists(rfs.path("marks/tf/old")), "r")
+    check(mode("marks/tf/adjust") == 0o640, "z")
+    check(os.path.isdir(rfs.path("marks/tf/from-usr")), "a file only in /usr/lib/tmpfiles.d is read")
+    check(not os.path.exists(rfs.path("marks/tf/shadowed")), "/etc/tmpfiles.d/test.conf hides /usr/lib/tmpfiles.d/test.conf")
+    import socket
+    check(os.path.isdir(rfs.path("marks/tf/ro-" + socket.gethostname())), "%H")
+    log = open(rfs.path("var/log/graninit/tmpfiles.log")).read()
+    check("lines applied" in log and "not supported and skipped: C" in log, f"summary: {log}")
+
+    # Drop-ins: overrides.d is applied after the unit's own directory.
+    check(open(rfs.path("marks/greeting")).read().strip() == "from-admin", f"drop-in: {open(rfs.path('marks/greeting')).read()!r}")
+    st = m.status("off")
+    check(st["state"] == "failed" and "masked" in st["last"], f"mask: {st}")
+    check(not os.path.exists(rfs.mark("off")), "a masked unit was started")
+    check(m.ctl("start", "off").returncode != 0 or m.status("off")["state"] == "failed", "start of a masked unit")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated after boot: {s}")
+
+    # A drop-in edited later is picked up by daemon-reload.
+    write(rfs.path("etc/graninit/overrides.d/envprobe.d/20-admin.conf"), 'env = { GREETING = "reloaded" }\n')
+    r = m.ctl("daemon-reload")
+    check(r.returncode == 0, f"daemon-reload: {r.stdout} {r.stderr}")
+    r = m.ctl("restart", "envprobe")
+    check(r.returncode == 0, f"restart: {r.stdout} {r.stderr}")
+    m.wait_state("envprobe", ("done",))
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and open(rfs.path("marks/greeting")).read().strip() != "reloaded":
+        time.sleep(0.02)
+    check(open(rfs.path("marks/greeting")).read().strip() == "reloaded", "daemon-reload did not apply the edited drop-in")
+    # A second run of tmpfiles changes nothing and fails nothing.
+    m.ctl("restart", "tmpfiles")
+    st = m.wait_state("tmpfiles", ("done", "failed"))
+    check(st["state"] == "done", f"second tmpfiles run: {st}")
+
+
+def log_rotation_multi_and_selflog(t):
+    """log_keep archives, per-unit overrides, graninit.log rotation and the
+    final unterminated line."""
+    conf = CONF.replace('debug = true', 'debug = true\nlog_max_bytes = 4096\nlog_keep = 3')
+    units = {
+        "chatty.gran": unit("chatty", 'exec = ["/bin/sh", "/spam.sh"]\ntype = "oneshot"'),
+        "tiny.gran": unit("tiny", 'exec = ["/bin/sh", "/spam.sh"]\ntype = "oneshot"\nlog_keep = 0'),
+        "wide.gran": unit("wide", 'exec = ["/bin/sh", "/spam.sh"]\ntype = "oneshot"\nlog_keep = 6\nlog_max_bytes = 8192'),
+        "partial.gran": unit("partial", 'exec = ["/bin/sh", "-c", "printf last-unterminated-line"]\ntype = "oneshot"'),
+        "ping.gran": unit("ping", 'exec = ["/bin/sh", "-c", "true"]\ntype = "oneshot"'),
+        "up.gran": daemon("up"),
+    }
+    rfs = Rootfs("logrot", conf, units)
+    # ~100 KB in chunks of ~1.7 KB: rotation is decided per read, so the
+    # output must not arrive in one burst.
+    write(rfs.path("spam.sh"), "#!/bin/sh\ni=0\npad=$(printf '%0150d' 0)\nwhile [ $i -lt 600 ]; do echo \"$i $pad\"; i=$((i+1)); [ $((i % 10)) = 0 ] && sleep 0.01; done\nexit 0\n", 0o755)
+    m = Machine(rfs)
+    rfs.marks(["up"])
+    for n in ("chatty", "tiny", "wide", "partial"):
+        m.wait_state(n, ("done",))
+    time.sleep(0.3)
+    logs = rfs.path("var/log/graninit")
+    have = lambda n: os.path.exists(os.path.join(logs, n))
+    check(have("chatty.log.1") and have("chatty.log.2") and have("chatty.log.3"), f"log_keep = 3: {sorted(os.listdir(logs))}")
+    check(not have("chatty.log.4"), "log_keep = 3 kept a fourth archive")
+    check(not have("tiny.log.1"), "log_keep = 0 keeps no archive")
+    check(have("wide.log.5") and not have("wide.log.7"), f"per-unit log_keep = 6: {sorted(os.listdir(logs))}")
+    check(not have("chatty.log") or os.path.getsize(os.path.join(logs, "chatty.log")) < 4096 + 2000, "the live log grew past log_max_bytes")
+    check("last-unterminated-line" in open(os.path.join(logs, "partial.log")).read(), "the last line without a newline was lost")
+
+    # graninit.log is capped too (debug = true makes it talkative).
+    for _ in range(80):
+        m.ctl("restart", "ping")
+    time.sleep(0.3)
+    check(have("graninit.log.1"), f"graninit.log was never rotated: {sorted(os.listdir(logs))}")
+    check(os.path.getsize(os.path.join(logs, "graninit.log")) < 4096 + 400, "graninit.log grew past log_max_bytes")
+    check(not have("graninit.log.4"), "graninit.log kept more than log_keep archives")
+
+    # reopen-logs also lets go of graninit.log.
+    os.rename(os.path.join(logs, "graninit.log"), os.path.join(logs, "graninit.log.moved"))
+    r = m.ctl("reopen-logs")
+    check(r.returncode == 0, f"reopen-logs: {r.stdout} {r.stderr}")
+    m.ctl("restart", "ping")
+    time.sleep(0.2)
+    check(have("graninit.log") and os.path.getsize(os.path.join(logs, "graninit.log")) > 0, "graninit.log was not reopened")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated while rotating: {s}")
+
+
+def cmdline_overrides(t):
+    """graninit.debug and graninit.mask= on the kernel command line."""
+    conf = CONF.replace("debug = true", "debug = false")
+    units = {"badsvc.gran": daemon("badsvc"), "goodsvc.gran": daemon("goodsvc"), "needy.gran": daemon("needy", 'after = ["badsvc"]')}
+    rfs = Rootfs("cmdline", conf, units)
+    m = Machine(rfs, init_args="graninit.debug graninit.mask=badsvc,other")
+    rfs.marks(["goodsvc"])
+    check(not os.path.exists(rfs.mark("badsvc")), "a masked unit was started")
+    st = m.status("badsvc")
+    check(st["state"] == "failed" and "masked" in st["last"], f"masked unit: {st}")
+    time.sleep(0.2)
+    log = open(rfs.path("var/log/graninit/graninit.log")).read()
+    check("debug:" in log, "graninit.debug did not turn debug logging on")
+    # Without the options the same configuration starts everything.
+    m.stop()
+    rfs2 = Rootfs("cmdline2", conf, units)
+    m2 = Machine(rfs2)
+    rfs2.marks(["goodsvc", "badsvc"])
+    time.sleep(0.2)
+    log2 = open(rfs2.path("var/log/graninit/graninit.log")).read()
+    check("debug:" not in log2, "debug logging without being asked for")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -1628,6 +1796,9 @@ SCENARIOS = [
     running_scheduled_job_stops,
     group_stragglers_are_killed,
     inherit_stdout_survives_cloexec,
+    tmpfiles_and_dropins,
+    log_rotation_multi_and_selflog,
+    cmdline_overrides,
 ]
 
 
