@@ -41,14 +41,16 @@ Every init system is launched via [bench/launch.c](../bench/launch.c) inside an 
 
 | Init System | Boot to Ready | First Up | Spread | Procs | Tree PSS | PID 1 RSS | Idle CPU | Respawn | Status | Teardown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **graninit (default)** | **1.39 ms** | **1.01 ms** | **0.35 ms** | **11** | **561 KiB** | **292 KiB** | **0.000 ms/s** | **0.93 ms** | **4.11 ms** | **14.2 ms** |
+| **graninit (default)**¹ | **1.77 ms** | **1.34 ms** | **0.44 ms** | **11** | **619 KiB** | **344 KiB** | **0.000 ms/s** | **0.98 ms** | **2.73 ms** | **12.4 ms** |
 | **graninit (`output=null`)** | **1.52 ms** | **1.23 ms** | **0.30 ms** | **11** | **557 KiB** | **292 KiB** | **0.000 ms/s** | **0.67 ms** | **4.50 ms** | **15.1 ms** |
 | busybox | 3.79 ms | 2.43 ms | 1.47 ms | 11 | 1,350 KiB | 912 KiB | 0.000 ms/s | 1001.02 ms | n/a | 2020.9 ms |
 | dinit | 4.90 ms | 3.70 ms | 1.17 ms | 11 | 4,590 KiB | 4,152 KiB | 0.000 ms/s | 1.28 ms | 6.15 ms | 1074.0 ms |
 | s6 (`s6-linux-init`) | 24.55 ms | 22.18 ms | 2.37 ms | 27 | 4,212 KiB | 1,708 KiB | 0.000 ms/s | 1003.99 ms | 4.93 ms | 3076.8 ms |
 | openrc | 149.54 ms | 147.27 ms | 3.90 ms | 21 | 2,370 KiB | 968 KiB | 0.000 ms/s | 1.20 ms | n/a | 2119.7 ms |
 | systemd (v255.4) | 195.40 ms | 188.67 ms | 7.83 ms | 12 | 17,610 KiB | 12,128 KiB | 0.056 ms/s | 11.58 ms | n/a | 113.8 ms |
-| runit | 1030.32 ms | 1027.45 ms | 2.86 ms | 22 | 3,741 KiB | 648 KiB | 0.120 ms/s | 2.73 ms | 4.19 ms | 1475.5 ms |
+| runit¹ | 1036.97 ms | 1032.93 ms | 3.52 ms | 22 | 3,773 KiB | 652 KiB | 0.090 ms/s | 2.34 ms | 3.21 ms | 1473.5 ms |
+
+¹ Re-measured on the Void image with the audit-fix build (7 repeats, median; `graninit` and `runit` only): [microbench.json](../bench/results/microbench.json). The other rows are from the 5-repeat run of an earlier build.
 
 Raw JSON: [void_10svc.json](../bench/results/void_10svc.json), [alpine_10svc.json](../bench/results/alpine_10svc.json), [deb_10svc.json](../bench/results/deb_10svc.json)
 
