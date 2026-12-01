@@ -1580,6 +1580,16 @@ pub fn network_online_spec(root: &str, units: &[String]) -> Option<Spec> {
     Some(s)
 }
 
+/// Units that configure the network: what `network-online` can wait for.
+pub fn is_network_daemon(name: &str) -> bool {
+    matches!(
+        name,
+        "NetworkManager" | "dhcpcd" | "dhclient" | "udhcpc" | "wpa_supplicant" | "connman" | "iwd" | "networking" | "netifrc" | "network" | "dhcpcd-eth0" | "systemd-networkd"
+    ) || name.starts_with("net.")
+        || name.starts_with("dhcpcd@")
+        || name.starts_with("wpa_supplicant@")
+}
+
 /// The graninit.conf written when there is none.
 pub fn default_conf(getty: Option<&str>) -> String {
     let mut s = String::from(
@@ -1694,7 +1704,13 @@ pub fn plan(opts: &Options, notes: &mut Vec<String>) -> (Vec<Output>, Option<Sou
         }
     }
     let online_defined = newly.contains(&NETWORK_ONLINE.to_string()) || existing.iter().any(|(n, _)| n == NETWORK_ONLINE);
-    if online_wanted && !online_defined {
+    // Waiting for a network that nothing imported brings up would only cost
+    // 30 s at every boot (a VM without a NIC, a machine whose network is
+    // configured elsewhere): no network daemon, no `network-online`.
+    let net_daemon = newly.iter().chain(existing.iter().map(|(n, _)| n)).any(|n| is_network_daemon(n));
+    if online_wanted && !online_defined && !net_daemon {
+        notes.push(format!("{NETWORK_ONLINE}: no network daemon is imported (NetworkManager, dhcpcd, wpa_supplicant, connman, iwd, ifupdown...), so nothing would bring the network up; units ordered after network-online.target start without waiting"));
+    } else if online_wanted && !online_defined {
         match network_online_spec(root, &newly) {
             Some(spec) => take("30-network-online.gran".to_string(), vec![spec], &mut newly, &mut files, notes),
             None => notes.push(format!("{NETWORK_ONLINE}: neither nm-online nor graninit is installed here; units ordered after network-online.target start without waiting")),
@@ -1892,6 +1908,15 @@ mod tests {
     /// (Wants= + After=), one with Requires=.
     fn wants_network(t: &Tree) {
         let lib = "usr/lib/systemd/system";
+        t.exe("usr/bin/dhcpcd");
+        t.file(&format!("{lib}/dhcpcd.service"), "[Service]\nExecStart=/usr/bin/dhcpcd -B\n");
+        t.link("etc/systemd/system/multi-user.target.wants/dhcpcd.service", &format!("/{lib}/dhcpcd.service"));
+        wants_network_without_daemon(t);
+    }
+
+    /// The same two services, with nothing that brings the network up.
+    fn wants_network_without_daemon(t: &Tree) {
+        let lib = "usr/lib/systemd/system";
         t.exe("usr/bin/nginx").exe("usr/bin/rsyncd");
         t.file(&format!("{lib}/nginx.service"), "[Unit]\nWants=network-online.target\nAfter=network-online.target network.target\n[Service]\nExecStart=/usr/bin/nginx\n");
         t.file(&format!("{lib}/rsyncd.service"), "[Unit]\nRequires=network-online.target\n[Service]\nExecStart=/usr/bin/rsyncd --no-detach\n");
@@ -1964,6 +1989,17 @@ mod tests {
         assert!(!files.iter().any(|(n, _)| n == "30-network-online.gran"));
         assert!(file(&files, "50-nginx.gran").contains("# dependencies with no graninit unit here: network.target, network-online\n"), "{}", file(&files, "50-nginx.gran"));
         assert!(notes.iter().any(|n| n.starts_with("network-online: neither nm-online nor graninit")), "{notes:?}");
+
+        // No network daemon among the imported units: nothing would bring the
+        // network up, so nobody waits for it (a VM without a NIC booted with a
+        // 30 s timeout).
+        let t = arch();
+        t.exe("usr/local/sbin/graninit");
+        wants_network_without_daemon(&t);
+        let (files, _, notes) = import_into(&t);
+        assert!(!files.iter().any(|(n, _)| n == "30-network-online.gran"));
+        assert!(notes.iter().any(|n| n.starts_with("network-online: no network daemon is imported")), "{notes:?}");
+        assert!(!units_of(file(&files, "50-nginx.gran"))[0].after.iter().any(|a| a == "network-online"));
 
         // A network-online the administrator wrote is used, not replaced.
         let t = arch();

@@ -88,7 +88,7 @@ See [docs/DAILY_DRIVE.md](docs/DAILY_DRIVE.md) for safe single-boot installation
 Caveats of these runs:
 
 - Minimal images: no desktop, no display manager, no NetworkManager, no SSH. Networking is `lo` only (a virtio NIC is present, nothing configures it).
-- Not run on these systems (they were booted before `graninit tmpfiles` and `mount-local` existed): `tmpfiles.d`, `systemd-logind` (no elogind in these images), socket activation, the journal (service output goes to `/var/log/graninit`), `hwclock`, `systemd-random-seed` (Alpine's `seedrng` script does run).
+- Not run on these systems: `systemd-logind` (no elogind in these images), socket activation, the journal (service output goes to `/var/log/graninit`), `hwclock`, `systemd-random-seed` (Alpine's `seedrng` script does run).
 - Converted timers run in UTC, systemd's in local time; `RandomizedDelaySec=`, `Persistent=` and `AccuracySec=` are not applied.
 - On Alpine, OpenRC prints `WARNING: you are stopping a boot service` while graninit stops `bootmisc`, `syslog`, `networking` and `seedrng` (cosmetic).
 - Booted with QEMU's `-kernel`/`-initrd` and the root device on the command line, not through a boot loader. Each image was booted once per run; this is not a soak test.
@@ -111,7 +111,7 @@ Not booted by `tests/vm`; `import` and the early-boot builtins know their layout
 
 - **Fedora** (`dbus-broker`, SELinux not handled), **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links), **Granola Linux**;
 - any desktop session (GNOME, KDE, Xfce through elogind or seatd), real hardware, UEFI boot through a boot loader entry written by `scripts/install.sh --add-boot-entry`;
-- root on dm-crypt, LVM, mdadm, btrfs subvolumes or ZFS; `UUID=`/`LABEL=` fstab entries for disks other than `/` (`graninit mount-local` reads superblocks when udev makes no links; unit-tested on synthetic images, not yet booted).
+- root on dm-crypt, LVM, mdadm, btrfs subvolumes or ZFS; dm-crypt/LVM-backed fstab entries (`UUID=`/`LABEL=`/`PARTUUID=` entries for plain second disks are booted by `tests/vm`: ext4 by UUID, ext4 by a label with a space, swap by PARTUUID, on Alpine with mdev too).
 
 ## Distribution compatibility
 

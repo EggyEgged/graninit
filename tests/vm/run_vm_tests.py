@@ -91,7 +91,7 @@ def file_hash(paths):
 def build(distro, builder, binary, rebuild):
     """Builds the image when it or its inputs changed. Returns the image dict."""
     out = CACHE / (distro if builder == "rootless" else f"{distro}-mkosi")
-    inputs = [binary, HERE / "probe" / "graninit-vm-probe", HERE / "lib" / "common.sh"]
+    inputs = [binary, HERE / "probe" / "graninit-vm-probe", HERE / "lib" / "common.sh", HERE / "lib" / "datadisk.conf"]
     if builder == "rootless":
         script = HERE / distro / ("build.sh" if distro == "alpine" else "bootstrap.sh")
         inputs.append(script)
@@ -157,6 +157,76 @@ def mkosi_artifacts(out):
     }
 
 
+def read_conf(path):
+    """KEY=VALUE lines (optionally quoted) of lib/datadisk.conf."""
+    conf = {}
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, _, v = line.partition("=")
+            conf[k] = v.strip().strip('"')
+    return conf
+
+
+def data_disk():
+    """The second disk of every VM, built once into the cache without root:
+    a GPT with an ext4 partition (UUID=), an ext4 partition whose label has a
+    space (LABEL=) and a swap partition (PARTUUID=). lib/common.sh writes the
+    matching fstab lines into the images."""
+    conf_path = HERE / "lib" / "datadisk.conf"
+    conf = read_conf(conf_path)
+    out = CACHE / "data.img"
+    stamp = CACHE / "data.stamp"
+    want = file_hash([conf_path, __file__])
+    if out.exists() and stamp.exists() and stamp.read_text().strip() == want:
+        return out
+    for tool in ("mke2fs", "mkswap", "sfdisk"):
+        if not shutil.which(tool):
+            say(f"data disk skipped: {tool} not found")
+            return None
+    MiB, sector = 1 << 20, 512
+    sizes = [32 * MiB, 32 * MiB, 16 * MiB]
+    start = [2048 * sector]
+    for s_ in sizes[:-1]:
+        start.append(start[-1] + s_)
+    total = start[-1] + sizes[-1] + MiB
+    CACHE.mkdir(parents=True, exist_ok=True)
+    work = CACHE / "data.work"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    parts = []
+    for n, (uuid, label) in enumerate([(conf["DATA_UUID"], "data"), (conf["LABEL_UUID"], conf["DATA_LABEL"])], 1):
+        tree = work / f"tree{n}"
+        tree.mkdir()
+        (tree / "marker").write_text(f"graninit-vm-data-{n}")
+        img = work / f"p{n}.img"
+        with open(img, "wb") as f:
+            f.truncate(sizes[n - 1])
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-F", "-L", label, "-U", uuid, "-d", str(tree), str(img)], check=True)
+        parts.append(img)
+    swap = work / "p3.img"
+    with open(swap, "wb") as f:
+        f.truncate(sizes[2])
+    subprocess.run(["mkswap", "-q", "-L", "graninit-swap", "-U", conf["SWAP_UUID"], str(swap)], check=True)
+    parts.append(swap)
+    tmp = work / "disk.img"
+    with open(tmp, "wb") as f:
+        f.truncate(total)
+    script = f"label: gpt\nlabel-id: {conf['DATA_DISK_GUID']}\n"
+    for n, (key, kind) in enumerate([("DATA_PARTUUID", "L"), ("LABEL_PARTUUID", "L"), ("SWAP_PARTUUID", "S")]):
+        script += f"start={start[n] // sector}, size={sizes[n] // sector}, type={kind}, uuid={conf[key]}\n"
+    subprocess.run(["sfdisk", "--quiet", "--no-reread", "--no-tell-kernel", str(tmp)], input=script.encode(), check=True)
+    with open(tmp, "r+b") as f:
+        for n, img in enumerate(parts):
+            f.seek(start[n])
+            f.write(img.read_bytes())
+    os.replace(tmp, out)
+    shutil.rmtree(work, ignore_errors=True)
+    stamp.write_text(want + "\n")
+    say(f"data disk built ({out})")
+    return out
+
+
 def kvm_usable():
     return os.access("/dev/kvm", os.R_OK | os.W_OK)
 
@@ -171,6 +241,8 @@ def boot(distro, img, timeout, kvm, verbose=False):
         "-drive", f"file={img['disk']},if=virtio,format=raw", "-snapshot",
         "-nic", "user,model=virtio-net-pci",
     ]
+    if img.get("data"):
+        cmd += ["-drive", f"file={img['data']},if=virtio,format=raw"]
     cmd += ["-enable-kvm", "-cpu", "host"] if kvm else ["-cpu", "max"]
     say(f"[{distro}] booting ({'KVM' if kvm else 'TCG'}, timeout {timeout}s): {cmdline}")
     t0 = time.monotonic()
@@ -274,6 +346,7 @@ def main():
     kvm = kvm_usable() and not args.no_kvm
     timeout = args.timeout or (45 if kvm else 120)
 
+    data = data_disk()
     summary = []
     for distro in distros:
         builder, why = pick_builder(distro, args.builder)
@@ -287,6 +360,7 @@ def main():
             say(f"FAIL {distro}: image build failed ({e})")
             summary.append((distro, "BUILD-FAIL", str(e)))
             continue
+        img["data"] = data
         run = boot(distro, img, timeout, kvm, args.verbose)
         res = evaluate(distro, run)
         say(f"[{distro}] serial log: {run['log_path']}")

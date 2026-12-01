@@ -10,6 +10,8 @@ set -eu
 
 VM_CACHE=${GRANINIT_VM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/graninit-vm}
 VM_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# shellcheck source=datadisk.conf
+. "$VM_DIR/lib/datadisk.conf"
 
 log() { printf '[%s] %s\n' "${DISTRO:-vm}" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -98,6 +100,15 @@ fetch() {
 # Removes a directory that may hold files owned by subordinate uids.
 rm_tree() { [ ! -e "$1" ] || uns rm -rf "$1"; }
 
+# The fstab lines of the second disk (see datadisk.conf). The space in the
+# label is written \040, as fstab(5) wants.
+data_fstab() {
+    printf '# graninit-vm-data: second disk, tests/vm/lib/datadisk.conf\n'
+    printf 'UUID=%s /data ext4 defaults,nofail 0 2\n' "$DATA_UUID"
+    printf 'LABEL=%s /data2 ext4 defaults,nofail 0 0\n' "$(printf '%s' "$DATA_LABEL" | sed 's/ /\\040/g')"
+    printf 'PARTUUID=%s none swap sw,nofail 0 0' "$SWAP_PARTUUID"
+}
+
 # assemble ROOT IMAGE UUID HOSTNAME GRANINIT [IMPORT_ARGS...]
 #
 # Turns a cached base tree into a bootable root filesystem image: installs
@@ -112,14 +123,15 @@ assemble() {
     probe="$VM_DIR/probe/graninit-vm-probe"
     log "installing graninit and the probe"
     uns sh -eu -c '
-        r=$1 bin=$2 probe=$3 host=$4 uuid=$5
+        r=$1 bin=$2 probe=$3 host=$4 uuid=$5 extra=$6
         rm -rf "$r/etc/graninit" "$r/usr/local/sbin/graninit" "$r/usr/local/libexec/graninit-vm-probe"
         mkdir -p "$r/usr/local/sbin" "$r/usr/local/libexec"
         install -m 0755 "$bin" "$r/usr/local/sbin/graninit"
         install -m 0755 "$probe" "$r/usr/local/libexec/graninit-vm-probe"
         printf "%s\n" "$host" > "$r/etc/hostname"
         printf "# Written by tests/vm (as a distribution installer would)\nUUID=%s / ext4 rw,relatime 0 1\n" "$uuid" > "$r/etc/fstab"
-    ' assemble "$root" "$bin" "$probe" "$host" "$uuid"
+        printf "%s\n" "$extra" >> "$r/etc/fstab"
+    ' assemble "$root" "$bin" "$probe" "$host" "$uuid" "$(data_fstab)"
     log "running graninit import $* inside the image"
     uchroot "$root" /usr/local/sbin/graninit import "$@"
     uchroot "$root" /usr/local/libexec/graninit-vm-probe install

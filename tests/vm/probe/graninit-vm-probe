@@ -128,6 +128,23 @@ run_probe() {
     [ -n "$want" ] && [ "$want" = "$have" ]
     check hostname core $? "kernel=$have etc_hostname=$want"
 
+    # 4b. The second disk (tests/vm/lib/datadisk.conf): `graninit mount-local`
+    # finds UUID=, LABEL= and PARTUUID= devices through udev's links or, with
+    # mdev (Alpine), by reading the disk.
+    if grep -q '^# graninit-vm-data' /etc/fstab 2>/dev/null; then
+        d1=$(cat /data/marker 2>/dev/null)
+        [ "$d1" = "graninit-vm-data-1" ] && mounted /data
+        check data_by_uuid core $? "/data marker='$d1'"
+        d2=$(cat /data2/marker 2>/dev/null)
+        [ "$d2" = "graninit-vm-data-2" ] && mounted /data2
+        check data_by_label core $? "/data2 marker='$d2'"
+        sw=$(awk 'NR > 1 { print $1 }' /proc/swaps 2>/dev/null | tr '\n' ' ')
+        [ -n "$sw" ]
+        check swap_by_partuuid core $? "swap=${sw:-none}"
+        fstab_unit=$($G status fstab --tsv 2>&1 | awk -F'\t' 'NR == 1 { print $2 }')
+        say "INFO fstab-unit ${fstab_unit:-?}"
+    fi
+
     # 5. What graninit supervises
     status=$($G status --tsv 2>&1)
     sst=$?
