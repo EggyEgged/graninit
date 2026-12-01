@@ -26,6 +26,9 @@ pub mod nr {
     pub const MMAP: usize = 9;
     pub const MUNMAP: usize = 11;
     pub const MADVISE: usize = 28;
+    pub const FSYNC: usize = 74;
+    pub const INOTIFY_ADD_WATCH: usize = 254;
+    pub const INOTIFY_INIT1: usize = 294;
     pub const IOCTL: usize = 16;
     pub const WRITEV: usize = 20;
     pub const NANOSLEEP: usize = 35;
@@ -1173,6 +1176,26 @@ pub fn mmap_anon(len: usize) -> Res<usize> {
 }
 
 pub const MADV_DONTNEED: usize = 4;
+
+pub const IN_MODIFY: u32 = 0x2;
+pub const IN_MOVED_TO: u32 = 0x80;
+pub const IN_CREATE: u32 = 0x100;
+pub const IN_DELETE_SELF: u32 = 0x400;
+pub const IN_MOVE_SELF: u32 = 0x800;
+
+/// `inotify_init1(2)`, always close-on-exec and non-blocking.
+pub fn inotify_init() -> Res<RawFd> {
+    unsafe { ck(sc1(nr::INOTIFY_INIT1, (o::CLOEXEC | o::NONBLOCK) as usize)) }.map(|fd| fd as RawFd)
+}
+
+/// `inotify_add_watch(2)`: the watch descriptor.
+pub fn inotify_add_watch(fd: RawFd, path: &[u8], mask: u32) -> Res<i32> {
+    with_path(path, |p| unsafe { ck(sc3(nr::INOTIFY_ADD_WATCH, fd as usize, p as usize, mask as usize)) }).map(|w| w as i32)
+}
+
+pub fn fsync(fd: RawFd) -> Res<()> {
+    unsafe { ck(sc1(nr::FSYNC, fd as usize)) }.map(|_| ())
+}
 
 /// `madvise(2)`. With `MADV_DONTNEED` on private anonymous memory the pages
 /// are dropped at once and read back as zeros.

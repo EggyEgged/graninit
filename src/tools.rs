@@ -65,8 +65,18 @@ pub fn check() -> i32 {
 #[cold]
 #[inline(never)]
 pub fn logs(args: &[&str]) -> i32 {
+    let mut errors = Vec::new();
+    let cfg = crate::init::load_config(&mut errors).unwrap_or_default();
+    logs_in(args, &cfg.log_dir)
+}
+
+/// [`logs`] for the log directory `log_dir` (a user session's, say).
+#[cold]
+#[inline(never)]
+pub fn logs_in(args: &[&str], log_dir: &str) -> i32 {
     let mut unit: Option<&str> = None;
     let mut lines: usize = 50;
+    let mut follow = false;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -78,31 +88,31 @@ pub fn logs(args: &[&str]) -> i32 {
                 };
                 lines = val;
             }
+            "-f" | "--follow" => follow = true,
             s if s.starts_with('-') => {
                 print(2, format!("graninit: logs: unknown option '{s}'\n").as_bytes());
                 return 2;
             }
             s if unit.is_none() => unit = Some(s),
             _ => {
-                print(2, b"usage: graninit logs UNIT [-n LINES]\n");
+                print(2, b"usage: graninit logs UNIT [-n LINES] [-f]\n");
                 return 2;
             }
         }
         i += 1;
     }
     let Some(name) = unit else {
-        print(2, b"usage: graninit logs UNIT [-n LINES]\n");
+        print(2, b"usage: graninit logs UNIT [-n LINES] [-f]\n");
         return 2;
     };
     if !crate::config::is_valid_name(name) {
         print(2, format!("graninit: logs: invalid unit name '{name}'\n").as_bytes());
         return 1;
     }
-    let mut errors = Vec::new();
-    let cfg = crate::init::load_config(&mut errors).unwrap_or_default();
-    let path = format!("{}/{name}.log", cfg.log_dir.trim_end_matches('/'));
-    let data = match sys::read_file(path.as_bytes(), 16 << 20) {
-        Ok(d) => d,
+    let path = format!("{}/{name}.log", log_dir.trim_end_matches('/'));
+    // The descriptor stays open: following continues from where it ends.
+    let fd = match sys::open(path.as_bytes(), sys::o::RDONLY | sys::o::CLOEXEC, 0) {
+        Ok(fd) => fd,
         Err(sys::Errno::NOENT) => {
             print(2, format!("graninit: logs: no log file at {path}\n").as_bytes());
             return 1;
@@ -112,9 +122,18 @@ pub fn logs(args: &[&str]) -> i32 {
             return 1;
         }
     };
+    let ino = sys::fstat(fd).map(|s| s.ino).unwrap_or(0);
+    let data = match sys::read_fd_all(fd, 16 << 20) {
+        Ok(d) => d,
+        Err(e) => {
+            print(2, format!("graninit: logs: cannot read {path}: {e}\n").as_bytes());
+            return 1;
+        }
+    };
+    let read_len = data.len() as u64;
     if lines == 0 || data.is_empty() {
         print(1, &data);
-        return 0;
+        return if follow { follow_log(fd, ino, read_len, &path, 1, 0) } else { 0 };
     }
     // Right after a rotation the live log is short: the lines before it are
     // in `<name>.log.1`.
@@ -163,7 +182,98 @@ pub fn logs(args: &[&str]) -> i32 {
         }
     }
     print(1, &data[start..]);
+    if follow {
+        return follow_log(fd, ino, read_len, &path, 1, 0);
+    }
     0
+}
+
+/// Keeps printing what is appended to the log at `path`, which `fd` (inode
+/// `ino`, read up to `pos`) is. Survives rotation: when `path` is another
+/// file, what is left of the old one is printed first and the new one is
+/// followed from its start; a truncated file is read again from the top.
+/// Waits on inotify (the file and its directory), re-checking at least every
+/// 500 ms. `deadline_ns` (boot clock, 0 for none) ends the loop, for tests.
+#[cold]
+#[inline(never)]
+pub(crate) fn follow_log(mut fd: RawFd, mut ino: u64, mut pos: u64, path: &str, out: RawFd, deadline_ns: u64) -> i32 {
+    let dir = match path.rfind('/') {
+        Some(0) => "/",
+        Some(i) => &path[..i],
+        None => ".",
+    };
+    let (Ok(ify), Ok(ep)) = (sys::inotify_init(), sys::epoll_create()) else {
+        print(2, b"graninit: logs: cannot watch the log (inotify)\n");
+        return 1;
+    };
+    let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_ADD, ify, sys::EpollEvent { events: sys::EPOLIN, data: 0 });
+    let _ = sys::inotify_add_watch(ify, dir.as_bytes(), sys::IN_CREATE | sys::IN_MOVED_TO);
+    let file_events = sys::IN_MODIFY | sys::IN_MOVE_SELF | sys::IN_DELETE_SELF;
+    let _ = sys::inotify_add_watch(ify, path.as_bytes(), file_events);
+    let mut buf = [0u8; 16384];
+    let mut events = [sys::EpollEvent { events: 0, data: 0 }; 4];
+    loop {
+        // Everything readable on `fd` now.
+        if !drain_fd(fd, &mut pos, out, &mut buf) {
+            return 0; // the reader went away
+        }
+        match sys::stat(path.as_bytes()) {
+            // Rotated: the old file's last bytes first, then the new one.
+            Ok(st) if st.ino != ino => {
+                let _ = drain_fd(fd, &mut pos, out, &mut buf);
+                sys::close_quiet(fd);
+                match sys::open(path.as_bytes(), sys::o::RDONLY | sys::o::CLOEXEC, 0) {
+                    Ok(nfd) => {
+                        fd = nfd;
+                        ino = sys::fstat(fd).map(|s| s.ino).unwrap_or(st.ino);
+                        pos = 0;
+                        let _ = sys::inotify_add_watch(ify, path.as_bytes(), file_events);
+                        continue;
+                    }
+                    Err(_) => {
+                        // Gone again already: wait for the next one.
+                        fd = sys::open(b"/dev/null", sys::o::RDONLY | sys::o::CLOEXEC, 0).unwrap_or(-1);
+                        ino = 0;
+                    }
+                }
+            }
+            // Emptied (copytruncate): from the start again.
+            Ok(st) if st.size < pos => {
+                let _ = sys::seek_to(fd, 0);
+                pos = 0;
+                continue;
+            }
+            // Rotated away and not there yet: the old file is drained above.
+            Err(sys::Errno::NOENT) => {}
+            _ => {}
+        }
+        if deadline_ns != 0 && crate::time::now_ns() >= deadline_ns {
+            return 0;
+        }
+        if let Ok(n) = sys::epoll_wait(ep, &mut events, 500) {
+            if n > 0 {
+                // What happened does not matter; the checks above look.
+                while sys::read(ify, &mut buf).map_or(false, |n| n > 0) {}
+            }
+        }
+    }
+}
+
+/// Copies what `fd` has to `out`, counting it in `pos`. False if `out` is gone.
+fn drain_fd(fd: RawFd, pos: &mut u64, out: RawFd, buf: &mut [u8]) -> bool {
+    loop {
+        match sys::read(fd, buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                *pos += n as u64;
+                if sys::write_all(out, &buf[..n]).is_err() {
+                    return false;
+                }
+            }
+            Err(sys::Errno::INTR) => {}
+            Err(_) => return true,
+        }
+    }
 }
 
 type Check = Result<String, String>;
@@ -685,6 +795,50 @@ pub fn render_systemd_gran(unit_name: &str, service: &[u8], timer: Option<&[u8]>
 
 #[cfg(test)]
 mod tests {
+    /// `logs -f` across a rotation and a truncation: no line is lost or repeated.
+    #[test]
+    fn following_a_log_survives_rotation_and_truncation() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("graninit-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("x.log");
+        std::fs::write(&log, "a1\na2\n").unwrap();
+        let path = log.to_string_lossy().into_owned();
+        let fd = sys::open(path.as_bytes(), sys::o::RDONLY, 0).unwrap();
+        let ino = sys::fstat(fd).unwrap().ino;
+        let _ = sys::read_fd_all(fd, 1 << 20).unwrap(); // the tail was printed already
+        let [r, w] = sys::pipe2().unwrap();
+        let deadline = crate::time::now_ns() + 2_500_000_000;
+        let p2 = path.clone();
+        let t = std::thread::spawn(move || follow_log(fd, ino, 6, &p2, w, deadline));
+        let append = |name: &std::path::Path, text: &str| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(name).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(150));
+        pause();
+        append(&log, "b1\nb2\n");
+        pause();
+        // Rotation as graninit does it: the file is renamed, the next write makes a new one.
+        std::fs::rename(&log, dir.join("x.log.1")).unwrap();
+        pause();
+        append(&log, "c1\nc2\n");
+        pause();
+        // Written to the old file just before the rename must not be lost either.
+        append(&log, "c3\n");
+        pause();
+        // Emptied in place.
+        std::fs::write(&log, "").unwrap();
+        pause();
+        append(&log, "d1\n");
+        assert_eq!(t.join().unwrap(), 0);
+        sys::close_quiet(w);
+        let got = String::from_utf8(sys::read_fd_all(r, 1 << 20).unwrap()).unwrap();
+        assert_eq!(got, "b1\nb2\nc1\nc2\nc3\nd1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

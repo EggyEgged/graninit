@@ -16,6 +16,7 @@ extern crate alloc;
 #[global_allocator]
 static ALLOC: heap::Alloc = heap::Alloc;
 
+pub mod admin;
 pub mod blkid;
 pub mod boot;
 pub mod builtins;
@@ -40,6 +41,7 @@ pub mod time;
 pub mod tmpfiles;
 pub mod tools;
 pub mod unit;
+pub mod user;
 
 pub use manager::VERSION;
 
@@ -65,7 +67,7 @@ pub fn entry(stack: *const usize) -> ! {
             let p = unsafe { *stack.add(1 + i) } as *const u8;
             argv.push(alloc::string::String::from_utf8_lossy(unsafe { c_bytes(p) }).into_owned());
         }
-        client::run(&argv)
+        client::run_entry(stack, t0, &argv)
     };
     sys::exit_group(code)
 }

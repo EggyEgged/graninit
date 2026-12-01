@@ -181,7 +181,13 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit daemon-reload` | Reload `graninit.conf` and `services.d/*.gran` live without disturbing running services |
 | `graninit analyze` | Print boot duration and per-unit start/ready timeline |
 | `graninit deps [NAME...]` | Show `needs` and `after` dependency edges |
-| `graninit logs NAME [-n N]` | Show the last `N` lines (default 50; `0` = all) of a unit's log |
+| `graninit logs NAME [-n N] [-f]` | Show the last `N` lines (default 50; `0` = all) of a unit's log (after a rotation, from `NAME.log.1` too). `-f` keeps printing what is appended, across rotations and truncation, without losing or repeating a line |
+| `graninit enable\|disable [--now] NAME...` | Start the unit at boot (or not): writes `overrides.d/NAME.d/10-enable.conf` (`boot = true\|false`), tells the supervisor to reload; `--now` also starts or stops it. A masked unit is not enabled |
+| `graninit mask [--now] NAME...` / `unmask NAME...` | Never start the unit, even when asked (`overrides.d/NAME.mask`, a link to `/dev/null`); `unmask` refuses to remove anything that is not such a mask |
+| `graninit edit NAME` | Edit `overrides.d/NAME.d/override.conf` with `$VISUAL`, `$EDITOR` or `vi`. The result is loaded with the unit's other drop-ins, as the supervisor would, before it replaces the file (all or nothing: a crash never leaves half of one); an error is shown, and you can edit again or abandon the change |
+| `graninit tree [--ascii] [NAME...]` | What depends on what: `[needs]`, `[binds]`, `[wants]` (also from `wanted_by`) and `[after]`, with live states when the supervisor runs; `(*)` marks what was shown above, `(cycle)` a loop. Without names, the top of the graph |
+| `graninit cat NAME...` | The unit's section of its file, each drop-in with its path, whether it is masked, and the settings that result |
+| `graninit --user [VERB ...]` | The supervisor of a user's session (no verb) or its client: every command above works on the user's own units and files; also `exit` and `import-env KEY[=VALUE]...`. See docs/DAILY_DRIVE.md |
 | `graninit reopen-logs` | Close open log FDs for external log rotation |
 | `graninit poweroff \| reboot \| halt` | Orderly system shutdown |
 | `graninit kexec` (or `reboot --kexec`) | Orderly shutdown, then boot the kernel loaded with `kexec -l` (kexec-tools). Refused, with nothing stopped, if `/sys/kernel/kexec_loaded` is not `1`; if the kernel is unloaded during shutdown, it reboots normally instead |

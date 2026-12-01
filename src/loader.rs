@@ -72,15 +72,53 @@ pub fn scan_layers(dirs: &[String], opts: &LoadOpts) -> Layers {
     layers
 }
 
-/// Applies every drop-in of `name` to `table`, in precedence order, then
-/// files by name within a directory.
-fn apply_dropins(name: &str, table: &mut config::Table, layers: &Layers, errors: &mut Vec<String>) {
+/// The drop-in files of `name`, in the order they apply: the unit's own
+/// directory's, by name, then the overrides directory's.
+pub fn dropin_paths(name: &str, layers: &Layers) -> Vec<String> {
+    let mut out = Vec::new();
     for (_, dir) in layers.dropins.iter().filter(|(u, _)| u == name) {
         let Ok(entries) = sys::read_dir(dir.as_bytes()) else { continue };
         let mut files: Vec<String> = entries.into_iter().map(|e| e.name).filter(|n| n.ends_with(".conf") && !n.starts_with('.')).collect();
         files.sort();
         for f in files {
-            let path = format!("{dir}/{f}");
+            out.push(format!("{dir}/{f}"));
+        }
+    }
+    out
+}
+
+/// What a unit is made of, for `graninit cat`.
+pub struct UnitLayers {
+    /// The unit file that defines it.
+    pub file: String,
+    /// Drop-ins, in the order they apply.
+    pub dropins: Vec<String>,
+    pub masked: bool,
+    /// The unit's table after the drop-ins.
+    pub merged: config::Table,
+}
+
+/// Reads `name` from the unit files of `dirs` and applies its drop-ins.
+pub fn unit_layers(dirs: &[String], opts: &LoadOpts, name: &str, errors: &mut Vec<String>) -> Option<UnitLayers> {
+    let layers = scan_layers(dirs, opts);
+    for (file, root) in read_unit_files(dirs, errors) {
+        for (n, value) in root.entries {
+            if n != name {
+                continue;
+            }
+            let config::Value::Table(mut table) = value else { continue };
+            apply_dropins(name, &mut table, &layers, errors);
+            return Some(UnitLayers { file, dropins: dropin_paths(name, &layers), masked: layers.masked.iter().any(|m| m == name), merged: table });
+        }
+    }
+    None
+}
+
+/// Applies every drop-in of `name` to `table`, in precedence order, then
+/// files by name within a directory.
+fn apply_dropins(name: &str, table: &mut config::Table, layers: &Layers, errors: &mut Vec<String>) {
+    {
+        for path in dropin_paths(name, layers) {
             let bytes = match sys::read_file(path.as_bytes(), 1 << 20) {
                 Ok(b) => b,
                 Err(e) => {
@@ -615,6 +653,20 @@ mod tests {
         assert!(loaded.units.iter().any(|u| u.builtin == Some(crate::config::Builtin::Modules)));
         for u in &loaded.units {
             assert!(u.exec.first().map_or(true, |p| !p.starts_with("/usr/bin/") && !p.starts_with("/usr/libexec/")), "{}: distribution-specific path {:?}", u.name, u.exec);
+        }
+    }
+
+    /// The per-user examples (`graninit --user`) load too.
+    #[test]
+    fn user_examples_load_cleanly() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/user/services.d");
+        let mut errors = Vec::new();
+        let loaded = load(&[dir.to_string()], &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(loaded.cyclic.is_empty());
+        let names: Vec<&str> = loaded.units.iter().map(|u| u.name.as_str()).collect();
+        for n in ["dbus-session", "pipewire", "wireplumber", "pipewire-pulse", "xdg-desktop-portal"] {
+            assert!(names.contains(&n), "{n} missing in {names:?}");
         }
     }
 

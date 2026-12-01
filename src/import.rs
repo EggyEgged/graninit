@@ -1109,6 +1109,83 @@ fn read_systemd_unit(root: &str, name: &str) -> Option<String> {
     Some(text)
 }
 
+/// The `sockets = [...]` entries (TOML inline tables) of a systemd `.socket`
+/// unit: `ListenStream=` (a path: a unix socket; `host:port` or a bare port:
+/// TCP), `ListenDatagram=` (UDP, or a unix datagram socket),
+/// `ListenSequentialPacket=`, `ListenFIFO=`, `SocketMode=` and
+/// `FileDescriptorName=`. `Err` says why the unit cannot be turned into
+/// sockets graninit hands over (a socket per connection: `Accept=yes`;
+/// abstract or netlink sockets; listening on a name).
+pub fn socket_tables(text: &str) -> Result<Vec<String>, String> {
+    let mut listens: Vec<(String, String)> = Vec::new();
+    let (mut mode, mut fdname) = (None::<String>, None::<String>);
+    for (section, key, value) in ini_entries(text) {
+        if section != "Socket" {
+            continue;
+        }
+        match key.as_str() {
+            "ListenStream" | "ListenDatagram" | "ListenSequentialPacket" | "ListenFIFO" => listens.push((key, value)),
+            "SocketMode" => mode = Some(value),
+            "FileDescriptorName" => fdname = Some(value),
+            "Accept" if matches!(value.as_str(), "yes" | "true" | "1" | "on") => return Err("Accept=yes (one process per connection) is not supported".into()),
+            "ListenNetlink" | "ListenSpecial" | "ListenMessageQueue" | "ListenUSBFunction" => return Err(format!("{key}= is not supported")),
+            _ => {}
+        }
+    }
+    if listens.is_empty() {
+        return Err("it listens on nothing graninit supports".into());
+    }
+    let mut out = Vec::new();
+    for (kind, value) in listens {
+        let address = if value.starts_with('/') {
+            let scheme = match kind.as_str() {
+                "ListenStream" => "unix",
+                "ListenDatagram" => "unixgram",
+                "ListenSequentialPacket" => "unixseq",
+                _ => "fifo",
+            };
+            format!("{scheme}:{value}")
+        } else if value.starts_with('@') {
+            return Err(format!("{value}: abstract sockets are not supported"));
+        } else if kind == "ListenFIFO" || kind == "ListenSequentialPacket" {
+            return Err(format!("{kind}={value}: not a path"));
+        } else {
+            let tcp = kind == "ListenStream";
+            let (host, port) = match value.rsplit_once(':') {
+                Some((h, p)) => (h, p),
+                None => ("", value.as_str()),
+            };
+            let literal = |h: &str, v6: bool| h.is_empty() || h.bytes().all(|b| if v6 { b.is_ascii_hexdigit() || b == b':' } else { b.is_ascii_digit() || b == b'.' });
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || !literal(host.trim_start_matches('[').trim_end_matches(']'), host.starts_with('[')) {
+                return Err(format!("{kind}={value}: cannot listen on a name or a service"));
+            }
+            let v6 = host.starts_with('[');
+            let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+            let scheme = match (tcp, v6 || host.is_empty()) {
+                (true, true) => "tcp6",
+                (true, false) => "tcp",
+                (false, true) => "udp6",
+                (false, false) => "udp",
+            };
+            if scheme.ends_with('6') {
+                format!("{scheme}:[{}]:{port}", if host_clean.is_empty() { "::" } else { host_clean })
+            } else {
+                format!("{scheme}:{host_clean}:{port}")
+            }
+        };
+        let mut t = format!("{{ listen = {}", toml_quote(&address));
+        if let Some(m) = mode.as_deref().filter(|m| (address.starts_with("unix") || address.starts_with("fifo")) && !m.is_empty() && m.bytes().all(|b| (b'0'..=b'7').contains(&b))) {
+            t.push_str(&format!(", mode = {}", toml_quote(m)));
+        }
+        if let Some(n) = &fdname {
+            t.push_str(&format!(", name = {}", toml_quote(n)));
+        }
+        t.push_str(" }");
+        out.push(t);
+    }
+    Ok(out)
+}
+
 /// Enabled services of a systemd system, with closure over `Requires=` and
 /// `Wants=`.
 fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
@@ -1117,6 +1194,8 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
     ];
     let mut queue: Vec<String> = Vec::new();
     let mut timers: Vec<(String, String)> = Vec::new(); // (service, timer file text)
+    // (service, `sockets` tables): what systemd's .socket units listen on.
+    let mut sockets: Vec<(String, Vec<String>)> = Vec::new();
     for wants in paths::list_dir(root, "/etc/systemd/system") {
         let Some(target) = wants.strip_suffix(".target.wants") else { continue };
         if NOT_AT_BOOT.contains(&target) || target == "emergency" {
@@ -1136,7 +1215,23 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
                     timers.push((unit, text));
                 }
             } else if entry.ends_with(".socket") && !systemd_skipped(entry.trim_end_matches(".socket")) {
-                notes.push(format!("systemd: {entry} skipped: socket activation is not supported; enable its .service instead"));
+                let stem = entry.trim_end_matches(".socket");
+                let Some(text) = read_systemd_unit(root, &entry) else {
+                    notes.push(format!("systemd: {entry} is enabled but has no unit file (or is masked)"));
+                    continue;
+                };
+                let service = ini_entries(&text)
+                    .into_iter()
+                    .find(|(s, k, _)| s == "Socket" && k == "Service")
+                    .map(|(_, _, v)| v)
+                    .unwrap_or_else(|| format!("{stem}.service"));
+                match socket_tables(&text) {
+                    Ok(tables) => {
+                        push_unique(&mut queue, &service);
+                        sockets.push((service, tables));
+                    }
+                    Err(why) => notes.push(format!("systemd: {entry} skipped: {why}; enable its .service instead")),
+                }
             }
         }
     }
@@ -1160,7 +1255,11 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
             continue;
         };
         let timer = timers.iter().find(|(u, _)| u == &unit).map(|(_, t)| t.as_str());
-        let spec = parse_systemd(&unit, &text, timer, root, sh);
+        let mut spec = parse_systemd(&unit, &text, timer, root, sh);
+        if let Some((_, tables)) = sockets.iter().find(|(u, _)| u == &unit) {
+            spec.comments.push("socket activation: PID 1 holds the sockets and starts it when something connects".into());
+            spec.extras.push(format!("sockets = [{}]", join(tables, ", ")));
+        }
         for p in &spec.pulls {
             if !seen.contains(p) {
                 push_unique(&mut queue, p);
@@ -1576,6 +1675,43 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
             e.after.push("udev-trigger".into());
             system.push(e);
         }
+    }
+    // Seats without logind: seatd gives a compositor its devices; turnstile
+    // makes the user's runtime directory (and `graninit --user`, see
+    // docs/DAILY_DRIVE.md); greetd is a login manager, not started unasked.
+    if let Some(seatd) = paths::find_seatd(root) {
+        let mut sd = Spec { name: "seatd".into(), ..Spec::default() };
+        sd.comments.push("seat management for compositors without logind (use one seat manager: seatd or elogind)".into());
+        sd.exec = vec![seatd];
+        // The group users must be in to talk to it.
+        let groups = sys::read_file(paths::under(root, "/etc/group").as_bytes(), 1 << 20).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let has_group = |g: &str| groups.lines().any(|l| l.split(':').next() == Some(g));
+        if let Some(g) = ["seat", "_seatd", "video"].into_iter().find(|g| has_group(g)) {
+            sd.exec.extend(["-g".to_string(), g.to_string()]);
+        }
+        sd.after.push("udev-trigger".into());
+        sd.after.push("tmpfiles".into());
+        sd.no_boot = paths::find_elogind(root).is_some();
+        if sd.no_boot {
+            sd.comments.push("elogind is installed too: started only on request, so that two seat managers do not compete".into());
+        }
+        system.push(sd);
+    }
+    if let Some(turnstile) = paths::find_turnstile(root) {
+        let mut ts = Spec { name: "turnstile".into(), ..Spec::default() };
+        ts.comments.push("per-user runtime directories and session services at login (PAM: pam_turnstile.so)".into());
+        ts.exec = vec![turnstile];
+        ts.after = vec!["tmpfiles".into(), "dbus".into()];
+        ts.create_dirs.push("/run/turnstiled".into());
+        system.push(ts);
+    }
+    if let Some(greetd) = paths::find_greetd(root) {
+        let mut g = Spec { name: "greetd".into(), ..Spec::default() };
+        g.comments.push("login manager; configure /etc/greetd/config.toml, then `graninit start greetd` (or drop boot = false)".into());
+        g.exec = vec![greetd];
+        g.after = vec!["tmpfiles".into(), "udev-trigger".into(), "seatd".into(), "elogind".into(), "turnstile".into()];
+        g.no_boot = true;
+        system.push(g);
     }
     // The rest of /etc/fstab, once devices exist, then tmpfiles.d(5).
     let mut mounts = Vec::new();
@@ -1998,6 +2134,85 @@ mod tests {
         let loaded = crate::loader::load(&[dir.to_string_lossy().into_owned()], &mut errors);
         assert!(loaded.cyclic.is_empty(), "{errors:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_units_become_sockets_of_their_service() {
+        let t = |text: &str| socket_tables(text);
+        assert_eq!(
+            t("[Socket]\nListenStream=/run/cups/cups.sock\nListenStream=127.0.0.1:631\nListenStream=[::1]:631\nListenStream=8080\nListenDatagram=0.0.0.0:5353\nListenDatagram=/run/x/log\nListenSequentialPacket=/run/x/seq\nListenFIFO=/run/x/fifo\nSocketMode=0660\nFileDescriptorName=main\n").unwrap(),
+            vec![
+                "{ listen = \"unix:/run/cups/cups.sock\", mode = \"0660\", name = \"main\" }",
+                "{ listen = \"tcp:127.0.0.1:631\", name = \"main\" }",
+                "{ listen = \"tcp6:[::1]:631\", name = \"main\" }",
+                "{ listen = \"tcp6:[::]:8080\", name = \"main\" }",
+                "{ listen = \"udp:0.0.0.0:5353\", name = \"main\" }",
+                "{ listen = \"unixgram:/run/x/log\", mode = \"0660\", name = \"main\" }",
+                "{ listen = \"unixseq:/run/x/seq\", mode = \"0660\", name = \"main\" }",
+                "{ listen = \"fifo:/run/x/fifo\", mode = \"0660\", name = \"main\" }",
+            ]
+        );
+        for (text, why) in [
+            ("[Socket]\nListenStream=/run/x\nAccept=yes\n", "Accept=yes"),
+            ("[Socket]\nListenStream=@abstract\n", "abstract"),
+            ("[Socket]\nListenNetlink=route 1\n", "ListenNetlink"),
+            ("[Socket]\nListenStream=localhost:80\n", "name"),
+            ("[Socket]\n", "nothing"),
+        ] {
+            assert!(t(text).unwrap_err().contains(why), "{text}");
+        }
+        // The generated tables are what the loader accepts.
+        let tables = t("[Socket]\nListenStream=/run/a.sock\nListenStream=[::]:99\nListenFIFO=/run/f\nSocketMode=0600\nFileDescriptorName=n1\n").unwrap();
+        let text = format!("[svc]\nexec = [\"/bin/x\"]\nsockets = [{}]\n", tables.join(", "));
+        let doc = crate::config::parse(text.as_bytes()).unwrap();
+        let crate::config::Value::Table(tbl) = doc.entries[0].1.clone() else { panic!() };
+        let u = crate::config::UnitCfg::from_table("svc", tbl, "t").unwrap();
+        assert_eq!(u.sockets().len(), 3);
+        assert_eq!(u.sockets()[0].name, "n1");
+    }
+
+    #[test]
+    fn socket_activated_services_are_imported_with_their_sockets() {
+        let t = arch();
+        let lib = "usr/lib/systemd/system";
+        t.exe("usr/bin/cupsd").exe("usr/bin/other");
+        t.file(&format!("{lib}/cups.service"), "[Service]\nExecStart=/usr/bin/cupsd -f\n");
+        t.file(&format!("{lib}/cups.socket"), "[Socket]\nListenStream=/run/cups/cups.sock\nSocketMode=0666\n");
+        t.link("etc/systemd/system/sockets.target.wants/cups.socket", &format!("/{lib}/cups.socket"));
+        // One that cannot be handed over keeps its old treatment.
+        t.file(&format!("{lib}/other.service"), "[Service]\nExecStart=/usr/bin/other\n");
+        t.file(&format!("{lib}/other.socket"), "[Socket]\nListenStream=/run/o\nAccept=yes\n");
+        t.link("etc/systemd/system/sockets.target.wants/other.socket", &format!("/{lib}/other.socket"));
+        let (files, _, notes) = import_into(&t);
+        let cups = file(&files, "50-cups.gran");
+        let u = &units_of(cups)[0];
+        assert_eq!(u.sockets().len(), 1, "{cups}");
+        assert!(u.on_demand());
+        assert!(!files.iter().any(|(n, _)| n == "50-other.gran"), "a service whose only way in is a per-connection socket is not imported");
+        assert!(notes.iter().any(|n| n.contains("other.socket") && n.contains("Accept=yes")), "{notes:?}");
+    }
+
+    #[test]
+    fn seat_and_login_daemons_are_imported_when_installed() {
+        let t = arch();
+        t.exe("usr/bin/seatd").exe("usr/bin/greetd").exe("usr/bin/turnstiled").exe("usr/bin/dbus-daemon");
+        t.file("etc/group", "root:x:0:\nseat:x:975:\nvideo:x:985:\n");
+        let (files, _, _) = import_into(&t);
+        let sys = file(&files, "20-system.gran");
+        let units = units_of(sys);
+        let get = |n: &str| units.iter().find(|u| u.name == n).unwrap_or_else(|| panic!("no {n} in:\n{sys}"));
+        assert!(get("seatd").exec[0].ends_with("/seatd") && get("seatd").exec[1..] == ["-g", "seat"], "the seat group is used: {:?}", get("seatd").exec);
+        assert!(get("seatd").boot, "seatd starts at boot when it is the only seat manager");
+        assert!(get("turnstile").exec[0].ends_with("/turnstiled"));
+        assert!(!get("greetd").boot, "a login manager is not started unasked");
+        // elogind and seatd must not both start.
+        let t = arch();
+        t.exe("usr/bin/seatd").exe("usr/bin/dbus-daemon").exe("usr/lib/elogind/elogind");
+        let (files, _, _) = import_into(&t);
+        let text = file(&files, "20-system.gran");
+        let units = units_of(text);
+        assert!(!units.iter().find(|u| u.name == "seatd").unwrap().boot, "{text}");
+        assert!(units.iter().find(|u| u.name == "elogind").unwrap().boot);
     }
 
     #[test]

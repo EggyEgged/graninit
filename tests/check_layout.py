@@ -26,7 +26,8 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Callers in .text that may call cold code: they never run in PID 1.
-ALLOWED = re.compile(r"8graninit6client|8graninit6import|8graninit5tools|8graninit6online|8graninit8tmpfiles|8graninit10mountlocal|8graninit6blkid")
+USER_CALLEE = re.compile(r"8graninit4user")
+ALLOWED = re.compile(r"8graninit6client|8graninit6import|8graninit5tools|8graninit6online|8graninit8tmpfiles|8graninit10mountlocal|8graninit6blkid|8graninit4user|8graninit5admin")
 
 
 def main() -> int:
@@ -71,7 +72,9 @@ def main() -> int:
                 current = m.group(1)
                 continue
             m = re.search(r"\s(?:call|jmp)\w*\s+([0-9a-f]+) <([^>]+)>", line)
-            if m and current and cold_lo <= int(m.group(1), 16) < cold_hi and not ALLOWED.search(current):
+            # A user session's supervisor runs the same dispatch as PID 1 and takes
+            # branches into `user`; PID 1 never does, so those calls are fine.
+            if m and current and cold_lo <= int(m.group(1), 16) < cold_hi and not ALLOWED.search(current) and not USER_CALLEE.search(m.group(2)):
                 bad.setdefault(current, set()).add(m.group(2))
         for caller, callees in sorted(bad.items()):
             problems.append(f"{caller} (in .text) calls into .text.cold: {', '.join(sorted(callees))}")

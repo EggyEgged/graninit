@@ -140,6 +140,23 @@ pub fn find_dbus(root: &str) -> Option<String> {
 
 /// elogind lives outside `$PATH`, in a libexec directory that differs by
 /// distribution.
+/// `seatd`, the minimal seat manager (compositors without logind).
+pub fn find_seatd(root: &str) -> Option<String> {
+    find(root, &["seatd"])
+}
+
+/// `turnstiled`, which makes a user's runtime directory and session
+/// services at login without logind.
+pub fn find_turnstile(root: &str) -> Option<String> {
+    const DIRS: [&str; 3] = ["/usr/libexec", "/usr/lib/turnstile", "/usr/libexec/turnstile"];
+    find(root, &["turnstiled"]).or_else(|| find_in(root, &DIRS, &["turnstiled"]))
+}
+
+/// `greetd`, a minimal login manager.
+pub fn find_greetd(root: &str) -> Option<String> {
+    find(root, &["greetd"])
+}
+
 pub fn find_elogind(root: &str) -> Option<String> {
     const DIRS: [&str; 5] = ["/usr/libexec/elogind", "/usr/lib/elogind", "/lib/elogind", "/usr/lib64/elogind", "/lib64/elogind"];
     find_in(root, &DIRS, &["elogind"])
@@ -343,6 +360,14 @@ pub(crate) mod tests {
         assert_eq!(find_device_manager(&v.root), Some(DeviceManager::Udev { daemon: "/usr/sbin/udevd".into(), udevadm: Some("/usr/sbin/udevadm".into()) }));
         assert_eq!(find_elogind(&v.root).as_deref(), Some("/usr/libexec/elogind/elogind"));
         assert_eq!(find_elogind(&a.root), None);
+
+        // Seat and session helpers, wherever the distribution keeps them.
+        let s = Tree::new("seat");
+        s.exe("usr/bin/seatd").exe("usr/bin/greetd").exe("usr/libexec/turnstiled");
+        assert_eq!(find_seatd(&s.root).as_deref(), Some("/usr/bin/seatd"));
+        assert_eq!(find_greetd(&s.root).as_deref(), Some("/usr/bin/greetd"));
+        assert_eq!(find_turnstile(&s.root).as_deref(), Some("/usr/libexec/turnstiled"));
+        assert_eq!((find_seatd(&a.root), find_greetd(&a.root), find_turnstile(&a.root)), (None, None, None));
 
         // Nothing at all: nothing found, no panic.
         let empty = Tree::new("empty");

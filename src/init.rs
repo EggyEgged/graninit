@@ -12,10 +12,15 @@ use crate::sys::{self, RawFd};
 
 /// Reads `/etc/graninit/graninit.conf`; `None` (with no error) if absent.
 pub fn load_config(errors: &mut Vec<String>) -> Option<GlobalCfg> {
-    const FILE: &str = "/etc/graninit/graninit.conf";
-    match sys::read_file(boot::CONF_PATH, 1 << 20) {
+    load_config_at(boot::CONF_PATH, errors)
+}
+
+/// [`load_config`] for a configuration file elsewhere (`graninit --user`).
+pub fn load_config_at(path: &[u8], errors: &mut Vec<String>) -> Option<GlobalCfg> {
+    let file = String::from_utf8_lossy(path).into_owned();
+    match sys::read_file(path, 1 << 20) {
         Ok(bytes) => match crate::config::parse(&bytes) {
-            Ok(table) => match GlobalCfg::from_table(table, FILE) {
+            Ok(table) => match GlobalCfg::from_table(table, &file) {
                 Ok(cfg) => Some(cfg),
                 Err(e) => {
                     errors.push(e);
@@ -23,13 +28,13 @@ pub fn load_config(errors: &mut Vec<String>) -> Option<GlobalCfg> {
                 }
             },
             Err(e) => {
-                errors.push(format!("{FILE}:{e}"));
+                errors.push(format!("{file}:{e}"));
                 None
             }
         },
         Err(sys::Errno::NOENT) => None,
         Err(e) => {
-            errors.push(format!("cannot read {FILE}: {e}"));
+            errors.push(format!("cannot read {file}: {e}"));
             None
         }
     }

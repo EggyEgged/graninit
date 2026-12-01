@@ -109,6 +109,11 @@ impl Manager {
                 // signalfd_siginfo starts with ssi_signo.
                 Ok(n) if n >= 4 => match i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) {
                     sys::SIGCHLD => self.reap(),
+                    // A user session ends on a termination request.
+                    sys::SIGINT | sys::SIGTERM | sys::SIGHUP if self.rt.user => {
+                        say!(self, info, "signal received: ending the session");
+                        let _ = self.begin_shutdown(0);
+                    }
                     sys::SIGINT => self.ctrl_alt_del(),
                     sys::SIGPWR => {
                         say!(self, info, "SIGPWR: powering off");

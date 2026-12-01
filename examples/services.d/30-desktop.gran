@@ -17,3 +17,34 @@ exec = ["sddm"]
 needs = ["dbus"]
 after = ["udev-trigger"]
 boot = false
+
+# ---------------------------------------------------------------------------
+# Seats and sessions: pick ONE of the two stacks below.
+#
+# Option A, no logind: seatd gives the compositor its devices, turnstile makes
+# $XDG_RUNTIME_DIR and starts the user's `graninit --user` at login
+# (docs/DAILY_DRIVE.md), greetd is the login manager.
+# Users must be in the group seatd was given (-g).
+
+[seatd]
+exec = ["seatd", "-g", "seat"]
+after = ["udev-trigger", "tmpfiles"]
+boot = false
+
+[turnstile]
+exec = ["turnstiled"]
+needs = ["dbus"]
+after = ["tmpfiles"]
+create_dirs = ["/run/turnstiled"]
+boot = false
+
+[greetd]
+exec = ["greetd"]
+after = ["seatd", "turnstile", "udev-trigger"]
+boot = false
+
+# Option B, elogind (20-system.gran) with a display manager: `sddm` above, or
+#   [gdm]
+#   exec = ["gdm"]
+#   needs = ["dbus", "elogind"]
+#   boot = false

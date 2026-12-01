@@ -1,0 +1,11 @@
+# The user's session bus, for `graninit --user` (see docs/DAILY_DRIVE.md).
+# `ready = "notify"`: dbus-daemon writes its address to fd 3 once it listens,
+# so what needs the bus starts only when it accepts connections.
+#
+# Units cannot use $VARIABLES in `exec`, so the ones that need the bus's
+# address run through `sh -c` and set it themselves (see 20-pipewire.gran).
+
+[dbus-session]
+exec = ["sh", "-c", "exec dbus-daemon --session --nofork --nopidfile --address=unix:path=$XDG_RUNTIME_DIR/bus --print-address=3"]
+ready = "notify"
+# Where a login manager already provides a session bus, set boot = false.

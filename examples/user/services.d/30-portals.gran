@@ -1,0 +1,17 @@
+# xdg-desktop-portal and a backend. Distributions put the daemons in
+# /usr/lib or /usr/libexec; the unit picks whichever exists.
+# The Wayland compositor starts these after it exports WAYLAND_DISPLAY:
+#   graninit --user import-env WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+#   graninit --user start xdg-desktop-portal
+
+[xdg-desktop-portal]
+exec = ["sh", "-c", "export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; for p in /usr/lib/xdg-desktop-portal /usr/libexec/xdg-desktop-portal; do [ -x $p ] && exec $p; done; exit 127"]
+needs = ["dbus-session"]
+after = ["pipewire-pulse"]
+boot = false
+
+[xdg-desktop-portal-wlr]
+exec = ["sh", "-c", "export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; for p in /usr/lib/xdg-desktop-portal-wlr /usr/libexec/xdg-desktop-portal-wlr; do [ -x $p ] && exec $p; done; exit 127"]
+needs = ["dbus-session"]
+before = ["xdg-desktop-portal"]
+boot = false

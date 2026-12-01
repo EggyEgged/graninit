@@ -17,7 +17,6 @@ use crate::sys::{self, RawFd};
 use crate::time;
 use crate::unit::State;
 
-const PATH: &[u8] = b"/run/graninit/control";
 const MAX_CONNS: usize = 128;
 /// Of `MAX_CONNS`, the slots only root (or the uid PID 1 runs as) may use:
 /// other users can never lock it out of its own init.
@@ -96,6 +95,8 @@ commands:
   analyze               show boot timing breakdown per unit
   deps [NAME...]        show unit dependency edges
   logs NAME [-n N]      show recent log lines for a unit (or 'graninit')
+  exit                  end a --user session
+  import-env KEY=VALUE...  set variables for units started from now on (--user)
   poweroff | reboot | halt
   kexec                 reboot into the kernel loaded with 'kexec -l'
   reopen-logs           close log files (for log rotation)
@@ -103,14 +104,14 @@ commands:
   version | help
 ";
 
-fn refuse(out: &mut Out, code: u32, a: &str, b: &str, c: &str) -> (bool, u32) {
+pub(crate) fn refuse(out: &mut Out, code: u32, a: &str, b: &str, c: &str) -> (bool, u32) {
     out.push_str(a);
     out.push_str(b);
     out.push_str(c);
     (false, code)
 }
 
-fn kv(out: &mut Out, key: &str, value: u64) {
+pub(crate) fn kv(out: &mut Out, key: &str, value: u64) {
     out.push_str(key);
     out.byte(b'=');
     out.uint(value);
@@ -132,21 +133,36 @@ impl Manager {
     }
 
     pub fn ctl_open(&mut self) -> sys::Res<()> {
-        if let Err(sys::Errno::NOENT) = sys::mkdir(b"/run/graninit", 0o755) {
-            let _ = sys::mkdirs(b"/run/graninit", 0o755);
+        let dir = self.rt.dir.clone();
+        let notify = self.rt.notify.clone();
+        let path = self.rt.control.clone();
+        if self.rt.user {
+            // Nobody else may so much as look: a directory of ours, 0700, and
+            // checked through its descriptor, not trusted because of its name.
+            sys::mkdirs_nofollow(dir.as_bytes(), 0o700, None)?;
+            let st = sys::stat(dir.as_bytes())?;
+            if !st.is_dir() || st.uid != sys::geteuid() || st.mode & 0o077 != 0 {
+                return Err(sys::Errno::PERM);
+            }
+            let _ = sys::mkdir(notify.as_bytes(), 0o700);
+        } else {
+            if let Err(sys::Errno::NOENT) = sys::mkdir(dir.as_bytes(), 0o755) {
+                let _ = sys::mkdirs(dir.as_bytes(), 0o755);
+            }
+            let _ = sys::mkdir(notify.as_bytes(), 0o755);
         }
-        let _ = sys::mkdir(b"/run/graninit/notify", 0o755);
         let fd = sys::socket(sys::SOCK_SEQPACKET)?;
         sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_SNDBUF, 256 << 10)?;
-        let sa = sys::SockAddrUn::new(PATH)?;
+        let sa = sys::SockAddrUn::new(&path)?;
         if sys::bind(fd, &sa).is_err() {
-            let _ = sys::unlink(PATH);
+            let _ = sys::unlink(&path);
             sys::bind(fd, &sa)?;
         }
         sys::listen(fd, MAX_CONNS as i32)?;
-        // World-writable: anyone may ask; commands that change anything
-        // still require root (checked through SO_PEERCRED).
-        sys::chmod_path(PATH, 0o666)?;
+        // PID 1: world-writable, anyone may ask; commands that change
+        // anything still require root (checked through SO_PEERCRED). A user
+        // supervisor answers its owner only.
+        sys::chmod_path(&path, if self.rt.user { 0o600 } else { 0o666 })?;
         self.fd_register(fd, FD_LISTENER, 0, sys::EPOLIN)?;
         self.ctl = Some(Ctl { fd, conns: Vec::with_capacity(MAX_CONNS) });
         Ok(())
@@ -289,6 +305,24 @@ impl Manager {
                     return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
                 }
                 self.ctl_change(verb, names, out)
+            }
+            "exit" if self.rt.user => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied", "");
+                }
+                match self.begin_shutdown(0) {
+                    Ok(()) => (true, EXIT_OK),
+                    Err(msg) => refuse(out, EXIT_ERROR, verb, ": ", msg),
+                }
+            }
+            "import-env" if self.rt.user => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied", "");
+                }
+                self.ctl_import_env(names, out)
+            }
+            "poweroff" | "reboot" | "halt" | "kexec" if self.rt.user => {
+                refuse(out, EXIT_ERROR, verb, ": not available in a user session (use: graninit --user exit)", "")
             }
             "poweroff" | "reboot" | "halt" | "kexec" => {
                 if !privileged {

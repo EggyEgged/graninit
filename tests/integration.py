@@ -2018,6 +2018,213 @@ def socket_activation(t):
     check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for sockets: {s}")
 
 
+def user_supervisor_session(t):
+    """graninit --user as an unprivileged user: paths, permissions, import-env, exit."""
+    import signal as pysig
+    import stat as pystat
+    base = os.path.join(WORK, "usersession")
+    shutil.rmtree(base, ignore_errors=True)
+    runtime, conf, state, marks = (os.path.join(base, d) for d in ("run", "config", "state", "marks"))
+    for d in (base, runtime, conf, state, marks):
+        os.makedirs(d, exist_ok=True)
+    uid = 1000
+    os.chmod(base, 0o755)
+    for d in (runtime, conf, state, marks):
+        os.chown(d, uid, uid)
+    os.chmod(runtime, 0o700)
+    os.chmod(marks, 0o777)
+    bin_path = os.path.join(base, "graninit")
+    shutil.copy2(BIN, bin_path)
+    sh = os.path.join(base, "busybox")
+    shutil.copy2(BUSYBOX, sh)
+    svc = os.path.join(conf, "graninit", "services.d")
+    write(os.path.join(svc, "10-bus.gran"), unit("bus", f'exec = ["{bin_path}", "bench", "daemon", "bus", "{marks}"]'))
+    write(os.path.join(svc, "20-app.gran"), unit("app", f'exec = ["{bin_path}", "bench", "daemon", "app", "{marks}"]\nneeds = ["bus"]'))
+    write(os.path.join(svc, "30-envprobe.gran"), unit("envprobe", f'exec = ["{sh}", "sh", "-c", "echo \\"$WAYLAND_DISPLAY|$FOO|$HOME|$XDG_RUNTIME_DIR\\" > {marks}/env"]\ntype = "oneshot"\nboot = false'))
+    write(os.path.join(svc, "40-chatty.gran"), unit("chatty", f'exec = ["{bin_path}", "bench", "print", "3"]\ntype = "oneshot"'))
+    for d in (os.path.join(conf, "graninit"),):
+        subprocess.run(["chown", "-R", f"{uid}:{uid}", d], check=True)
+    env = {"HOME": base, "XDG_RUNTIME_DIR": runtime, "XDG_CONFIG_HOME": conf, "XDG_STATE_HOME": state, "PATH": "/usr/bin:/bin", "FOO": "from-client", "SECRET": "not-inherited"}
+
+    def as_user(args, who=uid, extra_env=None, **kw):
+        e = dict(env, **(extra_env or {}))
+        cmd = ["setpriv", f"--reuid={who}", f"--regid={who}", "--clear-groups", "env", "-i"] + [f"{k}={v}" for k, v in e.items()] + [bin_path] + args
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15, **kw)
+
+    def spawn_supervisor():
+        cmd = ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "-i"] + [f"{k}={v}" for k, v in env.items()] + [bin_path, "--user"]
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    # An unrelated process of the same user: a session ending must never touch it.
+    bystander = subprocess.Popen(["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", sh, "sleep", "300"])
+    sup = None
+    try:
+        sup = spawn_supervisor()
+        sock = os.path.join(runtime, "graninit", "control")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not os.path.exists(sock):
+            time.sleep(0.02)
+        check(os.path.exists(sock), f"no control socket: {sup.poll()} {sup.stderr.read() if sup.poll() is not None else ''}")
+        d = os.stat(os.path.join(runtime, "graninit"))
+        so = os.stat(sock)
+        check(pystat.S_IMODE(d.st_mode) == 0o700 and d.st_uid == uid, f"runtime dir: {oct(d.st_mode)} uid {d.st_uid}")
+        check(pystat.S_IMODE(so.st_mode) == 0o600 and so.st_uid == uid, f"socket: {oct(so.st_mode)} uid {so.st_uid}")
+        rfs_marks = lambda names: all(os.path.exists(os.path.join(marks, n)) for n in names)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not rfs_marks(["bus", "app"]):
+            time.sleep(0.02)
+        check(rfs_marks(["bus", "app"]), "the session's units did not start")
+
+        r = as_user(["--user", "status", "--tsv"])
+        check(r.returncode == 0 and "bus\trunning" in r.stdout and "app\trunning" in r.stdout, f"status: {r.stdout!r} {r.stderr!r}")
+        check("rescue-sh" not in r.stdout and "getty" not in r.stdout, "a user session has no rescue shell or gettys")
+
+        # import-env: for units started from now on; a bare KEY comes from the client.
+        r = as_user(["--user", "import-env", "WAYLAND_DISPLAY=wayland-1", "FOO"])
+        check(r.returncode == 0, f"import-env: {r.stdout!r} {r.stderr!r}")
+        r = as_user(["--user", "start", "envprobe"])
+        check(r.returncode == 0, f"start: {r.stdout!r} {r.stderr!r}")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not os.path.exists(os.path.join(marks, "env")):
+            time.sleep(0.02)
+        got = open(os.path.join(marks, "env")).read().strip()
+        check(got == f"wayland-1|from-client|{base}|{runtime}", f"unit environment: {got!r}")
+        r = as_user(["--user", "import-env", "BAD NAME=1"])
+        check(r.returncode != 0, "a bad variable name was accepted")
+        r = as_user(["--user", "import-env", "NOT_SET_ANYWHERE"])
+        check(r.returncode != 0, "an unset bare KEY was accepted")
+        r = as_user(["--user", "import-env", "A=" + "x" * 5000])
+        check(r.returncode != 0, "an oversized value was accepted")
+        # What the supervisor was not given is not passed on.
+        r = as_user(["--user", "daemon-reload"])
+        check(r.returncode == 0, f"daemon-reload: {r.stdout!r} {r.stderr!r}")
+
+        # Not a system supervisor: no power commands.
+        r = as_user(["--user", "poweroff"])
+        check(r.returncode != 0 and bystander.poll() is None, f"poweroff in a user session: {r.stdout!r} {r.stderr!r}")
+
+        # Logs are in the session's state directory.
+        r = as_user(["--user", "logs", "chatty"])
+        check(r.returncode == 0 and "line 2" in r.stdout, f"--user logs: {r.stdout!r} {r.stderr!r}")
+        check(os.path.exists(os.path.join(state, "graninit", "logs", "chatty.log")), "log not in $XDG_STATE_HOME")
+
+        # Another user cannot reach it (0700 directory), and a second supervisor is refused.
+        r = as_user(["--user", "status"], who=65534)
+        check(r.returncode != 0, f"another user got an answer: {r.stdout!r}")
+        second = as_user(["--user"])
+        check(second.returncode != 0 and "already running" in second.stderr, f"second supervisor: {second.stderr!r}")
+
+        # exit: everything it started is stopped, the socket goes, nothing else is touched.
+        r = as_user(["--user", "exit"])
+        check(r.returncode == 0, f"exit: {r.stdout!r} {r.stderr!r}")
+        try:
+            sup.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            raise Fail("the supervisor did not end after exit")
+        check(sup.returncode == 0, f"supervisor status {sup.returncode}")
+        check(not os.path.exists(sock), "the control socket was left behind")
+        check(bystander.poll() is None, "ending the session killed an unrelated process of the user")
+        out = subprocess.run(["pgrep", "-f", f"{bin_path} bench daemon"], capture_output=True, text=True).stdout.split()
+        check(not out, f"service processes left behind: {out}")
+
+        # SIGTERM ends it too.
+        sup = spawn_supervisor()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not os.path.exists(sock):
+            time.sleep(0.02)
+        sup.send_signal(pysig.SIGTERM)
+        try:
+            sup.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            raise Fail("SIGTERM did not end the supervisor")
+        check(bystander.poll() is None, "SIGTERM of the session killed an unrelated process of the user")
+    finally:
+        if sup is not None and sup.poll() is None:
+            sup.kill()
+        bystander.kill()
+        subprocess.run(["pkill", "-f", f"{bin_path} bench daemon"], capture_output=True)
+
+
+def admin_cli_and_live_logs(t):
+    """enable/disable/mask/unmask/edit/tree/cat, and logs -f across rotations."""
+    import re as pyre
+    spam = 'i=0; while :; do echo line-$i; i=$((i+1)); /bin/busybox sleep 0.02; done'
+    units = {
+        "web.gran": daemon("web", "boot = false"),
+        "db.gran": daemon("db"),
+        "app.gran": daemon("app", 'needs = ["db"]\nafter = ["web"]'),
+        "chatty.gran": unit("chatty", 'exec = ["/bin/sh", "-c", "%s"]\nlog_max_bytes = 4096\nlog_keep = 2' % spam),
+    }
+    rfs = Rootfs("admin", CONF, units)
+    write(rfs.path("ed-ok.sh"), '#!/bin/sh\nprintf \'restart = "always"\\nenv = { EDITED = "yes" }\\n\' >> "$1"\n', 0o755)
+    write(rfs.path("ed-bad.sh"), '#!/bin/sh\nprintf \'restart = "sometimes"\\n\' >> "$1"\n', 0o755)
+    m = Machine(rfs)
+    rfs.marks(["db", "app"])
+    m.wait_state("chatty", ("running",))
+    drop = lambda n, f: rfs.path(f"etc/graninit/overrides.d/{n}.d/{f}")
+
+    def guest(*args, env=(), stdin=None, timeout=15):
+        cmd = ["nsenter", "--target", str(m.pid1), "--mount", f"--root={rfs.dir}", "--", "/bin/busybox", "env", *env, "/bin/graninit", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, input=stdin, timeout=timeout)
+
+    # enable / disable write drop-ins, never the unit file, and tell PID 1.
+    check(m.status("web")["state"] == "stopped", "web should not start at boot")
+    r = guest("enable", "--now", "web")
+    check(r.returncode == 0, f"enable --now: {r.stdout!r} {r.stderr!r}")
+    check(open(drop("web", "10-enable.conf")).read().splitlines()[-1] == "boot = true", "enable's drop-in")
+    m.wait_state("web", ("running",))
+    r = guest("cat", "web")
+    check(r.returncode == 0 and "10-enable.conf" in r.stdout and "boot = true" in r.stdout and "# effective" in r.stdout, f"cat: {r.stdout!r}")
+    r = guest("disable", "--now", "web")
+    check(r.returncode == 0, f"disable --now: {r.stderr!r}")
+    m.wait_state("web", ("stopped",))
+    check(open(drop("web", "10-enable.conf")).read().splitlines()[-1] == "boot = false", "disable's drop-in")
+
+    # mask: never started, even when asked; unmask undoes it.
+    r = guest("mask", "web")
+    check(r.returncode == 0 and os.path.islink(rfs.path("etc/graninit/overrides.d/web.mask")), f"mask: {r.stderr!r}")
+    st = m.status("web")
+    check(st["state"] == "failed" and "masked" in st["last"], f"masked unit: {st}")
+    m.ctl("start", "web")
+    check(m.status("web")["state"] == "failed", "a masked unit was started")
+    check(guest("enable", "web").returncode == 1, "enable of a masked unit")
+    check(guest("unmask", "web").returncode == 0, "unmask")
+    m.ctl("start", "web")
+    m.wait_state("web", ("running",))
+    check(guest("mask", "nonesuch").returncode == 1, "mask of an unknown unit")
+
+    # tree: kinds and live states.
+    r = guest("tree", "--ascii", "app")
+    check(r.returncode == 0 and "[needs] db (running)" in r.stdout and "[after] web" in r.stdout, f"tree: {r.stdout!r}")
+
+    # edit: the editor's result is checked; a broken one is refused, a good one put in place.
+    r = guest("edit", "db", env=("EDITOR=/ed-bad.sh",), stdin="n\n")
+    check(r.returncode == 1 and not os.path.exists(drop("db", "override.conf")), f"a broken edit was accepted: {r.stdout!r} {r.stderr!r}")
+    check("restart" in r.stderr, f"the problem was not shown: {r.stderr!r}")
+    r = guest("edit", "db", env=("EDITOR=/ed-ok.sh",), stdin="")
+    check(r.returncode == 0, f"edit: {r.stdout!r} {r.stderr!r}")
+    check('restart = "always"' in open(drop("db", "override.conf")).read(), "override.conf")
+    check(not [f for f in os.listdir(os.path.dirname(drop("db", "x"))) if f.startswith(".")], "temporary files left behind")
+    r = guest("cat", "db")
+    check('EDITED = "yes"' in r.stdout, f"the edit is not in effect: {r.stdout!r}")
+
+    # logs -f: lines before, during and after rotations, none lost or repeated.
+    follower = subprocess.Popen(
+        ["nsenter", "--target", str(m.pid1), "--mount", f"--root={rfs.dir}", "--", "/bin/graninit", "logs", "chatty", "-n", "0", "-f"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        time.sleep(7)  # chatty fills 4 KiB in about 2 s: several rotations
+    finally:
+        follower.terminate()
+    out, _ = follower.communicate(timeout=5)
+    nums = [int(x) for x in pyre.findall(r"line-(\d+)", out)]
+    check(len(nums) > 100, f"too little output: {len(nums)} lines")
+    gaps = [(a, b) for a, b in zip(nums, nums[1:]) if b != a + 1]
+    check(not gaps, f"lines lost or repeated around: {gaps[:5]}")
+    logs = os.listdir(rfs.path("var/log/graninit"))
+    check("chatty.log.1" in logs and "chatty.log.2" in logs, f"it never rotated while followed: {sorted(logs)}")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -2055,6 +2262,8 @@ SCENARIOS = [
     named_targets,
     hooks_and_conditions,
     socket_activation,
+    user_supervisor_session,
+    admin_cli_and_live_logs,
 ]
 
 

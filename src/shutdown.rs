@@ -80,7 +80,7 @@ fn is_kernel_thread(pid: i32) -> bool {
 }
 
 /// The parent of `pid` (0 if it cannot be read).
-fn parent_of(pid: i32) -> i32 {
+pub(crate) fn parent_of(pid: i32) -> i32 {
     stat_field(pid, 1).map_or(0, |p| p as i32)
 }
 
@@ -293,7 +293,9 @@ impl Manager {
         let timeout = ms(self.cfg.shutdown_timeout_ms);
 
         let mut hooks = Vec::new();
-        if let Ok(entries) = sys::read_dir(HOOKS_DIR) {
+        // (A user session has no system shutdown hooks.)
+        let entries = if self.rt.user { Err(sys::Errno::NOENT) } else { sys::read_dir(HOOKS_DIR) };
+        if let Ok(entries) = entries {
             let mut names: Vec<String> = entries
                 .into_iter()
                 .filter(|e| !e.name.starts_with('.') && !matches!(e.dtype, sys::DT_DIR))
@@ -341,7 +343,9 @@ impl Manager {
         // they are mostly daemons a oneshot's script forked (OpenRC and SysV
         // scripts, systemd Type=forking), which that unit's exec_stop stops
         // in reverse dependency order.
-        self.signal_strays(sys::SIGTERM, true);
+        if !self.rt.user {
+            self.signal_strays(sys::SIGTERM, true);
+        }
         Ok(())
     }
 
@@ -403,6 +407,31 @@ impl Manager {
                     progress = true;
                 }
             }
+            Phase::Kill if self.rt.user => {
+                // A user session: only this supervisor's own children (what
+                // it adopted as a subreaper) are told to go; nothing else of
+                // the user's is ever signalled.
+                let mut termed_until = self.shutdown.as_ref().map_or(0, |s| s.strays_termed_until);
+                if termed_until == 0 && !killed_all {
+                    self.signal_children(sys::SIGTERM);
+                    termed_until = now + ms(self.cfg.final_timeout_ms).max(1);
+                    if let Some(s) = self.shutdown.as_mut() {
+                        s.strays_termed_until = termed_until;
+                    }
+                    progress = true;
+                }
+                if !killed_all && now < termed_until && self.children_remain() {
+                    // Woken by SIGCHLD or the deadline.
+                } else if !killed_all {
+                    self.signal_children(sys::SIGKILL);
+                    killed_all = true;
+                    self.reap_now();
+                    progress = true;
+                }
+                if killed_all && (now >= final_at || !self.children_remain()) {
+                    transition = Some((phase, Phase::Final));
+                }
+            }
             Phase::Kill => {
                 // What is left (orphans spared above, anything an exec_stop
                 // missed) gets SIGTERM and final_timeout_ms to exit first.
@@ -428,6 +457,7 @@ impl Manager {
                     transition = Some((phase, Phase::Final));
                 }
             }
+            Phase::Final if self.rt.user => self.finalize_user(),
             Phase::Final => self.finalize(),
         }
 
@@ -507,7 +537,7 @@ impl Manager {
     }
 }
 
-fn parse_pid_bytes(b: &[u8]) -> Option<i32> {
+pub(crate) fn parse_pid_bytes(b: &[u8]) -> Option<i32> {
     if b.is_empty() || !b.iter().all(|c| c.is_ascii_digit()) {
         return None;
     }

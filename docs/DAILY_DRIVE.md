@@ -90,3 +90,43 @@ doas sh scripts/install.sh --replace-init
 This installs `/sbin/graninit` and points `/sbin/init`, `/sbin/poweroff`, `/sbin/reboot`, `/sbin/halt`, and `/sbin/shutdown` at it, keeping each previous file as `<name>.pre-graninit` (on usr-merged systems `/sbin` is `/usr/bin`, and the installer says so). Booted with the previous init, `poweroff` and friends hand over to those copies. It does not touch `/sbin/kexec` (kexec-tools): to kexec, load a kernel with `kexec -l` and run `reboot --kexec`.
 
 It refuses on a distribution it does not know (see `/etc/os-release`) unless given `--any-distro`, and your init package (systemd-sysv, runit-void, BusyBox ...) restores its files when it is updated, after which you re-run it. Read [Distribution compatibility](../README.md#distribution-compatibility) for what graninit does not replace.
+
+---
+
+## 7. Desktop session and seat handoff
+
+A desktop needs three things from the init system: a *seat manager* (a compositor gets its GPU and input devices from it), a *session* (a runtime directory `/run/user/UID`, a user bus), and the user's own services (PipeWire, portals). graninit provides the supervisor for the third (`graninit --user`) and starts the daemons for the first two; the login manager and PAM glue are the distribution's.
+
+### Seat manager: seatd or elogind (one of them)
+
+`graninit import` writes a `seatd` unit when `seatd` is installed (with `-g seat`, `_seatd` or `video`, whichever group exists: users must be members), and starts it at boot unless elogind is installed too, in which case it is left for you to choose (`boot = false`). With elogind (`20-system.gran`) there is nothing to add; use a display manager (`sddm`, `gdm`) or a greeter that talks to logind. `greetd` and `turnstile` are written, but not started at boot, when installed. Examples for both stacks: `examples/services.d/30-desktop.gran`.
+
+### The user's supervisor: `graninit --user`
+
+```sh
+graninit --user                      # the supervisor (one per user; refuses root)
+graninit --user status               # any command, talking to it
+graninit --user import-env WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS
+graninit --user start xdg-desktop-portal
+graninit --user logs pipewire
+graninit --user exit                 # stop the session's services and end
+```
+
+* Files: `$XDG_CONFIG_HOME/graninit/{graninit.conf,services.d,overrides.d}` (default `~/.config/...`) and `/etc/graninit/user/services.d`; logs in `$XDG_STATE_HOME/graninit/logs`; control socket `$XDG_RUNTIME_DIR/graninit/control` (the directory is `0700`, the socket `0600`, and the client refuses an answer from anyone but the user).
+* It is a supervisor like PID 1's, without PID 1's duties: no mounts, no reboot, no gettys or rescue shell. It adopts orphans of its services (subreaper). When it ends (`exit`, `SIGTERM`, `SIGHUP`) it stops its services in reverse order and signals **only its own children**: nothing else of the user's is ever touched.
+* Units inherit `HOME USER LOGNAME SHELL LANG PATH XDG_* WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS` and the like from what started it, nothing else. `import-env KEY=VALUE` (or a bare `KEY`, taken from the client's environment) adds variables for the units started from then on; at most 64, values up to 4 KiB.
+* Unit files are the same `.gran` files. `examples/user/services.d/` has the session bus, PipeWire with WirePlumber and PipeWire-Pulse, and the desktop portals; each is skipped (not failed) where its program is not installed.
+
+### Who starts `graninit --user`
+
+Whatever starts your session, once `$XDG_RUNTIME_DIR` exists:
+
+* **elogind** makes the directory (`pam_elogind.so`); start `graninit --user` from the session's startup (a compositor wrapper, `~/.profile`, or a `.desktop` session file: `exec graninit --user` in the background, then the compositor).
+* **turnstile** (`pam_turnstile.so`) makes the directory and runs a per-user service manager at login; its `none` backend can run a script that does `graninit --user &`. Check turnstile's documentation for your version: graninit only needs the supervisor to be started once per session with `XDG_RUNTIME_DIR` set.
+* A second `graninit --user` for the same user is refused ("already running"), so starting it from several places is harmless.
+
+Not tested here: a full desktop login on real hardware. What is tested is the supervisor itself (permissions, `import-env`, ending a session without touching other processes) and the units' import.
+
+### `.socket` units
+
+`graninit import` turns an enabled systemd `.socket` unit into `sockets = [...]` on its service (`ListenStream`, `ListenDatagram`, `ListenSequentialPacket`, `ListenFIFO`, `SocketMode`, `FileDescriptorName`), so socket-activated services such as CUPS keep starting on demand. `Accept=yes`, abstract sockets, listening on a host name and netlink sockets are not supported: the unit is skipped with a note.

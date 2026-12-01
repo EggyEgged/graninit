@@ -1,0 +1,18 @@
+# Audio and video: PipeWire, its session manager and the PulseAudio shim.
+# Each is skipped, not failed, where the program is not installed.
+
+[pipewire]
+exec = ["sh", "-c", "export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; exec pipewire"]
+needs = ["dbus-session"]
+condition_path_exists = ["/usr/bin/pipewire"]
+
+[wireplumber]
+exec = ["sh", "-c", "export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; exec wireplumber"]
+needs = ["dbus-session", "pipewire"]
+condition_path_exists = ["/usr/bin/wireplumber"]
+
+[pipewire-pulse]
+exec = ["sh", "-c", "export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; exec pipewire-pulse"]
+needs = ["pipewire"]
+after = ["wireplumber"]
+condition_path_exists = ["/usr/bin/pipewire-pulse"]

@@ -45,6 +45,10 @@ usage: graninit COMMAND
   import [OPTIONS]      write units for this system's daemons and services
                         (systemd, runit, OpenRC or SysV); see 'import --help'
   selftest              exercise the kernel interfaces graninit relies on
+  enable|disable [--now] NAME...  start (or not) at boot; mask|unmask NAME...
+  edit NAME             edit a unit's override.conf, checked before it is used
+  tree [NAME...]        what depends on what, with live states
+  cat NAME...           a unit's file, drop-ins and effective settings
   wait-online [--timeout S]  wait for a default route (network-online)
   mount-local [--timeout S]  mount the local file systems of /etc/fstab but /
                         and enable swap (what the 'fstab' unit runs)
@@ -155,7 +159,53 @@ fn fallback_power(name: &str, argv: &[String]) -> Option<i32> {
     None
 }
 
+/// What `_start` runs when it is not PID 1: `graninit --user` (the supervisor
+/// of a user's session, or its client) or the ordinary client.
+pub fn run_entry(stack: *const usize, t0: u64, argv: &[String]) -> i32 {
+    if argv.get(1).map(String::as_str) == Some("--user") {
+        // The environment is only looked at for these.
+        let env = unsafe { crate::user::env_from_stack(stack) };
+        if argv.len() == 2 || (argv.len() == 3 && argv[2] == "--daemon") {
+            crate::user::supervise(t0, env)
+        } else {
+            crate::user::client(argv, env)
+        }
+    } else if argv.get(1).is_some_and(|v| ADMIN_VERBS.contains(&v.as_str())) {
+        // The editor, PATH and so on come from the caller's environment.
+        let env = unsafe { crate::user::env_from_stack(stack) };
+        run_in(argv, &Target { path: PATH.to_vec(), user: false, env, state_dir: String::new(), config_home: String::new(), runtime_dir: String::new() })
+    } else {
+        run(argv)
+    }
+}
+
+/// Commands that change or show the configuration, not the running system.
+pub const ADMIN_VERBS: [&str; 7] = ["enable", "disable", "mask", "unmask", "edit", "tree", "cat"];
+
+/// What the command-line client talks to: PID 1, or a user's supervisor.
+pub struct Target {
+    pub path: Vec<u8>,
+    pub user: bool,
+    /// The client's own environment (for `import-env KEY`).
+    pub env: Vec<(String, String)>,
+    /// `$XDG_STATE_HOME/graninit`, where a user session logs.
+    pub state_dir: String,
+    /// `$XDG_CONFIG_HOME` and `$XDG_RUNTIME_DIR` of a user session.
+    pub config_home: String,
+    pub runtime_dir: String,
+}
+
+impl Target {
+    pub fn system() -> Target {
+        Target { path: PATH.to_vec(), user: false, env: Vec::new(), state_dir: String::new(), config_home: String::new(), runtime_dir: String::new() }
+    }
+}
+
 pub fn run(argv: &[String]) -> i32 {
+    run_in(argv, &Target::system())
+}
+
+pub fn run_in(argv: &[String], target: &Target) -> i32 {
     let name = argv.first().map(|s| basename(s)).unwrap_or("graninit");
     // `--tsv` anywhere prints replies verbatim (tab separated) instead of
     // as a table; it is for scripts and is not sent to PID 1.
@@ -185,6 +235,14 @@ pub fn run(argv: &[String]) -> i32 {
             Some("import") => return crate::import::run(&args[1..]),
             Some("selftest") => return crate::tools::selftest(),
             Some("logs") => return crate::tools::logs(&args[1..]),
+            Some(v) if ADMIN_VERBS.contains(&v) => {
+                let ctx = if target.user {
+                    crate::admin::Ctx::user(&target.config_home, &target.runtime_dir, &target.env)
+                } else {
+                    crate::admin::Ctx::system(&target.env)
+                };
+                return crate::admin::run(v, &args[1..], &ctx);
+            }
             Some("wait-online") => return crate::online::run(&args[1..]),
             Some("mount-local") => return crate::mountlocal::run(&args[1..]),
             Some("tmpfiles") => return crate::tmpfiles::run(&args[1..]),
@@ -205,12 +263,32 @@ pub fn run(argv: &[String]) -> i32 {
             None => ("status".to_string(), &[]),
         },
     };
+    // `import-env KEY` takes the value from this process's environment.
+    let expanded: Vec<String>;
+    let extra_args: &[&str] = if target.user && verb == "import-env" {
+        let mut v = Vec::new();
+        for a in extra_args {
+            if a.contains('=') {
+                v.push(a.to_string());
+            } else {
+                match target.env.iter().find(|(k, _)| k == a) {
+                    Some((k, val)) => v.push(format!("{k}={val}")),
+                    None => return complain(&format!("import-env: {a} is not set in this environment")),
+                }
+            }
+        }
+        expanded = v;
+        &expanded.iter().map(|s| s.as_str()).collect::<Vec<&str>>()[..]
+    } else {
+        extra_args
+    };
 
     // The protocol is whitespace-separated text; reject anything that would
     // smuggle in extra arguments.
     let mut request = String::from(&verb);
     for arg in extra_args {
-        if arg.len() > 512 || arg.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        let limit = if target.user && verb == "import-env" { crate::manager::MAX_IMPORTED_VALUE + 160 } else { 512 };
+        if arg.len() > limit || arg.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return complain("invalid argument");
         }
         request.push(' ');
@@ -220,7 +298,7 @@ pub fn run(argv: &[String]) -> i32 {
         return complain("request too long");
     }
 
-    let reply = match ask(&request) {
+    let reply = match ask(&request, &target.path) {
         Ok(reply) => reply,
         Err(sys::Errno::NOENT) => {
             if power.is_some() {
@@ -228,9 +306,9 @@ pub fn run(argv: &[String]) -> i32 {
                     return code;
                 }
             }
-            return complain("graninit is not running (no /run/graninit/control)");
+            return complain(&format!("graninit is not running (no {})", String::from_utf8_lossy(&target.path)));
         }
-        Err(sys::Errno::CONNREFUSED) => return complain("graninit is not listening on /run/graninit/control"),
+        Err(sys::Errno::CONNREFUSED) => return complain(&format!("graninit is not listening on {}", String::from_utf8_lossy(&target.path))),
         Err(sys::Errno::TIMEDOUT) => return complain("graninit did not answer within 10 seconds"),
         Err(e) => return complain(&format!("cannot talk to graninit: {e}")),
     };
@@ -259,12 +337,17 @@ pub fn run(argv: &[String]) -> i32 {
 }
 
 /// One round trip over the control socket.
-fn ask(request: &str) -> Result<String, sys::Errno> {
+pub fn ask(request: &str, path: &[u8]) -> Result<String, sys::Errno> {
     // Blocking socket: the reply arrives when PID 1 gets around to it.
     let fd = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET)?;
     sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_RCVBUF, 256 << 10)?;
     sys::set_recv_timeout(fd, 10_000)?;
-    sys::connect(fd, &SockAddrUn::new(PATH)?)?;
+    sys::connect(fd, &SockAddrUn::new(path)?)?;
+    // A user's supervisor is that user's: whatever else answers is refused.
+    if path != PATH && sys::peer_cred(fd).map(|c| c.uid)? != sys::geteuid() {
+        sys::close_quiet(fd);
+        return Err(sys::Errno::PERM);
+    }
     sys::send(fd, request.as_bytes())?;
     let mut text = Vec::new();
     let mut buf = crate::heap::MmapBuf::new(PACKET)?;

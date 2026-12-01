@@ -22,6 +22,48 @@ use crate::unit::{Hook, Hooks, Last, PidMap, State, Timer, Unit};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Where a supervisor keeps its files: `/run/graninit` for PID 1, the user's
+/// own runtime and config directories for `graninit --user`.
+pub struct RunPaths {
+    /// A `graninit --user` supervisor, not PID 1: no kernel work, nothing
+    /// outside its own children is ever signalled.
+    pub user: bool,
+    /// Directory of the control socket and the notify sockets.
+    pub dir: String,
+    pub control: Vec<u8>,
+    pub notify: String,
+    /// `graninit.conf`.
+    pub conf: Vec<u8>,
+    /// Drop-ins and masks (`graninit enable/disable/mask/edit` write here).
+    pub overrides: String,
+    /// `$XDG_CONFIG_HOME/graninit` and `$XDG_STATE_HOME/graninit` of a user
+    /// session; empty for PID 1.
+    pub conf_home: String,
+    pub state_dir: String,
+    /// Variables the supervisor was started with that its units inherit.
+    pub inherited_env: Vec<(String, String)>,
+}
+
+impl RunPaths {
+    pub fn system() -> RunPaths {
+        RunPaths {
+            user: false,
+            dir: "/run/graninit".to_string(),
+            control: b"/run/graninit/control".to_vec(),
+            notify: "/run/graninit/notify".to_string(),
+            conf: crate::boot::CONF_PATH.to_vec(),
+            overrides: loader::OVERRIDES_DIR.to_string(),
+            conf_home: String::new(),
+            state_dir: String::new(),
+            inherited_env: Vec::new(),
+        }
+    }
+}
+
+/// Most variables `graninit --user import-env` can add, and how long they can be.
+pub const MAX_IMPORTED: usize = 64;
+pub const MAX_IMPORTED_VALUE: usize = 4096;
+
 /// Set in a `PidMap` value when the process is a unit's helper command
 /// (`exec_pre`, `exec_post`, `exec_reload`), not the unit's own.
 pub const HOOK_BIT: u32 = 1 << 31;
@@ -234,6 +276,9 @@ const ARENA_TOTAL: usize = ARENA_REPLY_OFF + ARENA_REPLY_LEN; // 516 KiB
 
 pub struct Manager {
     pub(crate) cfg: GlobalCfg,
+    pub(crate) rt: RunPaths,
+    /// Variables added with `import-env`; they outlive a reload.
+    pub(crate) imported_env: Vec<(String, String)>,
     /// Detected when a unit has `condition_virtualization`.
     pub(crate) virt: Virt,
     /// Depth of `binds_to` propagation (a cycle must not recurse for ever).
@@ -401,11 +446,20 @@ fn find_sulogin() -> Option<&'static str> {
 
 impl Manager {
     pub fn new(cfg: GlobalCfg, t0: u64) -> sys::Res<Manager> {
+        Self::new_with(cfg, t0, RunPaths::system())
+    }
+
+    /// A supervisor with its own files: `rt.user` makes it a per-user one.
+    pub fn new_with(cfg: GlobalCfg, t0: u64, rt: RunPaths) -> sys::Res<Manager> {
         let devnull = sys::open(b"/dev/null", sys::o::RDWR, 0)?;
         // Non-blocking so a stalled console can never stall PID 1.
-        let console = sys::open(b"/dev/console", sys::o::WRONLY | sys::o::NOCTTY | sys::o::NONBLOCK, 0).unwrap_or(1);
+        let console = if rt.user { 2 } else { sys::open(b"/dev/console", sys::o::WRONLY | sys::o::NOCTTY | sys::o::NONBLOCK, 0).unwrap_or(1) };
         let epfd = sys::epoll_create()?;
-        let mask = sys::sigbit(sys::SIGCHLD) | sys::sigbit(sys::SIGINT) | sys::sigbit(sys::SIGPWR);
+        let mut mask = sys::sigbit(sys::SIGCHLD) | sys::sigbit(sys::SIGINT) | sys::sigbit(sys::SIGPWR);
+        if rt.user {
+            // A user session ends when it is told to (logout, or its login\n            // manager going away).
+            mask |= sys::sigbit(sys::SIGTERM) | sys::sigbit(sys::SIGHUP);
+        }
         sys::sigprocmask(sys::SIG_BLOCK, mask)?;
         let sigfd = sys::signalfd(mask)?;
 
@@ -417,6 +471,8 @@ impl Manager {
 
         let mut m = Manager {
             cfg,
+            rt,
+            imported_env: Vec::new(),
             units: Vec::new(),
             order: Vec::new(),
             cyclic: Vec::new(),
@@ -601,7 +657,7 @@ impl Manager {
     /// Unit files, drop-ins and masks (`overrides.d`, `graninit.mask=`).
     fn load_units(&self, errors: &mut Vec<String>) -> loader::Loaded {
         let masks: Vec<String> = (0..self.cli.mask_count()).map(|i| self.cli.mask(i).to_string()).collect();
-        let opts = LoadOpts { overrides: Some(loader::OVERRIDES_DIR), masks: &masks };
+        let opts = LoadOpts { overrides: Some(&self.rt.overrides), masks: &masks };
         loader::load_with(&self.cfg.services_dirs, &opts, errors)
     }
 
@@ -629,11 +685,13 @@ impl Manager {
         let mut cfgs = loaded.units;
         let n_user = cfgs.len();
 
-        // Built-in gettys, one per configured tty.
-        loader::add_gettys(&self.cfg.getty, &mut cfgs);
+        // Built-in gettys, one per configured tty (a user session has none).
+        if !self.rt.user {
+            loader::add_gettys(&self.cfg.getty, &mut cfgs);
+        }
 
         // The rescue shell keeps a misconfigured system reachable.
-        if !cfgs.iter().any(|u| u.name == "rescue-sh") {
+        if !self.rt.user && !cfgs.iter().any(|u| u.name == "rescue-sh") {
             let mut c = UnitCfg::new("rescue-sh", "built-in");
             c.tty = Some("/dev/console".to_string());
             let prog = if rescue || n_user == 0 {
@@ -747,7 +805,7 @@ impl Manager {
                 env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
             }
             if u.cfg.ready == Ready::Notify {
-                let path = format!("/run/graninit/notify/{name}");
+                let path = format!("{}/{name}", self.rt.notify);
                 env.push(("NOTIFY_SOCKET".to_string(), path.clone()));
                 u.notify_path = Some(path.into_bytes());
             }
@@ -1840,17 +1898,21 @@ impl Manager {
 
     fn reload_config_inner(&mut self) -> (usize, usize, usize, Vec<String>) {
         let mut errors: Vec<String> = Vec::new();
-        if let Some(cfg) = crate::init::load_config(&mut errors) {
+        if let Some(cfg) = crate::init::load_config_at(&self.rt.conf, &mut errors) {
             self.cfg = cfg;
             self.cfg.debug |= self.cli.debug;
             self.cfg.quiet |= self.cli.quiet;
         }
+        // Also when there is no file: what import-env added must reach the units.
+        self.user_defaults();
         let loaded = self.load_units(&mut errors);
         let mut cfgs = loaded.units;
         let n_user = cfgs.len();
 
-        loader::add_gettys(&self.cfg.getty, &mut cfgs);
-        if !cfgs.iter().any(|u| u.name == "rescue-sh") {
+        if !self.rt.user {
+            loader::add_gettys(&self.cfg.getty, &mut cfgs);
+        }
+        if !self.rt.user && !cfgs.iter().any(|u| u.name == "rescue-sh") {
             let mut c = UnitCfg::new("rescue-sh", "built-in");
             c.tty = Some("/dev/console".to_string());
             c.exec = vec!["/bin/sh".to_string()];
