@@ -1071,15 +1071,17 @@ impl Manager {
             }
         }
 
-        // Readiness: fd 3 in the service, plus a bound socket for sd_notify-style clients.
+        // Readiness: a pipe as fd 3 in the service (a pipe, not a socket, so
+        // that the service closing it shows up as end-of-file), plus a bound
+        // socket for sd_notify-style clients.
         if failure.is_none() && self.units[idx as usize].cfg.ready == Ready::Notify {
-            match sys::socketpair(sys::SOCK_DGRAM) {
+            // PID 1 drains the read end until EAGAIN, so it does not block; the
+            // service's end keeps ordinary blocking semantics.
+            match sys::pipe_for_output() {
                 Ok([parent, child]) => {
-                    // PID 1 drains this end until EAGAIN, so it must not block;
-                    // the service's end keeps ordinary blocking semantics.
-                    let parent_ready =
-                        sys::set_nonblocking(parent, true).is_ok() && self.fd_register(parent, FD_NOTIFY, idx, sys::EPOLIN).is_ok();
+                    let parent_ready = self.fd_register(parent, FD_NOTIFY, idx, sys::EPOLIN).is_ok();
                     if !parent_ready {
+                        sys::close_quiet(parent);
                         sys::close_quiet(child);
                         failure = Some(Last::Spawn(SpawnError { stage: Stage::Internal, errno: sys::Errno::NFILE }));
                     } else {
@@ -1262,7 +1264,9 @@ impl Manager {
             let _ = sys::unlink(path);
         }
         if let Some(n) = self.units[idx as usize].notify.take() {
-            self.fd_close(n.pair);
+            if n.pair >= 0 {
+                self.fd_close(n.pair);
+            }
             if n.bound >= 0 {
                 self.fd_close(n.bound);
             }

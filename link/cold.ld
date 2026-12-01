@@ -5,7 +5,7 @@
  * every page a process touches, so cold code interleaved with PID 1's boot
  * and supervision paths would count toward PID 1's RSS even though it never
  * runs. `graninit import` (and the `paths` helpers only it uses), `check`,
- * `selftest`, `convert-systemd`, `logs` and the status tables are gathered into .text.cold, placed before .rodata: the
+ * `selftest`, `convert-systemd`, `logs`, `wait-online` and the status tables are gathered into .text.cold, placed before .rodata: the
  * change of permissions (RX, R, RX) gives it a PT_LOAD segment, and so a
  * mapping, of its own, and fault-around never crosses a mapping's edge. The
  * `bench` workload and `client::run`, which services do execute, stay in .text.
@@ -28,6 +28,8 @@ SECTIONS
         *(.text*_RNvNtCs*_8graninit5tools15convert_systemd* .text*_RNCNvNtCs*_8graninit5tools15convert_systemd* .text*_RNCNCNvNtCs*_8graninit5tools15convert_systemd*)
         *(.text*_RNvNtCs*_8graninit5tools19render_systemd_gran* .text*_RNCNvNtCs*_8graninit5tools19render_systemd_gran* .text*_RNCNCNvNtCs*_8graninit5tools19render_systemd_gran*)
         *(.text*_RNvNtCs*_8graninit5tools4logs* .text*_RNCNvNtCs*_8graninit5tools4logs* .text*_RNCNCNvNtCs*_8graninit5tools4logs*)
+        *(.text*_RNvNtCs*_8graninit5tools14bench_sdnotify* .text*_RNCNvNtCs*_8graninit5tools14bench_sdnotify*)
+        *(.text*_RNvNtCs*_8graninit6online* .text*_RNCNvNtCs*_8graninit6online* .text*_RNCNCNvNtCs*_8graninit6online*)
         *(.text*_RNvNtCs*_8graninit5tools2ok* .text*_RNCNvNtCs*_8graninit5tools2ok* .text*_RNCNCNvNtCs*_8graninit5tools2ok*)
         *(.text*_RNvNtCs*_8graninit6client12status_table* .text*_RNCNvNtCs*_8graninit6client12status_table* .text*_RNCNCNvNtCs*_8graninit6client12status_table*)
         *(.text*_RNvNtCs*_8graninit6client13analyze_table* .text*_RNCNvNtCs*_8graninit6client13analyze_table* .text*_RNCNCNvNtCs*_8graninit6client13analyze_table*)

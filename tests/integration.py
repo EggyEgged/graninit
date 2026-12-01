@@ -528,6 +528,113 @@ def readiness(t):
     t.info("notification-gated start and ready timeout behave")
 
 
+def sh_unit(rfs, name, script, body):
+    """A unit whose main process is a BusyBox shell script."""
+    path = os.path.join(rfs.dir, name + ".sh")
+    write(path, "#!/bin/sh\n" + script.strip("\n") + "\n", 0o755)
+    return unit(name, f'exec = ["/bin/sh", "/{name}.sh"]\n{body}')
+
+
+def notify_protocols(t):
+    """sd_notify: only READY=1 counts. fd 3: a byte counts, closing it does not."""
+    units = {
+        "needs-chatty.gran": daemon("needs-chatty", 'needs = ["chatty"]'),
+        "needs-closer.gran": daemon("needs-closer", 'needs = ["closer"]'),
+        "needs-addr.gran": daemon("needs-addr", 'needs = ["addr"]'),
+    }
+    rfs = Rootfs("notify-protocols", CONF, units)
+    extra = {
+        # Status messages first, READY=1 (in a multi-line datagram) on a go file.
+        "chatty": ("""
+/bin/graninit bench sdnotify "$NOTIFY_SOCKET" 'STATUS=starting' 'MAINPID=1\\nSTATUS=loading' 'WATCHDOG=1' || : > /marks/chatty-sendfail
+: > /marks/chatty-said
+while [ ! -e /marks/chatty-go ]; do /bin/busybox sleep 0.02; done
+/bin/graninit bench sdnotify "$NOTIFY_SOCKET" 'STATUS=up\\nREADY=1'
+exec /bin/busybox sleep 1000
+""", 'ready = "notify"\nready_timeout_ms = 30000'),
+        # What a daemon that closes every inherited descriptor does.
+        "closer": ("""
+exec 3>&-
+: > /marks/closer-closed
+exec /bin/busybox sleep 1000
+""", 'ready = "notify"\nready_timeout_ms = 1500'),
+        # dbus-daemon --print-address=3: the address once it listens.
+        "addr": ("""
+: > /marks/addr-started
+while [ ! -e /marks/addr-go ]; do /bin/busybox sleep 0.02; done
+printf 'unix:path=/run/fake_bus_socket,guid=0123456789abcdef\\n' >&3
+exec /bin/busybox sleep 1000
+""", 'ready = "notify"\nready_timeout_ms = 30000'),
+    }
+    for name, (script, body) in extra.items():
+        write(rfs.path(f"etc/graninit/services.d/{name}.gran"), sh_unit(rfs, name, script, body))
+    m = Machine(rfs)
+    rfs.marks(["chatty-said", "closer-closed", "addr-started"])
+    check(not os.path.exists(rfs.mark("chatty-sendfail")), "bench sdnotify could not reach NOTIFY_SOCKET")
+    time.sleep(0.6)
+    for name in ["chatty", "closer", "addr"]:
+        st = m.status(name)
+        check(st["state"] == "starting", f"{name} counted as ready without a readiness notification: {st}")
+        check(not os.path.exists(rfs.mark(f"needs-{name}")), f"needs-{name} started before {name} was ready")
+    err = selflog(rfs)
+    check("closer: closed fd 3 without notifying" in err, f"no warning about fd 3 closed without a word: {err!r}")
+
+    open(rfs.mark("chatty-go"), "w").close()
+    rfs.marks(["needs-chatty"])
+    check(m.status("chatty")["state"] == "running", f"chatty after READY=1: {m.status('chatty')}")
+    open(rfs.mark("addr-go"), "w").close()
+    rfs.marks(["needs-addr"])
+    check(m.status("addr")["state"] == "running", f"addr after its address: {m.status('addr')}")
+    check(not os.path.exists(rfs.mark("needs-closer")), "needs-closer started before closer's ready timeout")
+    # closer only counts as up once ready_timeout_ms (1.5 s) has passed.
+    m.wait_state("needs-closer", {"running"}, timeout=5)
+    check("closer: not ready after 1500 ms; treating it as up" in selflog(rfs), "closer was not released by its ready timeout")
+    # fd 3 at end-of-file is closed, not left to wake PID 1.
+    before = int(m.stats()["wakeups"])
+    time.sleep(0.5)
+    after = int(m.stats()["wakeups"])
+    check(after - before <= 2, f"PID 1 woke {after - before} times in 0.5 s with closer's fd 3 at end-of-file")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated handling notifications: {s}")
+    t.info("STATUS= ignored, READY=1 and an fd-3 address release dependents, a closed fd 3 waits for the timeout")
+
+
+def wait_online(t):
+    """graninit wait-online: bounded without a default route, woken by one."""
+    units = {
+        "offline.gran": unit("offline", 'exec = ["/bin/graninit", "wait-online", "--timeout", "1"]\ntype = "oneshot"\nrestart = "never"'),
+        "after-offline.gran": daemon("after-offline", 'after = ["offline"]'),
+        "online.gran": unit("online", 'exec = ["/bin/graninit", "wait-online", "--timeout", "30"]\ntype = "oneshot"\nrestart = "never"'),
+        "after-online.gran": daemon("after-online", 'after = ["online"]'),
+    }
+    rfs = Rootfs("wait-online", CONF, units)
+    m = Machine(rfs)
+    started = time.monotonic()
+    # The namespace has only lo: no default route, so the 1 s wait times out
+    # (and the unit ordered after it starts anyway).
+    rfs.marks(["after-offline"], timeout=5)
+    waited = time.monotonic() - started
+    check(waited >= 0.9, f"after-offline started {waited:.2f} s in, before wait-online's timeout")
+    st = m.status("offline")
+    check(st["state"] == "failed" and st["last"] == "exit 1", f"offline: {st}")
+    check("no default route after 1 s" in open(rfs.path("var/log/graninit/offline.log")).read(), "no timeout message in offline's log")
+    check(m.status("online")["state"] == "starting" and not os.path.exists(rfs.mark("after-online")), "online did not wait")
+    # A default route appears (as DHCP would add it): rtnetlink wakes it.
+    net = ["nsenter", "--target", str(m.pid1), "--net", "--"]
+    for cmd in (["ip", "link", "add", "gi0", "type", "dummy"], ["ip", "link", "set", "gi0", "up"], ["ip", "route", "add", "default", "dev", "gi0"]):
+        r = subprocess.run(net + cmd, capture_output=True, text=True)
+        check(r.returncode == 0, f"{' '.join(cmd)}: {r.stderr.strip()}")
+    added = time.monotonic()
+    rfs.marks(["after-online"], timeout=5)
+    woke = time.monotonic() - added
+    st = m.status("online")
+    check(st["state"] == "done" and st["last"] == "exit 0", f"online: {st}")
+    check(woke < 1.0, f"wait-online took {woke:.2f} s to notice the default route")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated after boot: {s}")
+    t.info(f"times out after 1 s offline; noticed a new default route in {woke * 1000:.0f} ms")
+
+
 def selflog(rfs):
     path = rfs.path("var/log/graninit/graninit.log")
     return open(path).read() if os.path.exists(path) else ""
@@ -1495,6 +1602,8 @@ SCENARIOS = [
     failures_are_reported,
     crash_loop_backoff,
     readiness,
+    notify_protocols,
+    wait_online,
     credentials,
     orderly_shutdown,
     stubborn_service_is_killed,

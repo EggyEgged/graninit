@@ -2,7 +2,12 @@
 # configuration loads; `graninit import` writes absolute paths instead.
 
 [dbus]
-exec = ["dbus-daemon", "--system", "--nofork", "--nopidfile"]
+# Ready once it listens: dbus-daemon writes its address to fd 3 then, and only
+# then do units that need it (elogind, NetworkManager, ...) start. With
+# dbus-broker use exec = ["dbus-broker-launch", "--scope", "system"]: it sends
+# READY=1 to NOTIFY_SOCKET instead.
+exec = ["dbus-daemon", "--system", "--nofork", "--nopidfile", "--print-address=3"]
+ready = "notify"
 create_dirs = ["/run/dbus"]
 after = ["fstab", "hostname", "udev-trigger"]
 limit_nofile = 65536

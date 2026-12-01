@@ -192,6 +192,15 @@ EOF
     if installed /usr/bin/dbus-daemon /bin/dbus-daemon /usr/bin/dbus-broker-launch /usr/sbin/dbus-daemon; then
         [ -n "$bus" ] && [ "$bus" = "$bus2" ]
         check dbus compat $? "seen=[$bus] 2s later=[$bus2]"
+        # ready = "notify": the bus counts as up once it said so (fd 3 or
+        # READY=1), not when ready_timeout_ms ran out.
+        times=$($G --tsv analyze 2>/dev/null | awk -F'\t' '$1 == "dbus" { print $3, $4 }')
+        start=${times% *} ready=${times#* }
+        timed_out=$($G logs graninit -n 0 2>/dev/null | grep -c 'dbus: not ready after')
+        delay_ms=$(( (${ready:-0} - ${start:-0}) / 1000000 ))
+        gated=$(awk '/^\[/ { s = ($0 == "[dbus]") } s && /^ready *= *"notify"/ { print "notify" }' /etc/graninit/services.d/*.gran 2>/dev/null)
+        [ "$gated" = notify ] && [ -n "$times" ] && [ "${ready:-0}" -gt 0 ] && [ "$timed_out" = 0 ] && [ "$delay_ms" -lt 5000 ]
+        check dbus_ready compat $? "ready=${gated:-spawn} ready ${delay_ms} ms after start, ready timeouts logged: $timed_out"
     else
         say "INFO dbus not installed"
     fi

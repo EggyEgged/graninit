@@ -45,6 +45,7 @@ usage: graninit COMMAND
   import [OPTIONS]      write units for this system's daemons and services
                         (systemd, runit, OpenRC or SysV); see 'import --help'
   selftest              exercise the kernel interfaces graninit relies on
+  wait-online [--timeout S]  wait for a default route (network-online)
   version | help
 
 Options:
@@ -181,6 +182,7 @@ pub fn run(argv: &[String]) -> i32 {
             Some("import") => return crate::import::run(&args[1..]),
             Some("selftest") => return crate::tools::selftest(),
             Some("logs") => return crate::tools::logs(&args[1..]),
+            Some("wait-online") => return crate::online::run(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),
             _ => {}
         }

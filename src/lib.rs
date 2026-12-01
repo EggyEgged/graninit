@@ -29,6 +29,7 @@ pub mod import;
 pub mod init;
 pub mod loader;
 pub mod manager;
+pub mod online;
 pub mod paths;
 pub mod shutdown;
 pub mod supervise;

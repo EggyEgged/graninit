@@ -1375,7 +1375,9 @@ pub fn setsockopt_int(fd: RawFd, level: i32, opt: i32, value: i32) -> Res<()> {
 
 /// How long blocking receives on `fd` wait before failing with EAGAIN.
 pub fn set_recv_timeout(fd: RawFd, ms: u64) -> Res<()> {
-    let tv = Timespec { sec: (ms / 1000) as i64, nsec: ((ms % 1000) * 1_000_000) as i64 };
+    // A struct timeval: its second field is in microseconds (the kernel
+    // refuses 1_000_000 or more with EDOM), whatever `Timespec` calls it.
+    let tv = Timespec { sec: (ms / 1000) as i64, nsec: ((ms % 1000) * 1_000) as i64 };
     unsafe { ck(sc5(nr::SETSOCKOPT, fd as usize, SOL_SOCKET as usize, SO_RCVTIMEO as usize, &tv as *const Timespec as usize, 16)) }.map(|_| ())
 }
 

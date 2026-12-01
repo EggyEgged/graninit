@@ -446,9 +446,13 @@ pub fn systemd_skipped(name: &str) -> bool {
     const PREFIXES: [&str; 13] = [
         "systemd-", "getty@", "serial-getty@", "autovt@", "container-getty@", "user@", "user-runtime-dir@", "initrd-", "plymouth", "dracut", "emergency", "rescue", "dbus",
     ];
-    const NAMES: [&str; 6] = ["console-getty", "kmod-static-nodes", "ldconfig", "udev", "debug-shell", "sulogin"];
+    // NetworkManager-wait-online is what the generated `network-online` does.
+    const NAMES: [&str; 7] = ["console-getty", "kmod-static-nodes", "ldconfig", "udev", "debug-shell", "sulogin", "NetworkManager-wait-online"];
     PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name)
 }
+
+/// The oneshot that stands in for `network-online.target`.
+pub const NETWORK_ONLINE: &str = "network-online";
 
 /// Maps a systemd dependency to the graninit unit name it corresponds to.
 /// `Err` holds the name of a dependency with no counterpart.
@@ -463,6 +467,7 @@ pub fn map_systemd_dep(dep: &str) -> Result<String, String> {
         "systemd-modules-load.service" => core("modules"),
         "systemd-vconsole-setup.service" => core("vconsole-keymap"),
         "systemd-logind.service" => core("elogind"),
+        "network-online.target" | "systemd-networkd-wait-online.service" | "NetworkManager-wait-online.service" => core(NETWORK_ONLINE),
         _ => match dep.strip_suffix(".service") {
             Some(n) if !n.ends_with('@') => Ok(clean_name(n)),
             _ => Err(dep.to_string()),
@@ -689,6 +694,10 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
             match map_systemd_dep(&tok) {
                 Ok(name) => {
                     let dst = match list {
+                        // Not reaching the network within the timeout must not
+                        // fail the unit (in systemd the target is reached
+                        // even when its wait-online service fails): order only.
+                        0 if name == NETWORK_ONLINE => &mut spec.after,
                         0 => &mut spec.needs,
                         1 => &mut spec.after,
                         _ => &mut spec.before,
@@ -1484,10 +1493,14 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
     if let Some(bus) = paths::find_dbus(root) {
         let mut d = Spec { name: "dbus".into(), ..Spec::default() };
         d.comments.push("system message bus".into());
+        // Dependents (elogind, NetworkManager, ...) start only once the bus
+        // accepts connections, not as soon as the daemon has been spawned.
         if bus.ends_with("dbus-broker-launch") {
+            d.comments.push("ready: dbus-broker-launch sends READY=1 to NOTIFY_SOCKET".into());
             d.exec = vec![bus, "--scope".into(), "system".into()];
         } else {
-            d.exec = vec![bus, "--system".into(), "--nofork".into(), "--nopidfile".into()];
+            d.comments.push("ready: dbus-daemon writes its address to fd 3 once it listens".into());
+            d.exec = vec![bus, "--system".into(), "--nofork".into(), "--nopidfile".into(), "--print-address=3".into()];
             if let Some(uuidgen) = paths::find(root, &["dbus-uuidgen"]) {
                 let mut m = Spec { name: "machine-id".into(), oneshot: true, ..Spec::default() };
                 m.comments.push("dbus-daemon refuses to start without a machine id".into());
@@ -1501,6 +1514,7 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
         for a in ["fstab", "hostname", "udev-trigger"] {
             d.after.push(a.into());
         }
+        d.extras.push("ready = \"notify\"".into());
         d.extras.push("limit_nofile = 65536".into());
         system.push(d);
         if let Some(elogind) = paths::find_elogind(root) {
@@ -1513,6 +1527,30 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
         }
     }
     vec![("00-early.gran", early), ("10-devices.gran", devices), ("20-system.gran", system)]
+}
+
+/// `network-online`, written when an imported unit orders itself after
+/// `network-online.target`: a oneshot that ends once the network is up, or
+/// after 30 seconds without, so an offline machine still boots (units are
+/// ordered `after` it, never made to `need` it). It uses `nm-online` when
+/// NetworkManager is among the units, and otherwise `graninit wait-online`,
+/// which waits for a default route (dhcpcd, systemd-networkd, ifupdown, ...).
+/// `None` when neither program is installed under `root`.
+pub fn network_online_spec(root: &str, units: &[String]) -> Option<Spec> {
+    let mut s = Spec { name: NETWORK_ONLINE.into(), oneshot: true, ..Spec::default() };
+    s.comments.push("network-online.target: ends once the network is up, or after 30 s".into());
+    let nm = units.iter().find(|u| u.as_str() == "NetworkManager");
+    match (nm, paths::find(root, &["nm-online"])) {
+        (Some(nm), Some(prog)) => {
+            s.exec = vec![prog, "-q".into(), "-t".into(), "30".into()];
+            s.after.push(nm.clone());
+        }
+        _ => {
+            s.comments.push("waits for a default route on an interface other than lo".into());
+            s.exec = vec![paths::find(root, &["graninit"])?, "wait-online".into(), "--timeout".into(), "30".into()];
+        }
+    }
+    Some(s)
 }
 
 /// The graninit.conf written when there is none.
@@ -1621,6 +1659,19 @@ pub fn plan(opts: &Options, notes: &mut Vec<String>) -> (Vec<Output>, Option<Sou
     for spec in services {
         let file = format!("50-{}.gran", spec.name);
         take(file, vec![spec], &mut newly, &mut files, notes);
+    }
+    let mut online_wanted = false;
+    for (_, specs) in &files {
+        for s in specs {
+            online_wanted |= s.needs.contains(&NETWORK_ONLINE.to_string()) || s.after.contains(&NETWORK_ONLINE.to_string());
+        }
+    }
+    let online_defined = newly.contains(&NETWORK_ONLINE.to_string()) || existing.iter().any(|(n, _)| n == NETWORK_ONLINE);
+    if online_wanted && !online_defined {
+        match network_online_spec(root, &newly) {
+            Some(spec) => take("30-network-online.gran".to_string(), vec![spec], &mut newly, &mut files, notes),
+            None => notes.push(format!("{NETWORK_ONLINE}: neither nm-online nor graninit is installed here; units ordered after network-online.target start without waiting")),
+        }
     }
 
     let defined: Vec<String> = existing.iter().map(|(n, _)| n.clone()).chain(newly).collect();
@@ -1798,6 +1849,105 @@ mod tests {
         files.iter().find(|(n, _)| n == name).map(|(_, t)| t.as_str()).unwrap_or_else(|| panic!("no {name}: {:?}", files.iter().map(|f| &f.0).collect::<Vec<_>>()))
     }
 
+    /// The `[name]` section of a rendered file, up to the next one.
+    fn section<'a>(text: &'a str, name: &str) -> &'a str {
+        let head = format!("[{name}]\n");
+        let start = text.find(&head).unwrap_or_else(|| panic!("no [{name}] in:\n{text}"));
+        let rest = &text[start + head.len()..];
+        &text[start..start + head.len() + rest.find("\n[").unwrap_or(rest.len())]
+    }
+
+    fn dbus_section(text: &str) -> &str {
+        section(text, "dbus")
+    }
+
+    /// Arch with two services that want the network up: one the usual way
+    /// (Wants= + After=), one with Requires=.
+    fn wants_network(t: &Tree) {
+        let lib = "usr/lib/systemd/system";
+        t.exe("usr/bin/nginx").exe("usr/bin/rsyncd");
+        t.file(&format!("{lib}/nginx.service"), "[Unit]\nWants=network-online.target\nAfter=network-online.target network.target\n[Service]\nExecStart=/usr/bin/nginx\n");
+        t.file(&format!("{lib}/rsyncd.service"), "[Unit]\nRequires=network-online.target\n[Service]\nExecStart=/usr/bin/rsyncd --no-detach\n");
+        for s in ["nginx", "rsyncd"] {
+            t.link(&format!("etc/systemd/system/multi-user.target.wants/{s}.service"), &format!("/{lib}/{s}.service"));
+        }
+    }
+
+    #[test]
+    fn network_online_target_becomes_a_wait_online_oneshot() {
+        let t = arch();
+        t.exe("usr/local/sbin/graninit");
+        wants_network(&t);
+        let (files, _, _) = import_into(&t);
+        let online = file(&files, "30-network-online.gran");
+        let unit = &units_of(online)[0];
+        assert_eq!(unit.name, "network-online");
+        assert_eq!(unit.kind, crate::config::Kind::Oneshot, "{online}");
+        assert_eq!(unit.exec, vec!["/usr/local/sbin/graninit", "wait-online", "--timeout", "30"], "{online}");
+        // Ordered after it, never made to need it: offline, they still start.
+        for s in ["nginx", "rsyncd"] {
+            let text = file(&files, &format!("50-{s}.gran"));
+            let u = &units_of(text)[0];
+            assert!(u.after.iter().any(|a| a == "network-online"), "{text}");
+            assert!(!u.needs.iter().any(|a| a == "network-online"), "{text}");
+            assert!(!text.contains("network-online.target"), "{text}");
+        }
+        // network.target still has no counterpart.
+        assert!(file(&files, "50-nginx.gran").contains("# dependencies with no graninit unit here: network.target\n"));
+    }
+
+    #[test]
+    fn network_online_uses_nm_online_with_networkmanager() {
+        let t = arch();
+        t.exe("usr/local/sbin/graninit").exe("usr/bin/NetworkManager").exe("usr/bin/nm-online");
+        wants_network(&t);
+        let lib = "usr/lib/systemd/system";
+        t.file(&format!("{lib}/NetworkManager.service"), "[Unit]\nWants=network.target\n[Service]\nType=dbus\nExecStart=/usr/bin/NetworkManager --no-daemon\n");
+        t.file(&format!("{lib}/NetworkManager-wait-online.service"), "[Service]\nType=oneshot\nExecStart=/usr/bin/nm-online -s -q\n");
+        t.link("etc/systemd/system/multi-user.target.wants/NetworkManager.service", &format!("/{lib}/NetworkManager.service"));
+        t.link("etc/systemd/system/network-online.target.wants/NetworkManager-wait-online.service", &format!("/{lib}/NetworkManager-wait-online.service"));
+        let (files, _, _) = import_into(&t);
+        let online = file(&files, "30-network-online.gran");
+        let unit = &units_of(online)[0];
+        assert_eq!(unit.exec, vec!["/usr/sbin/nm-online", "-q", "-t", "30"], "{online}");
+        assert_eq!(unit.after, vec!["NetworkManager"], "{online}");
+        assert!(!files.iter().any(|(n, _)| n == "50-NetworkManager-wait-online.gran"), "the wait-online service was imported as well");
+
+        // nm-online without NetworkManager running it would fail at once.
+        let t = arch();
+        t.exe("usr/local/sbin/graninit").exe("usr/bin/nm-online");
+        wants_network(&t);
+        let (files, _, _) = import_into(&t);
+        assert!(file(&files, "30-network-online.gran").contains("\"wait-online\""));
+    }
+
+    #[test]
+    fn network_online_is_only_written_when_wanted_and_possible() {
+        // Nobody orders itself after the network: no unit.
+        let t = arch();
+        t.exe("usr/local/sbin/graninit");
+        let (files, _, _) = import_into(&t);
+        assert!(!files.iter().any(|(n, _)| n == "30-network-online.gran"));
+
+        // Neither nm-online nor graninit under --root: the dependency is left
+        // out (a comment), as before, and the units still load and start.
+        let t = arch();
+        wants_network(&t);
+        let (files, _, notes) = import_into(&t);
+        assert!(!files.iter().any(|(n, _)| n == "30-network-online.gran"));
+        assert!(file(&files, "50-nginx.gran").contains("# dependencies with no graninit unit here: network.target, network-online\n"), "{}", file(&files, "50-nginx.gran"));
+        assert!(notes.iter().any(|n| n.starts_with("network-online: neither nm-online nor graninit")), "{notes:?}");
+
+        // A network-online the administrator wrote is used, not replaced.
+        let t = arch();
+        t.exe("usr/local/sbin/graninit");
+        wants_network(&t);
+        t.file("etc/graninit/services.d/99-mine.gran", "[network-online]\ntype = \"oneshot\"\nexec = [\"/usr/bin/sh\", \"-c\", \"true\"]\n");
+        let (files, _, _) = import_into(&t);
+        assert!(!files.iter().any(|(n, _)| n == "30-network-online.gran"));
+        assert!(units_of(file(&files, "50-nginx.gran"))[0].after.iter().any(|a| a == "network-online"));
+    }
+
     #[test]
     fn on_calendar_to_cron() {
         let c = |v: &str| map_on_calendar(v);
@@ -1924,7 +2074,9 @@ mod tests {
         let dev = file(&files, "10-devices.gran");
         assert!(dev.contains("exec = [\"/usr/lib/systemd/systemd-udevd\"]"), "{dev}");
         assert!(dev.contains("/usr/sbin/udevadm trigger"), "{dev}");
-        assert!(file(&files, "20-system.gran").contains("\"/usr/sbin/dbus-daemon\", \"--system\""));
+        let system = file(&files, "20-system.gran");
+        assert!(system.contains("exec = [\"/usr/sbin/dbus-daemon\", \"--system\", \"--nofork\", \"--nopidfile\", \"--print-address=3\"]"), "{system}");
+        assert!(dbus_section(&system).contains("ready = \"notify\""), "{system}");
         assert!(file(&files, "graninit.conf").contains("program = \"/usr/sbin/agetty\""));
         // Enabled, pulled in by Wants/Requires, from a timer; with drop-ins.
         assert!(file(&files, "50-sshd.gran").contains("after = [\"sshdgenkeys\", \"fstab\"]"));
@@ -1957,7 +2109,9 @@ mod tests {
         // Fedora: dbus-broker only.
         let f = fedora();
         let (files, _, _) = import_into(&f);
-        assert!(file(&files, "20-system.gran").contains("\"/usr/sbin/dbus-broker-launch\", \"--scope\", \"system\""));
+        let system = file(&files, "20-system.gran");
+        assert!(system.contains("exec = [\"/usr/sbin/dbus-broker-launch\", \"--scope\", \"system\"]"), "{system}");
+        assert!(dbus_section(&system).contains("ready = \"notify\""), "{system}");
         assert!(!file(&files, "20-system.gran").contains("machine-id"));
 
         // Alpine: OpenRC, mdev, BusyBox getty; no loadkeys/setfont.

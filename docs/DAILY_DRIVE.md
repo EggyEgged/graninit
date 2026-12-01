@@ -23,8 +23,9 @@ This installs `/usr/local/sbin/graninit` (and `graninitctl`) **without touching 
 
 - `00-early.gran`: fstab (with `fsck` by pass number), hostname, sysctl, `lo`, kernel modules and the console keymap/font
 - `10-devices.gran`: `systemd-udevd`, eudev's `udevd` or BusyBox `mdev`, plus coldplug
-- `20-system.gran`: the system D-Bus (and elogind where installed)
+- `20-system.gran`: the system D-Bus (and elogind where installed); units that need it start once it accepts connections
 - `50-<name>.gran`: each service your current init enables (systemd units, runit services, OpenRC or SysV scripts)
+- `30-network-online.gran`, when one of those services orders itself after `network-online.target`: a oneshot that ends once there is a default route (`graninit wait-online`, or `nm-online` with NetworkManager), or after 30 s
 - `graninit.conf`, with the getty program filled in
 
 Every program path in them is absolute and was found on this system, so boot never searches `$PATH`. Run `graninit import --dry-run` to see what it would write first; the comments in each file say what could not be translated.

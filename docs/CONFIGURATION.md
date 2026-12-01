@@ -87,8 +87,8 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `every` | string | — | Run periodically on a monotonic interval (e.g. `"30s"`, `"5m"`, `"1h"`); non-overlapping |
 | `cron` | string | — | Run on a 5-field UTC cron schedule or `@hourly`/`@daily`/`@weekly`/`@monthly` |
 | `on_boot` | bool | *(true for `every`, false for `cron`)* | Also run immediately during boot for scheduled units |
-| `ready` | string | `"spawn"` | `"spawn"` (ready immediately) or `"notify"` (wait for fd 3 or `NOTIFY_SOCKET`) |
-| `ready_timeout_ms` | int | `10000` | Fallback timeout for `ready = "notify"` |
+| `ready` | string | `"spawn"` | `"spawn"` (ready as soon as it has been spawned) or `"notify"`: ready once the service writes anything to fd 3 (a pipe: s6-style, or `dbus-daemon --print-address=3`) or sends a `NOTIFY_SOCKET` datagram with a `READY=1` line (sd_notify; `STATUS=`, `MAINPID=`, `WATCHDOG=1`... do not count). Closing fd 3 without writing to it is logged and does not count either |
+| `ready_timeout_ms` | int | `10000` | Fallback timeout for `ready = "notify"`: after it, the unit is logged as not ready and treated as up |
 | `output` | string | `"log"` | `"log"` (timestamped file), `"console"`, `"null"`, or `"inherit"` |
 | `tty` | string | — | Controlling terminal (e.g. `"tty1"` or `"/dev/console"`) |
 | `boot` | bool | `true` | Start automatically during normal boot |
@@ -134,7 +134,8 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit stats` | Internal PID 1 counters (boot time, wakeups, heap stats, event counts) |
 | `graninit check` | Validate config and unit files offline before rebooting |
 | `graninit convert-systemd FILE [TIMER]` | Convert a systemd `.service` (and `.timer`) into `.gran` TOML |
-| `graninit import [--root DIR] [--out DIR] [--from auto\|systemd\|runit\|openrc\|sysv\|none] [--dry-run] [--force]` | Write units for the system under `--root` (default `/`) into `--out` (default `/etc/graninit/services.d`): `00-early.gran`, `10-devices.gran` (systemd-udevd, eudev or mdev), `20-system.gran` (D-Bus, elogind), `50-<name>.gran` per enabled service of the current init system, and `graninit.conf` with `[getty] program` if there is none. Never overwrites an existing file (unless `--force`) and never defines a unit twice; dependencies on units that do not exist are left out with a comment |
+| `graninit import [--root DIR] [--out DIR] [--from auto\|systemd\|runit\|openrc\|sysv\|none] [--dry-run] [--force]` | Write units for the system under `--root` (default `/`) into `--out` (default `/etc/graninit/services.d`): `00-early.gran`, `10-devices.gran` (systemd-udevd, eudev or mdev), `20-system.gran` (D-Bus, ready once it accepts connections, and elogind), `50-<name>.gran` per enabled service of the current init system, `30-network-online.gran` when one of them orders itself after `network-online.target` (see `wait-online`), and `graninit.conf` with `[getty] program` if there is none. Never overwrites an existing file (unless `--force`) and never defines a unit twice; dependencies on units that do not exist are left out with a comment |
+| `graninit wait-online [--timeout SECONDS]` | Wait until there is a default route (IPv4 or IPv6) on an interface other than `lo`; exit `0` then, or `1` after `SECONDS` (default 30). Woken by rtnetlink route changes, no polling loop. It is what the `network-online` oneshot written by `import` runs unless NetworkManager is imported (then it runs `nm-online -q -t 30`); units are ordered `after` it, so an offline machine still boots |
 | `graninit selftest` | Exercise every Linux kernel interface `graninit` depends on |
 
 Pass `--tsv` to any command for script-friendly tab-separated output.

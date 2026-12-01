@@ -410,16 +410,21 @@ impl Manager {
     // ------------------------------------------------------------ readiness
 
     fn drain_notify(&mut self, idx: u32, fd: RawFd) {
+        // fd 3 (a pipe): any byte means ready. NOTIFY_SOCKET: only a datagram
+        // with a `READY=1` line does (`STATUS=`, `MAINPID=`, ... do not).
+        let from_pipe = self.units[idx as usize].notify.as_ref().map_or(false, |n| n.pair == fd);
         let mut buf = [0u8; 4096];
         let mut at_eof = false;
+        let mut ready = false;
         // Level-triggered: whatever is left is reported again next tick.
         for _ in 0..NOTIFY_READS_PER_TICK {
             match sys::read(fd, &mut buf) {
-                Ok(0) => {
+                // End-of-file on the pipe. (On the socket, an empty datagram.)
+                Ok(0) if from_pipe => {
                     at_eof = true;
                     break;
                 }
-                Ok(_) => {}
+                Ok(n) => ready |= from_pipe || sd_notify_ready(&buf[..n]),
                 // EAGAIN: the peer is still there, there is just nothing to
                 // read right now. Everything else means the channel is gone.
                 Err(sys::Errno::AGAIN) => break,
@@ -429,14 +434,21 @@ impl Manager {
                 }
             }
         }
-        // The service closed its end without notifying (or exited): a
-        // descriptor left at end-of-file would wake PID 1 forever, so retire
-        // the pair now. The bound socket only ever receives datagrams, so it
-        // never reaches EOF and must stay for restarted services.
-        if at_eof && self.units[idx as usize].notify.as_ref().map_or(false, |n| n.pair == fd) {
-            self.close_notify(idx);
+        let waiting = self.units[idx as usize].state == State::Starting && self.units[idx as usize].cfg.ready == crate::config::Ready::Notify;
+        // Every writer closed fd 3 (the service closed it, or exited): a pipe
+        // left at end-of-file would wake PID 1 forever, so close our end now.
+        // The bound socket only ever receives datagrams, so it never reaches
+        // end-of-file and stays: NOTIFY_SOCKET may still say READY=1.
+        if at_eof && from_pipe {
+            if let Some(n) = self.units[idx as usize].notify.as_mut() {
+                n.pair = -1;
+            }
+            self.fd_close(fd);
+            if waiting && !ready {
+                say!(self, error, "{}: closed fd 3 without notifying", self.units[idx as usize].cfg.name);
+            }
         }
-        if self.units[idx as usize].state == State::Starting && self.units[idx as usize].cfg.ready == crate::config::Ready::Notify {
+        if ready && waiting {
             self.units[idx as usize].timer = None;
             self.set_state(idx, State::Active);
             self.wake_dependents(idx);
@@ -651,6 +663,21 @@ impl Manager {
     }
 }
 
+/// Whether an sd_notify(3) datagram says the service is ready: one of its
+/// newline-separated assignments is exactly `READY=1`.
+pub(crate) fn sd_notify_ready(msg: &[u8]) -> bool {
+    let mut start = 0;
+    for i in 0..=msg.len() {
+        if i == msg.len() || msg[i] == b'\n' {
+            if &msg[start..i] == b"READY=1" {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +742,131 @@ mod tests {
         for fd in [w, n2, m.sigfd, m.epfd, m.devnull] {
             sys::close_quiet(fd);
         }
+    }
+
+    /// `svc` (ready = "notify", starting) and `dep`, which `needs` it and is
+    /// waiting. `svc` gets the read end of an fd-3 pipe; with `socket`, also
+    /// a NOTIFY_SOCKET stand-in. Returns the manager, the pipe's write end
+    /// and the socket's sending end (-1 without one).
+    fn notify_fixture(socket: bool) -> (Manager, RawFd, RawFd) {
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        let mut svc = crate::config::UnitCfg::new("svc", "t");
+        svc.ready = crate::config::Ready::Notify;
+        m.units.push(crate::unit::Unit::new(svc));
+        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("dep", "t")));
+        m.units[0].dependents = alloc::vec![1];
+        m.units[1].needs = alloc::vec![0];
+        let [r, w] = sys::pipe_for_output().unwrap();
+        m.fd_register(r, FD_NOTIFY, 0, sys::EPOLIN).unwrap();
+        let (bound, sender) = if socket {
+            let [b, s] = sys::socketpair(sys::SOCK_DGRAM).unwrap();
+            sys::set_nonblocking(b, true).unwrap();
+            m.fd_register(b, FD_NOTIFY, 0, sys::EPOLIN).unwrap();
+            (b, s)
+        } else {
+            (-1, -1)
+        };
+        m.units[0].notify = Some(crate::unit::Notify { pair: r, bound });
+        m.units[0].pid = 1 << 22; // never a real child: nothing here signals it
+        m.units[0].want = true;
+        m.set_state(0, State::Starting);
+        m.units[0].timer = Some((Timer::Ready, u64::MAX));
+        m.units[1].want = true;
+        m.set_state(1, State::Waiting);
+        (m, w, sender)
+    }
+
+    fn deliver(m: &mut Manager, fd: RawFd) {
+        let kind = m.fd_kind(fd);
+        assert_eq!(kind.kind, FD_NOTIFY, "fd {fd} is not a notify fd");
+        m.handle_event(fd, kind, sys::EPOLIN);
+    }
+
+    fn teardown(mut m: Manager, fds: &[RawFd]) {
+        m.units[0].pid = 0;
+        m.close_notify(0);
+        for &fd in fds.iter().chain([m.sigfd, m.epfd, m.devnull].iter()) {
+            if fd >= 0 {
+                sys::close_quiet(fd);
+            }
+        }
+    }
+
+    #[test]
+    fn sd_notify_ready_needs_an_exact_ready_line() {
+        assert!(sd_notify_ready(b"READY=1"));
+        assert!(sd_notify_ready(b"READY=1\n"));
+        assert!(sd_notify_ready(b"STATUS=up\nREADY=1"));
+        assert!(sd_notify_ready(b"READY=1\nSTATUS=serving\nMAINPID=42\n"));
+        for no in [&b""[..], b"\n", b"STATUS=starting", b"MAINPID=42", b"WATCHDOG=1", b"RELOADING=1", b"READY=0", b"READY=10", b"XREADY=1", b"STATUS=READY=1", b" READY=1"] {
+            assert!(!sd_notify_ready(no), "{:?} counted as READY=1", core::str::from_utf8(no));
+        }
+    }
+
+    #[test]
+    fn notify_socket_status_is_not_readiness_but_ready_1_is() {
+        let (mut m, w, s) = notify_fixture(true);
+        let bound = m.units[0].notify.as_ref().unwrap().bound;
+        for msg in [&b"STATUS=starting"[..], b"MAINPID=4242\nSTATUS=loading", b"", b"WATCHDOG=1"] {
+            sys::send(s, msg).unwrap();
+            deliver(&mut m, bound);
+            assert_eq!(m.units[0].state, State::Starting, "{:?} made the unit ready", core::str::from_utf8(msg));
+            assert!(m.pending.is_empty(), "a dependent was woken by {:?}", core::str::from_utf8(msg));
+        }
+        assert_eq!(m.fd_kind(bound).kind, FD_NOTIFY, "a status message closed NOTIFY_SOCKET");
+        assert_eq!(m.fd_kind(m.units[0].notify.as_ref().unwrap().pair).kind, FD_NOTIFY, "a status message closed fd 3");
+        sys::send(s, b"STATUS=up\nREADY=1").unwrap();
+        deliver(&mut m, bound);
+        assert_eq!(m.units[0].state, State::Active);
+        assert!(m.units[0].timer.is_none(), "ready timeout still armed");
+        assert_eq!(m.pending, alloc::vec![1], "the dependent was not woken");
+        teardown(m, &[w, s]);
+    }
+
+    #[test]
+    fn fd3_closed_without_a_byte_is_not_readiness() {
+        let (mut m, w, s) = notify_fixture(true);
+        let pair = m.units[0].notify.as_ref().unwrap().pair;
+        // What a daemon that closes every inherited descriptor does.
+        sys::close_quiet(w);
+        deliver(&mut m, pair);
+        assert_eq!(m.units[0].state, State::Starting, "fd 3 closed empty made the unit ready");
+        assert!(m.pending.is_empty(), "the dependent was woken");
+        assert_eq!(m.units[0].notify.as_ref().unwrap().pair, -1, "fd 3 left open at end-of-file");
+        assert_eq!(m.fd_kind(pair).kind, FD_FREE, "fd 3 still registered at end-of-file");
+        // NOTIFY_SOCKET stays usable, and the ready timeout stays armed.
+        assert!(matches!(m.units[0].timer, Some((Timer::Ready, _))), "ready timeout disarmed");
+        let bound = m.units[0].notify.as_ref().unwrap().bound;
+        sys::send(s, b"READY=1\n").unwrap();
+        deliver(&mut m, bound);
+        assert_eq!(m.units[0].state, State::Active);
+        assert_eq!(m.pending, alloc::vec![1]);
+        teardown(m, &[s]);
+    }
+
+    #[test]
+    fn fd3_address_line_is_readiness_and_wakes_dependents() {
+        // `dbus-daemon --print-address=3`.
+        let (mut m, w, _) = notify_fixture(false);
+        let pair = m.units[0].notify.as_ref().unwrap().pair;
+        assert_eq!(m.units[0].state, State::Starting);
+        assert!(m.pending.is_empty());
+        sys::write_all(w, b"unix:path=/run/dbus/system_bus_socket,guid=0123456789abcdef\n").unwrap();
+        deliver(&mut m, pair);
+        assert_eq!(m.units[0].state, State::Active, "an address on fd 3 did not make the unit ready");
+        assert_eq!(m.pending, alloc::vec![1], "the dependent was not woken");
+        // Still open: the daemon may write more and must not get SIGPIPE.
+        assert_eq!(m.fd_kind(pair).kind, FD_NOTIFY, "fd 3 closed while the daemon still has it");
+        sys::write_all(w, b"more\n").unwrap();
+        deliver(&mut m, pair);
+        sys::close_quiet(w);
+        deliver(&mut m, pair);
+        assert_eq!(m.units[0].notify.as_ref().unwrap().pair, -1, "fd 3 left open at end-of-file");
+        assert_eq!(m.units[0].state, State::Active);
+        assert_eq!(m.pending, alloc::vec![1], "woken twice");
+        teardown(m, &[]);
     }
 }

@@ -164,10 +164,12 @@ pub struct LogSink {
     pub written: u64,
 }
 
-/// Readiness sockets of a `ready = "notify"` service: one end of a socketpair
-/// handed to the service as fd 3, and a bound socket for `NOTIFY_SOCKET`.
+/// Readiness channels of a `ready = "notify"` service: the read end of a pipe
+/// handed to the service as fd 3 (s6-style: any byte means ready), and a
+/// bound socket for `NOTIFY_SOCKET` (sd_notify: a `READY=1` line means ready).
 pub struct Notify {
-    /// Our end of the socketpair the service has as fd 3.
+    /// Read end of the pipe the service has as fd 3, or -1 once the service
+    /// closed it (end-of-file) and PID 1 did too.
     pub pair: RawFd,
     /// Socket bound to `NOTIFY_SOCKET`, or -1 if it could not be bound.
     pub bound: RawFd,

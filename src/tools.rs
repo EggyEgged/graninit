@@ -462,7 +462,48 @@ fn mark_at(path: &str) {
     let _ = sys::write_file(path.as_bytes(), crate::fmt::int_bytes(&mut num, time::now_ns() as i64), 0o644);
 }
 
-const BENCH_USAGE: &[u8] = b"usage: graninit bench daemon  NAME READY_DIR [EXIT_AFTER_MS [CODE]]\n       graninit bench oneshot NAME READY_DIR [CODE]\n       graninit bench mark    NAME READY_DIR\n       graninit bench notify  NAME READY_DIR   (writes READY=1 to fd 3)\n       graninit bench id      NAME READY_DIR   (records uid and group count)\n       graninit bench term    NAME READY_DIR   (records arrival of SIGTERM)\n       graninit bench print   LINES\n";
+const BENCH_USAGE: &[u8] = b"usage: graninit bench daemon  NAME READY_DIR [EXIT_AFTER_MS [CODE]]\n       graninit bench oneshot NAME READY_DIR [CODE]\n       graninit bench mark    NAME READY_DIR\n       graninit bench notify  NAME READY_DIR   (writes READY=1 to fd 3)\n       graninit bench id      NAME READY_DIR   (records uid and group count)\n       graninit bench term    NAME READY_DIR   (records arrival of SIGTERM)\n       graninit bench print   LINES\n       graninit bench sdnotify SOCKET MESSAGE...   (one datagram each; \\n is a newline)\n";
+
+/// Sends each message as one sd_notify(3) datagram to the socket at
+/// `args[0]` (a test helper, like `systemd-notify`), `\n` standing for a
+/// newline. Fails if any datagram cannot be sent.
+#[cold]
+#[inline(never)]
+fn bench_sdnotify(args: &[&str]) -> i32 {
+    let Some((socket, messages)) = args.split_first() else {
+        print(2, BENCH_USAGE);
+        return 2;
+    };
+    let sent = (|| {
+        let fd = sys::socket(sys::SOCK_DGRAM)?;
+        let r = sys::SockAddrUn::new(socket.as_bytes()).and_then(|sa| sys::connect(fd, &sa)).and_then(|_| {
+            for m in messages {
+                let mut msg = Vec::with_capacity(m.len());
+                let mut rest = m.as_bytes();
+                while let Some((&b, tail)) = rest.split_first() {
+                    if b == b'\\' && tail.first() == Some(&b'n') {
+                        msg.push(b'\n');
+                        rest = &tail[1..];
+                    } else {
+                        msg.push(b);
+                        rest = tail;
+                    }
+                }
+                sys::send(fd, &msg)?;
+            }
+            Ok(())
+        });
+        sys::close_quiet(fd);
+        r
+    })();
+    match sent {
+        Ok(()) => 0,
+        Err(e) => {
+            print(2, format!("graninit: bench sdnotify: {socket}: {e}\n").as_bytes());
+            1
+        }
+    }
+}
 
 /// The benchmark workload; see the module documentation.
 pub fn bench(args: &[&str]) -> i32 {
@@ -470,6 +511,9 @@ pub fn bench(args: &[&str]) -> i32 {
         print(2, BENCH_USAGE);
         return 2;
     };
+    if mode == "sdnotify" {
+        return bench_sdnotify(&args[1..]);
+    }
     if mode == "print" {
         let lines: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1000);
         let mut line = String::with_capacity(64);
@@ -604,7 +648,10 @@ pub fn render_systemd_gran(unit_name: &str, service: &[u8], timer: Option<&[u8]>
     // The implicit ordering after early boot only makes sense next to the
     // units `graninit import` writes.
     spec.after.retain(|a| a != "fstab");
-    crate::import::render(&spec, &|_| true)
+    // `network-online` only exists where `graninit import` wrote it: depending
+    // on a unit nobody defines would keep this one from ever starting, so it
+    // is listed in a comment instead.
+    crate::import::render(&spec, &|d| d != crate::import::NETWORK_ONLINE)
 }
 
 #[cfg(test)]
@@ -678,6 +725,10 @@ Restart=always
         let crate::config::Value::Table(tbl) = parsed.entries[0].1.clone() else { panic!() };
         let cfg = crate::config::UnitCfg::from_table("docker", tbl, "docker.gran").unwrap();
         assert_eq!(cfg.needs, vec!["containerd"]);
+        // No unit directory to find `network-online` in: a comment, not an
+        // `after` the loader would reject the unit for.
+        assert!(cfg.after.is_empty(), "{gran}");
+        assert!(gran.contains("# dependencies with no graninit unit here: network-online\n"), "{gran}");
         assert_eq!(cfg.kill_mode, crate::config::KillMode::Process);
         assert!(cfg.cgroups.delegate);
         assert_eq!(cfg.cgroups.pids_max, Some(crate::config::LimitVal::Val(512)));
