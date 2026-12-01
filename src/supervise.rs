@@ -331,14 +331,14 @@ impl Manager {
                     }
                     // Cap sleep at 60 s only while a wall-clock cron timer is
                     // pending so NTP steps are noticed promptly.
-                    let ms_left = ((at - real) / 1_000_000).min(60_000);
+                    let ms_left = ceil_ms(at - real).min(60_000);
                     earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
                 }
                 Some((_, at)) => {
                     if at <= now {
                         return 0;
                     }
-                    let ms_left = (at - now) / 1_000_000;
+                    let ms_left = ceil_ms(at - now);
                     earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
                 }
                 None => {}
@@ -346,21 +346,21 @@ impl Manager {
         }
         for u in &self.units {
             if u.hook_deadline != 0 {
-                let ms_left = u.hook_deadline.saturating_sub(now) / 1_000_000;
+                let ms_left = ceil_ms(u.hook_deadline.saturating_sub(now));
                 earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
             }
         }
         if let Some(at) = self.ctl_deadline() {
-            let ms_left = at.saturating_sub(now) / 1_000_000;
+            let ms_left = ceil_ms(at.saturating_sub(now));
             earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
         }
         if self.wd_next_ns != 0 {
-            let ms_left = self.wd_next_ns.saturating_sub(now) / 1_000_000;
+            let ms_left = ceil_ms(self.wd_next_ns.saturating_sub(now));
             earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
         }
         if let Some(s) = &self.shutdown {
             let mut consider = |at: u64| {
-                let ms_left = at.saturating_sub(now) / 1_000_000;
+                let ms_left = ceil_ms(at.saturating_sub(now));
                 earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
             };
             consider(s.kill_at);
@@ -1060,6 +1060,12 @@ impl Manager {
     }
 }
 
+/// Nanoseconds as the milliseconds `epoll_wait` takes, rounded up: a timer
+/// 300 us away is waited for 1 ms, not polled with a timeout of 0 until it is due.
+fn ceil_ms(ns: u64) -> u64 {
+    ns.div_ceil(1_000_000)
+}
+
 fn hook_name(h: Hook) -> &'static str {
     match h {
         Hook::Pre(_) => "exec_pre",
@@ -1218,6 +1224,35 @@ mod tests {
         m.fire_timers(u64::MAX / 2);
         assert!(!watched(&m), "a timer that was left behind listens for a unit that runs");
         for fd in [held, peer, m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
+    }
+
+    #[test]
+    fn a_timer_less_than_a_millisecond_away_is_waited_for_not_polled() {
+        assert_eq!([0, 1, 999_999, 1_000_000, 1_000_001, 2_500_000].map(ceil_ms), [0, 1, 1, 1, 2, 3]);
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("t", "t")));
+        // Nothing pending (and nothing else that wakes it): blocks for ever.
+        assert_eq!(m.timer_timeout_ms(), -1);
+        // 300 us ahead: 1 ms, not 0 (which would spin until it is due).
+        m.units[0].timer = Some((Timer::Restart, time::now_ns() + 300_000));
+        assert_eq!(m.timer_timeout_ms(), 1);
+        // 5.5 ms ahead: waited for 5 or 6 ms (the clock moves between the two
+        // readings), never fewer than the truncated 5 followed by a spin.
+        m.units[0].timer = Some((Timer::Restart, time::now_ns() + 5_500_000));
+        assert!((5..=6).contains(&m.timer_timeout_ms()));
+        // Due already: 0.
+        m.units[0].timer = Some((Timer::Restart, 1));
+        assert_eq!(m.timer_timeout_ms(), 0);
+        // A hook deadline obeys the same rule.
+        m.units[0].timer = None;
+        m.units[0].hook_deadline = time::now_ns() + 200_000;
+        assert_eq!(m.timer_timeout_ms(), 1);
+        for fd in [m.sigfd, m.epfd, m.devnull] {
             sys::close_quiet(fd);
         }
     }
