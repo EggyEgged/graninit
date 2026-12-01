@@ -145,6 +145,21 @@ run_probe() {
         say "INFO fstab-unit ${fstab_unit:-?}"
     fi
 
+    # 4c. Targets written by `graninit import`: multi-user.target is a milestone
+    # that pulls in everything imported and is up once that has settled.
+    if [ -e /etc/graninit/services.d/01-targets.gran ]; then
+        $G start multi-user.target >/dev/null 2>&1
+        tstate=""
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            row=$($G status multi-user.target --tsv 2>&1 | awk -F'\t' 'NR == 1 { print $2 "/" $3 }')
+            tstate=$row
+            [ "$row" = "active/t" ] && break
+            sleep 1
+        done
+        [ "$tstate" = "active/t" ]
+        check multi_user_target core $? "multi-user.target ${tstate:-?}"
+    fi
+
     # 5. What graninit supervises
     status=$($G status --tsv 2>&1)
     sst=$?
@@ -161,7 +176,7 @@ run_probe() {
         total=$((total + 1))
         case "$state" in
             failed) failed="$failed $name" ; say "FAILED $name $state ${last:-?} restarts=${restarts:-0}" ;;
-            running|done|stopped|scheduled) ;;
+            running|done|stopped|scheduled|active|listening) ;;
             *) unsettled="$unsettled $name($state)" ;;
         esac
         if [ "$state" = running ] && [ "${restarts:-0}" != 0 ]; then

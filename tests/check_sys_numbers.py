@@ -29,6 +29,10 @@ C_EXPR = {
     "UNIX_PATH_MAX": "sizeof(((struct sockaddr_un*)0)->sun_path)",
     "SIZEOF_SOCKADDR_UN": "sizeof(struct sockaddr_un)",
     "SIZEOF_UCRED": "sizeof(struct ucred)",
+    "SIZEOF_SOCKADDR_IN": "sizeof(struct sockaddr_in)",
+    "SIZEOF_SOCKADDR_IN6": "sizeof(struct sockaddr_in6)",
+    "IPV6_V6ONLY": "IPV6_V6ONLY",
+    "SOL_IPV6": "SOL_IPV6",
     "SIZEOF_EPOLL_EVENT": "sizeof(struct epoll_event)",
     "SIZEOF_IFREQ": "sizeof(struct ifreq)",
     "SIZEOF_STAT": "sizeof(struct stat)",
@@ -113,6 +117,7 @@ C_HEADERS = r"""
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <netinet/in.h>
 #include <time.h>
 """
 

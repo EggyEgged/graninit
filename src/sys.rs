@@ -25,6 +25,7 @@ pub mod nr {
     pub const LSEEK: usize = 8;
     pub const MMAP: usize = 9;
     pub const MUNMAP: usize = 11;
+    pub const MADVISE: usize = 28;
     pub const IOCTL: usize = 16;
     pub const WRITEV: usize = 20;
     pub const NANOSLEEP: usize = 35;
@@ -341,6 +342,7 @@ pub const EPOLL_CLOEXEC: i32 = o::CLOEXEC;
 
 pub const AF_UNIX: i32 = 1;
 pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 10;
 pub const AF_NETLINK: i32 = 16;
 pub const AF_UNSPEC: i32 = 0;
 pub const SOCK_STREAM: i32 = 1;
@@ -350,6 +352,9 @@ pub const SOCK_RAW: i32 = 3;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_RCVBUF: i32 = 8;
+pub const SO_REUSEADDR: i32 = 2;
+pub const SOL_IPV6: i32 = 41;
+pub const IPV6_V6ONLY: i32 = 26;
 pub const SO_SNDBUF: i32 = 7;
 pub const SO_PEERCRED: i32 = 17;
 pub const SO_RCVTIMEO: i32 = 20;
@@ -451,6 +456,8 @@ pub const SFD_NONBLOCK: i32 = o::NONBLOCK;
 pub const PATH_MAX: usize = 4096;
 pub const UNIX_PATH_MAX: usize = 108;
 pub const SIZEOF_SOCKADDR_UN: usize = 110;
+pub const SIZEOF_SOCKADDR_IN: usize = 16;
+pub const SIZEOF_SOCKADDR_IN6: usize = 28;
 pub const SIZEOF_UCRED: usize = 12;
 pub const SIZEOF_EPOLL_EVENT: usize = 12;
 pub const SIZEOF_IFREQ: usize = 40;
@@ -485,6 +492,8 @@ pub struct SockAddrUn {
 
 const _: () = assert!(core::mem::size_of::<SockAddrUn>() == SIZEOF_SOCKADDR_UN);
 const _: () = assert!(core::mem::size_of::<Ucred>() == SIZEOF_UCRED);
+const _: () = assert!(core::mem::size_of::<SockAddrIn>() == SIZEOF_SOCKADDR_IN);
+const _: () = assert!(core::mem::size_of::<SockAddrIn6>() == SIZEOF_SOCKADDR_IN6);
 const _: () = assert!(core::mem::size_of::<EpollEvent>() == SIZEOF_EPOLL_EVENT);
 const _: () = assert!(core::mem::size_of::<IfReq>() == SIZEOF_IFREQ);
 const _: () = assert!(core::mem::size_of::<Timespec>() == 16);
@@ -502,6 +511,25 @@ impl SockAddrUn {
     pub fn len(&self) -> u32 {
         (2 + UNIX_PATH_MAX) as u32
     }
+}
+
+/// `struct sockaddr_in`; `port` is in network byte order.
+#[repr(C)]
+pub struct SockAddrIn {
+    pub family: u16,
+    pub port: u16,
+    pub addr: [u8; 4],
+    pub zero: [u8; 8],
+}
+
+/// `struct sockaddr_in6`; `port` is in network byte order.
+#[repr(C)]
+pub struct SockAddrIn6 {
+    pub family: u16,
+    pub port: u16,
+    pub flowinfo: u32,
+    pub addr: [u8; 16],
+    pub scope_id: u32,
 }
 
 #[repr(C)]
@@ -1144,6 +1172,14 @@ pub fn mmap_anon(len: usize) -> Res<usize> {
     unsafe { ck(sc6(nr::MMAP, 0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, usize::MAX, 0)) }
 }
 
+pub const MADV_DONTNEED: usize = 4;
+
+/// `madvise(2)`. With `MADV_DONTNEED` on private anonymous memory the pages
+/// are dropped at once and read back as zeros.
+pub fn madvise(addr: usize, len: usize, advice: usize) -> Res<()> {
+    unsafe { ck(sc3(nr::MADVISE, addr, len, advice)) }.map(|_| ())
+}
+
 pub fn munmap(addr: usize, len: usize) -> Res<()> {
     unsafe { ck(sc2(nr::MUNMAP, addr, len)) }.map(|_| ())
 }
@@ -1398,6 +1434,16 @@ pub fn socketpair(ty: i32) -> Res<[RawFd; 2]> {
 
 pub fn bind(fd: RawFd, sa: &SockAddrUn) -> Res<()> {
     unsafe { ck(sc3(nr::BIND, fd as usize, sa as *const SockAddrUn as usize, sa.len() as usize)) }.map(|_| ())
+}
+
+pub fn bind_in(fd: RawFd, addr: [u8; 4], port: u16) -> Res<()> {
+    let sa = SockAddrIn { family: AF_INET as u16, port: port.to_be(), addr, zero: [0; 8] };
+    unsafe { ck(sc3(nr::BIND, fd as usize, &sa as *const SockAddrIn as usize, SIZEOF_SOCKADDR_IN)) }.map(|_| ())
+}
+
+pub fn bind_in6(fd: RawFd, addr: [u8; 16], port: u16) -> Res<()> {
+    let sa = SockAddrIn6 { family: AF_INET6 as u16, port: port.to_be(), flowinfo: 0, addr, scope_id: 0 };
+    unsafe { ck(sc3(nr::BIND, fd as usize, &sa as *const SockAddrIn6 as usize, SIZEOF_SOCKADDR_IN6)) }.map(|_| ())
 }
 
 pub fn listen(fd: RawFd, backlog: i32) -> Res<()> {

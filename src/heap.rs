@@ -164,6 +164,9 @@ pub struct Stats {
     pub allocs: u64,
     pub frees: u64,
     pub live_bytes: usize,
+    /// Most `live_bytes` ever was: what the boot needed at its busiest, and so
+    /// the memory PID 1 keeps resident even after most of it is freed.
+    pub peak_bytes: usize,
     /// Counterparts of the above counted after [`Heap::seal`] was called. PID 1
     /// seals its heap once boot is over; these should stay at zero.
     pub runtime_allocs: u64,
@@ -178,7 +181,7 @@ pub struct Heap {
 
 impl Heap {
     pub const fn new() -> Self {
-        Heap { head: None, stats: Stats { allocs: 0, frees: 0, live_bytes: 0, runtime_allocs: 0, runtime_frees: 0 }, sealed: false }
+        Heap { head: None, stats: Stats { allocs: 0, frees: 0, live_bytes: 0, peak_bytes: 0, runtime_allocs: 0, runtime_frees: 0 }, sealed: false }
     }
 
     pub fn stats(&self) -> &Stats {
@@ -187,6 +190,32 @@ impl Heap {
 
     pub fn seal(&mut self) {
         self.sealed = true;
+        self.trim();
+    }
+
+    /// Hands the kernel the whole pages inside free blocks.
+    ///
+    /// Boot allocates and frees a lot (configuration text, tables, the
+    /// copies units are made from): the resident part of the heap is its
+    /// high-water mark, not what is live, and where that mark lands depends
+    /// on how a few kilobytes happen to be laid out. Dropping the free pages
+    /// makes the resident size what is in use. A free block keeps the page
+    /// that holds its header and link at the start and the one with its
+    /// footer at the end; everything between is zero-filled again on the
+    /// next touch, which is fine: nothing reads a free block's payload.
+    pub fn trim(&mut self) {
+        let mut cur = self.head;
+        while let Some(node) = cur {
+            let h = node.as_ptr();
+            unsafe {
+                let begin = (h as usize + HEADER + 8 + 4095) & !4095;
+                let end = (h as usize + size_of_block(h) - FOOTER) & !4095;
+                if end > begin {
+                    let _ = sys::madvise(begin, end - begin, sys::MADV_DONTNEED);
+                }
+                cur = (*h).next;
+            }
+        }
     }
 
     pub fn unseal(&mut self) {
@@ -305,6 +334,9 @@ impl Heap {
 
     fn note_alloc(&mut self, bytes: usize) {
         self.stats.live_bytes += bytes;
+        if self.stats.live_bytes > self.stats.peak_bytes {
+            self.stats.peak_bytes = self.stats.live_bytes;
+        }
         if self.sealed {
             self.stats.runtime_allocs += 1;
         } else {
@@ -429,6 +461,59 @@ unsafe impl GlobalAlloc for Alloc {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    /// Whether the page holding `addr` is resident (pagemap bit 63).
+    fn resident(addr: usize) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open("/proc/self/pagemap").unwrap();
+        f.seek(SeekFrom::Start((addr / 4096 * 8) as u64)).unwrap();
+        let mut b = [0u8; 8];
+        f.read_exact(&mut b).unwrap();
+        u64::from_le_bytes(b) >> 63 == 1
+    }
+
+    #[test]
+    fn sealing_returns_free_pages_and_keeps_the_heap_intact() {
+        let mut h = Heap::new();
+        let big = Layout::from_size_align(40 << 10, 8).unwrap();
+        let small = Layout::from_size_align(100, 8).unwrap();
+        let a = h.alloc(small);
+        let b = h.alloc(big);
+        let c = h.alloc(small);
+        let d = h.alloc(big);
+        for p in [a, b, c, d] {
+            assert!(!p.is_null());
+        }
+        unsafe {
+            core::ptr::write_bytes(a, 0xa1, small.size());
+            core::ptr::write_bytes(b, 0xb2, big.size());
+            core::ptr::write_bytes(c, 0xc3, small.size());
+            core::ptr::write_bytes(d, 0xd4, big.size());
+        }
+        // Interior pages of both big blocks are resident now.
+        let interior = |p: *mut u8| (p as usize + 8192) & !4095;
+        assert!(resident(interior(b)) && resident(interior(d)));
+        h.free(b);
+        h.free(d);
+        h.seal();
+        assert!(!resident(interior(b)), "the free block's interior stayed resident");
+        assert!(!resident(interior(d)));
+        // What is live is untouched, and the heap still works over trimmed pages.
+        unsafe {
+            assert!((0..small.size()).all(|i| *a.add(i) == 0xa1) && (0..small.size()).all(|i| *c.add(i) == 0xc3));
+        }
+        h.unseal();
+        let e = h.alloc(big);
+        unsafe {
+            let page = interior(b) as *const u8;
+            assert!((0..4096).all(|i| *page.add(i) == 0), "a trimmed page reads back as zeros");
+            core::ptr::write_bytes(e, 0xee, big.size());
+        }
+        h.free(e);
+        h.free(a);
+        h.free(c);
+        assert_eq!(h.stats.live_bytes, 0);
+    }
 
     fn heap() -> Heap {
         Heap::new()

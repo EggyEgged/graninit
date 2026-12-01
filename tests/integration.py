@@ -321,6 +321,12 @@ def boot_and_supervise(t):
     rfs.marks(names)
     boot_s = time.monotonic() - t0
     time.sleep(0.3)  # let output drain and oneshots finish
+    try:
+        status = open(f"/proc/{m.pid1}/status").read()
+        rss = {k: int(v.split()[0]) for k, v in (l.split(":", 1) for l in status.splitlines() if l.startswith(("VmRSS", "RssAnon", "RssFile")))}
+        t.info(f"PID 1 memory (kB): {rss}")
+    except OSError:
+        pass
 
     for n in names:
         check(m.status(n)["state"] == ("done" if n.startswith("pre") else "running"), f"{n} not up: {m.status(n)}")
@@ -1765,6 +1771,253 @@ def cmdline_overrides(t):
     check("debug:" not in log2, "debug logging without being asked for")
 
 
+def named_targets(t):
+    """type = "target": default_target, graninit.unit=, wants, wanted_by."""
+    conf = CONF.replace("[getty]", 'default_target = "goal.target"\n[getty]', 1)
+    off = "boot = false"
+    units = {
+        "targets.gran": unit("goal.target", 'type = "target"\nneeds = ["base"]\nwants = ["flaky", "wsvc", "missing-unit"]\nboot = false')
+        + unit("bad.target", 'type = "target"\nneeds = ["flaky"]\nboot = false')
+        + unit("other.target", 'type = "target"\nwants = ["osvc"]\nboot = false'),
+        "base.gran": daemon("base", off),
+        "wsvc.gran": daemon("wsvc", off),
+        "wb.gran": daemon("wb", off + '\nwanted_by = ["goal.target"]'),
+        "osvc.gran": daemon("osvc", off),
+        "idle.gran": daemon("idle", off),
+        "flaky.gran": unit("flaky", 'exec = ["/bin/sh", "-c", "exit 1"]\ntype = "oneshot"\n' + off),
+    }
+    rfs = Rootfs("targets", conf, units)
+    m = Machine(rfs)
+    rfs.marks(["base", "wsvc", "wb"])
+    st = m.wait_state("goal.target", ("active",))
+    check(st["kind"] == "t" and st["pid"] == 0, f"target: {st}")
+    check(m.status("flaky")["state"] == "failed", "a wanted unit that fails still ran")
+    check(m.status("goal.target")["state"] == "active", "a failed wants does not fail the target")
+    check(m.status("idle")["state"] == "stopped" and not os.path.exists(rfs.mark("idle")), "a unit nobody pulled in ran")
+    check(not os.path.exists(rfs.mark("osvc")), "an unrelated target's wants started")
+    # A target that needs a failed unit fails, with the reason.
+    m.ctl("start", "bad.target")
+    st = m.wait_state("bad.target", ("failed",))
+    check("flaky" in st["last"], f"bad.target: {st}")
+    # Starting a target by hand pulls its wants; stopping it stops nothing else.
+    m.ctl("start", "other.target")
+    m.wait_state("other.target", ("active",))
+    rfs.marks(["osvc"])
+    m.ctl("stop", "goal.target")
+    m.wait_state("goal.target", ("stopped",))
+    check(m.status("base")["state"] == "running", "stopping a target stopped its needs")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for targets: {s}")
+    m.stop()
+
+    # graninit.unit= on the kernel command line, without default_target.
+    rfs = Rootfs("targets2", CONF, units)
+    m = Machine(rfs, init_args="graninit.unit=other.target")
+    rfs.marks(["osvc"])
+    m.wait_state("other.target", ("active",))
+    check(not os.path.exists(rfs.mark("base")), "default_target applied without being configured")
+    m.stop()
+
+    # Rescue mode ignores both.
+    rfs = Rootfs("targets3", conf, units)
+    m = Machine(rfs, init_args="single")
+    time.sleep(0.3)
+    check(not os.path.exists(rfs.mark("base")), "rescue mode started the default target")
+
+
+def hooks_and_conditions(t):
+    """exec_pre/exec_post/exec_reload, binds_to, conflicts, conditions."""
+    sh = lambda script: '["/bin/sh", "-c", "%s"]' % script.replace('"', '\\"')
+    units = {
+        "ordered.gran": unit("ordered", f"""exec = {sh("echo main >> /marks/order; exec /bin/busybox sleep 300")}
+exec_pre = [{sh("echo pre1 >> /marks/order")}, {sh("echo pre2 >> /marks/order")}]
+exec_post = [{sh("/bin/busybox sleep 0.2; echo post >> /marks/order")}]"""),
+        "after-ordered.gran": unit("after-ordered", f"""exec = {sh("echo dep >> /marks/order")}
+type = "oneshot"
+needs = ["ordered"]"""),
+        "prebad.gran": unit("prebad", f"""exec = {sh("echo ran > /marks/prebad-main; exec /bin/busybox sleep 300")}
+exec_pre = [{sh("exit 3")}]"""),
+        "preign.gran": unit("preign", f"""exec = {sh("echo ran > /marks/preign-main; exec /bin/busybox sleep 300")}
+exec_pre = [["-/bin/sh", "-c", "exit 3"]]"""),
+        "rel.gran": unit("rel", f"""exec = {sh("trap 'echo HUP >> /marks/rel-sig' HUP; echo up > /marks/rel-up; while :; do /bin/busybox sleep 0.05; done")}
+exec_reload = {sh("echo hook >> /marks/rel-hook")}"""),
+        "sig.gran": unit("sig", f"""exec = {sh("trap 'echo HUP >> /marks/sig-sig' HUP; echo up > /marks/sig-up; while :; do /bin/busybox sleep 0.05; done")}"""),
+        "parent.gran": daemon("parent"),
+        "child.gran": daemon("child", 'binds_to = ["parent"]'),
+        "ca.gran": daemon("ca", 'conflicts = ["cb"]'),
+        "cb.gran": daemon("cb", "boot = false"),
+        "cond-no.gran": daemon("cond-no", 'condition_path_exists = ["/nonexistent"]'),
+        "cond-neg.gran": daemon("cond-neg", 'condition_path_exists = ["!/nonexistent"]'),
+        "cond-dep.gran": daemon("cond-dep", 'needs = ["cond-no"]'),
+        "virt-yes.gran": daemon("virt-yes", 'condition_virtualization = "container"'),
+        "virt-no.gran": daemon("virt-no", 'condition_virtualization = "false"'),
+        "virt-vm.gran": daemon("virt-vm", 'condition_virtualization = "vm"'),
+        "rparent.gran": daemon("rparent"),
+        "rchild.gran": daemon("rchild", 'binds_to = ["rparent"]'),
+        # Helper commands are not handed the sockets, so they get no LISTEN_*.
+        "lsock.gran": unit("lsock", f"""exec = {sh('echo "$LISTEN_FDS|$LISTEN_FDNAMES|$LISTEN_PID" > /marks/lsock-main; exec /bin/busybox sleep 300')}
+on_demand = false
+sockets = [{{ listen = "unix:/marks/lsock.sock", name = "front" }}]
+exec_pre = [{sh('echo "[$LISTEN_FDS|$LISTEN_FDNAMES|$LISTEN_PID]" > /marks/lsock-pre')}]
+exec_post = [{sh('echo "[$LISTEN_FDS|$LISTEN_FDNAMES|$LISTEN_PID]" > /marks/lsock-post')}]
+exec_reload = {sh('echo "[$LISTEN_FDS|$LISTEN_FDNAMES|$LISTEN_PID]" > /marks/lsock-reload')}"""),
+    }
+    rfs = Rootfs("hooks", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["parent", "child", "preign-main", "rel-up", "sig-up", "cond-neg", "cond-dep", "virt-yes"])
+    m.wait_state("after-ordered", ("done",))
+    order = open(rfs.mark("order")).read().split()
+    check(order == ["pre1", "pre2", "main", "post", "dep"], f"order of hooks: {order}")
+    check(m.status("ordered")["state"] == "running", "ordered not running")
+    st = m.status("prebad")
+    check(st["state"] == "failed" and not os.path.exists(rfs.mark("prebad-main")), f"a failed exec_pre must stop the start: {st}")
+    check(m.status("preign")["state"] == "running", "a '-' exec_pre failure is ignored")
+
+    # exec_reload replaces SIGHUP, when there is one.
+    check(m.ctl("reload", "rel").returncode == 0 and m.ctl("reload", "sig").returncode == 0, "reload")
+    time.sleep(0.4)
+    check(os.path.exists(rfs.mark("rel-hook")) and not os.path.exists(rfs.mark("rel-sig")), "exec_reload ran instead of SIGHUP")
+    check(os.path.exists(rfs.mark("sig-sig")), "without exec_reload the unit gets SIGHUP")
+
+    # Conditions skip, they do not fail; what needs a skipped unit still starts.
+    st = m.status("cond-no")
+    check(st["state"] == "stopped" and "skipped" in st["last"] and not os.path.exists(rfs.mark("cond-no")), f"cond-no: {st}")
+    check(m.status("cond-neg")["state"] == "running" and m.status("cond-dep")["state"] == "running", "cond-neg / cond-dep")
+    check(m.status("virt-yes")["state"] == "running", "container condition in a PID namespace")
+    for n in ("virt-no", "virt-vm"):
+        check(m.status(n)["state"] == "stopped" and not os.path.exists(rfs.mark(n)), f"{n} should be skipped")
+
+    # conflicts: starting either stops the other.
+    check(m.status("ca")["state"] == "running", "ca")
+    m.ctl("start", "cb")
+    m.wait_state("cb", ("running",))
+    m.wait_state("ca", ("stopped",))
+    m.ctl("start", "ca")
+    m.wait_state("ca", ("running",))
+    m.wait_state("cb", ("stopped",))
+
+    # Hooks: no LISTEN_*; the main process has them.
+    rfs.marks(["lsock-main", "lsock-pre", "lsock-post"])
+    m.ctl("reload", "lsock")
+    rfs.marks(["lsock-reload"])
+    for n in ("pre", "post", "reload"):
+        check(open(rfs.mark("lsock-" + n)).read().strip() == "[||]", f"exec_{n} saw LISTEN_*: {open(rfs.mark('lsock-' + n)).read()!r}")
+    main = open(rfs.mark("lsock-main")).read().strip().split("|")
+    check(main[0] == "1" and main[1] == "front" and main[2].isdigit(), f"the main process lost LISTEN_*: {main}")
+
+    # An explicit restart brings what is bound to the unit back with it.
+    old = m.status("rchild")["pid"]
+    m.ctl("restart", "rparent")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (m.status("rchild")["state"] == "running" and m.status("rchild")["pid"] != old):
+        time.sleep(0.02)
+    check(m.status("rchild")["state"] == "running" and m.status("rchild")["pid"] != old, f"rchild after restarting rparent: {m.status('rchild')}")
+    check(m.status("rparent")["state"] == "running", "rparent")
+    # A plain stop still takes it down for good.
+    m.ctl("stop", "rparent")
+    m.wait_state("rchild", ("stopped", "failed"))
+
+    # binds_to: the child goes down with its parent.
+    m.ctl("stop", "parent")
+    m.wait_state("child", ("stopped", "failed"))
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for hooks: {s}")
+
+
+def socket_activation(t):
+    """sockets: bound by PID 1, passed as fds 3.. with LISTEN_*, started on demand."""
+    import socket as pysock
+    env_script = (
+        'echo "$LISTEN_PID $LISTEN_FDS $LISTEN_FDNAMES $$" > /marks/%(n)s-env; '
+        '/bin/busybox ls /proc/self/fd > /marks/%(n)s-fds; echo up >> /marks/%(n)s-up; %(read)sexec /bin/busybox sleep 300'
+    )
+    units = {
+        "sa.gran": unit("sa", 'exec = ["/bin/sh", "-c", "%s"]\nsockets = [\n { listen = "unixgram:/marks/sa.sock", mode = "0666", name = "main" },\n { listen = "fifo:/marks/sa.fifo", mode = "0600", name = "ctl" },\n]' % (env_script % {"n": "sa", "read": "/bin/busybox head -c 4 <&3 > /marks/sa-data; "}).replace('"', '\\"')),
+        # Always running; the socket outlives its restarts.
+        "eager.gran": unit("eager", 'exec = ["/bin/sh", "-c", "%s"]\non_demand = false\nsockets = [{ listen = "unix:/marks/eager.sock" }]' % (env_script % {"n": "eager", "read": ""}).replace('"', '\\"')),
+        # ready = "notify" together with sockets: fd 3 is a socket, not the s6 pipe.
+        "nsvc.gran": unit("nsvc", 'exec = ["/bin/sh", "-c", "%s; echo x"]\nready = "notify"\nsockets = [{ listen = "unix:/marks/nsvc.sock" }]' % (
+            ('/bin/busybox ls /proc/self/fd > /marks/nsvc-fds; /bin/graninit bench sdnotify "$NOTIFY_SOCKET" READY=1; echo up > /marks/nsvc-up; exec /bin/busybox sleep 300')).replace('"', '\\"')),
+        "after-nsvc.gran": daemon("after-nsvc", 'needs = ["nsvc"]'),
+        "bad.gran": unit("bad", 'exec = ["/bin/sleep"]\nsockets = [{ listen = "unix:/marks/in-the-way" }]'),
+    }
+    rfs = Rootfs("sockets", CONF, units)
+    write(rfs.path("marks/in-the-way"), "a file that must stay")
+    m = Machine(rfs)
+    rfs.marks(["eager-up", "nsvc-up", "after-nsvc"])
+    st = m.wait_state("sa", ("listening",))
+    check(not os.path.exists(rfs.mark("sa-up")), "an on-demand unit started at boot")
+    check(m.status("eager")["state"] == "running", "on_demand = false starts at boot")
+    st = m.status("bad")
+    check(st["state"] == "failed" and "cannot listen" in st["last"], f"a socket that cannot be bound: {st}")
+    check(open(rfs.path("marks/in-the-way")).read() == "a file that must stay", "something in the way was removed")
+    check(m.status("after-nsvc")["state"] == "running", "ready = notify with sockets never became ready")
+    fds = open(rfs.mark("nsvc-fds")).read().split()
+    # 0-2, its one socket on fd 3, and the directory ls itself opens (fd 4).
+    check(fds == ["0", "1", "2", "3", "4"], f"nsvc fds: {fds}")
+
+    def connect(path):
+        c = pysock.socket(pysock.AF_UNIX, pysock.SOCK_STREAM)
+        c.settimeout(2)
+        c.connect(path)
+        return c
+
+    def ping(text=b"ping"):
+        d = pysock.socket(pysock.AF_UNIX, pysock.SOCK_DGRAM)
+        d.sendto(text, rfs.path("marks/sa.sock"))
+        d.close()
+
+    # The first datagram starts the unit; it has the sockets on fds 3 and 4.
+    ping()
+    rfs.marks(["sa-up"])
+    m.wait_state("sa", ("running",))
+    pid, nfds, names, shell = open(rfs.mark("sa-env")).read().split()
+    check((nfds, names) == ("2", "main:ctl") and pid == shell, f"LISTEN_*: {open(rfs.mark('sa-env')).read()!r}")
+    fds = open(rfs.mark("sa-fds")).read().split()
+    check(fds == ["0", "1", "2", "3", "4", "5"], f"fds passed: {fds}")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not os.path.exists(rfs.mark("sa-data")):
+        time.sleep(0.02)
+    check(open(rfs.mark("sa-data")).read() == "ping", "the datagram that started it was not on its fd 3")
+
+    # Stopped, it listens again; what is sent while it is down is queued, not lost.
+    r = m.ctl("stop", "sa")
+    try:
+        m.wait_state("sa", ("listening",))
+    except Fail as e:
+        raise Fail(f"{e}; stop said rc={r.returncode} {r.stdout!r} {r.stderr!r}; log={open(rfs.path('var/log/graninit/graninit.log')).read()[-1500:]}")
+    ping(b"pong")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and open(rfs.mark("sa-up")).read().count("up") < 2:
+        time.sleep(0.02)
+    check(open(rfs.mark("sa-up")).read().count("up") == 2, "the second datagram did not start it again")
+    time.sleep(0.2)
+    check(open(rfs.mark("sa-data")).read() == "pong", "the queued datagram was lost")
+
+    # A FIFO write wakes it too.
+    m.ctl("stop", "sa")
+    m.wait_state("sa", ("listening",))
+    fd = os.open(rfs.path("marks/sa.fifo"), os.O_WRONLY | os.O_NONBLOCK)
+    os.write(fd, b"wake\n")
+    os.close(fd)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and open(rfs.mark("sa-up")).read().count("up") < 3:
+        time.sleep(0.02)
+    check(open(rfs.mark("sa-up")).read().count("up") == 3, "a write to the FIFO did not start it")
+
+    # Killing a running service: clients connecting meanwhile are not refused.
+    pid = m.status("eager")["pid"]
+    m.ctl("signal", "eager", "KILL")
+    for _ in range(5):
+        connect(rfs.path("marks/eager.sock")).close()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (m.status("eager")["state"] == "running" and m.status("eager")["pid"] != pid):
+        time.sleep(0.02)
+    check(m.status("eager")["state"] == "running" and m.status("eager")["pid"] != pid, f"eager was not restarted: {m.status('eager')}")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for sockets: {s}")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -1799,6 +2052,9 @@ SCENARIOS = [
     tmpfiles_and_dropins,
     log_rotation_multi_and_selflog,
     cmdline_overrides,
+    named_targets,
+    hooks_and_conditions,
+    socket_activation,
 ]
 
 

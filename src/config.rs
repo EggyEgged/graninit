@@ -164,7 +164,7 @@ impl<'a> Parser<'a> {
                         return self.fail(open, "arrays of tables ([[name]]) are not supported");
                     }
                     self.skip_blanks();
-                    let name = self.key()?;
+                    let name = self.header_name()?;
                     self.skip_blanks();
                     if self.peek() != Some(b']') {
                         return self.fail(self.pos, "expected ']' after table name");
@@ -200,6 +200,22 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// A table name: a key, except that a bare name may contain dots, so that
+    /// `[multi-user.target]` names the unit of that name (there are no nested
+    /// tables to confuse it with).
+    fn header_name(&mut self) -> PResult<String> {
+        match self.peek() {
+            Some(b) if is_bare_key_byte(b) => {
+                let start = self.pos;
+                while matches!(self.peek(), Some(b) if is_bare_key_byte(b) || b == b'.') {
+                    self.pos += 1;
+                }
+                Ok(core::str::from_utf8(&self.src[start..self.pos]).unwrap().to_string())
+            }
+            _ => self.key(),
         }
     }
 
@@ -433,6 +449,10 @@ pub enum Kind {
     Daemon,
     /// Runs once; success is exit status 0.
     Oneshot,
+    /// A milestone (`type = "target"`): no process, no descriptor. It is up
+    /// when what it needs is up and what it `wants` and is ordered after has
+    /// settled.
+    Target,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -605,6 +625,173 @@ pub struct UnitCfg {
     pub rescue: bool,
 }
 
+/// What a listening socket of a unit is (`sockets = [{ listen = "kind:address" }]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SockKind {
+    UnixStream,
+    UnixDgram,
+    UnixSeq,
+    Tcp,
+    Udp,
+    Fifo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SockAddr {
+    Path(String),
+    V4([u8; 4], u16),
+    V6([u8; 16], u16),
+}
+
+/// One descriptor PID 1 binds for a unit and hands over as `LISTEN_FDS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketSpec {
+    pub kind: SockKind,
+    pub addr: SockAddr,
+    /// Permissions of the socket or FIFO file.
+    pub mode: u32,
+    /// `LISTEN_FDNAMES` entry.
+    pub name: String,
+    pub ipv6_only: bool,
+}
+
+/// Most descriptors a unit can be given: the spawn code holds 16 pairs, three
+/// of them stdin, stdout and stderr.
+pub const MAX_SOCKETS: usize = 13;
+
+/// `::1`, `fe80::1`, `2001:db8:0:0:0:0:0:1`.
+pub fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
+    let (head, tail) = match s.split_once("::") {
+        Some((h, t)) => (h, Some(t)),
+        None => (s, None),
+    };
+    let groups = |part: &str| -> Option<Vec<u16>> {
+        if part.is_empty() {
+            return Some(Vec::new());
+        }
+        part.split(':').map(|g| if g.is_empty() || g.len() > 4 { None } else { u16::from_str_radix(g, 16).ok() }).collect()
+    };
+    let h = groups(head)?;
+    let t = match tail {
+        Some(t) => groups(t)?,
+        None => Vec::new(),
+    };
+    let total = h.len() + t.len();
+    if (tail.is_none() && total != 8) || (tail.is_some() && total > 7) {
+        return None;
+    }
+    let mut all = [0u16; 8];
+    for (i, g) in h.iter().enumerate() {
+        all[i] = *g;
+    }
+    for (i, g) in t.iter().enumerate() {
+        all[8 - t.len() + i] = *g;
+    }
+    let mut out = [0u8; 16];
+    for (i, g) in all.iter().enumerate() {
+        out[2 * i..2 * i + 2].copy_from_slice(&g.to_be_bytes());
+    }
+    Some(out)
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut n = 0;
+    for part in s.split('.') {
+        if n == 4 || part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        out[n] = part.parse().ok()?;
+        n += 1;
+    }
+    (n == 4).then_some(out)
+}
+
+/// `unix:/path`, `unixgram:/path`, `unixseq:/path`, `fifo:/path`,
+/// `tcp:1.2.3.4:80`, `tcp6:[::1]:80`, `udp:...`, `udp6:...`.
+pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
+    let (scheme, rest) = s.split_once(':').ok_or_else(|| format!("'{s}' is not kind:address"))?;
+    let path = |kind| {
+        if !rest.starts_with('/') || rest.len() < 2 || rest.contains('\0') {
+            Err(format!("'{s}': the path must be absolute"))
+        } else if rest.len() >= 108 && kind != SockKind::Fifo {
+            Err(format!("'{s}': the path is too long for a socket"))
+        } else {
+            Ok((kind, SockAddr::Path(rest.to_string())))
+        }
+    };
+    let port = |p: &str| p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| format!("'{s}': bad port '{p}'"));
+    match scheme {
+        "unix" => path(SockKind::UnixStream),
+        "unixgram" => path(SockKind::UnixDgram),
+        "unixseq" => path(SockKind::UnixSeq),
+        "fifo" => path(SockKind::Fifo),
+        "tcp" | "udp" => {
+            let (a, p) = rest.rsplit_once(':').ok_or_else(|| format!("'{s}': expected address:port"))?;
+            let kind = if scheme == "tcp" { SockKind::Tcp } else { SockKind::Udp };
+            Ok((kind, SockAddr::V4(parse_ipv4(a).ok_or_else(|| format!("'{s}': bad IPv4 address '{a}'"))?, port(p)?)))
+        }
+        "tcp6" | "udp6" => {
+            let inner = rest.strip_prefix('[').and_then(|r| r.split_once("]:")).ok_or_else(|| format!("'{s}': expected [address]:port"))?;
+            let kind = if scheme == "tcp6" { SockKind::Tcp } else { SockKind::Udp };
+            Ok((kind, SockAddr::V6(parse_ipv6(inner.0).ok_or_else(|| format!("'{s}': bad IPv6 address '{}'", inner.0))?, port(inner.1)?)))
+        }
+        _ => Err(format!("'{s}': unknown socket kind '{scheme}' (unix, unixgram, unixseq, fifo, tcp, tcp6, udp, udp6)")),
+    }
+}
+
+fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec>> {
+    let shape = || format!("{where_}: 'sockets' must be an array of tables, e.g. [{{ listen = \"unix:/run/x.sock\" }}]");
+    let Value::Array(items) = v else { return Err(shape()) };
+    if items.len() > MAX_SOCKETS {
+        return Err(format!("{where_}: at most {MAX_SOCKETS} sockets per unit"));
+    }
+    let mut out: Vec<SocketSpec> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Table(t) = item else { return Err(shape()) };
+        let mut listen = None;
+        let (mut mode, mut name, mut v6only) = (None, None, false);
+        for (k, val) in &t.entries {
+            match (k.as_str(), val) {
+                ("listen", Value::Str(s)) => listen = Some(parse_listen(s).map_err(|e| format!("{where_}: sockets: {e}"))?),
+                ("mode", Value::Str(m)) => {
+                    mode = Some(u32::from_str_radix(m, 8).ok().filter(|&m| m <= 0o7777).ok_or_else(|| format!("{where_}: sockets: bad mode '{m}' (octal, like \"0660\")"))?)
+                }
+                ("name", Value::Str(n)) => {
+                    if n.is_empty() || n.len() > 255 || !n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+                        return Err(format!("{where_}: sockets: bad name '{n}' (letters, digits, '.', '_' and '-')"));
+                    }
+                    name = Some(n.clone());
+                }
+                ("ipv6_only", Value::Bool(b)) => v6only = *b,
+                (other, _) => return Err(format!("{where_}: sockets: unknown or mistyped key '{other}' (listen, mode, name, ipv6_only)")),
+            }
+        }
+        let Some((kind, addr)) = listen else {
+            return Err(format!("{where_}: every socket needs listen = \"kind:address\""));
+        };
+        if v6only && !matches!(addr, SockAddr::V6(..)) {
+            return Err(format!("{where_}: sockets: ipv6_only only applies to tcp6 and udp6"));
+        }
+        if out.iter().any(|o| o.kind == kind && o.addr == addr) {
+            return Err(format!("{where_}: sockets: the same address twice"));
+        }
+        out.push(SocketSpec { kind, addr, mode: mode.unwrap_or(0o666), name: name.unwrap_or_else(|| unit.to_string()), ipv6_only: v6only });
+    }
+    Ok(out)
+}
+
+/// `condition_virtualization`: what the machine must be running in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtCond {
+    /// `"true"`: any virtualization (a VM or a container).
+    Any,
+    /// `"false"`: none, real hardware.
+    No,
+    Vm,
+    Container,
+}
+
 /// See [`UnitCfg::extra`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitExtra {
@@ -619,6 +806,29 @@ pub struct UnitExtra {
     pub log_max_bytes: Option<u64>,
     /// `log_keep` of this unit's log (default: the global one).
     pub log_keep: Option<u8>,
+    /// Pulled in when this unit starts, but not needed: a failure of one of
+    /// them does not fail this unit. On a target they are also waited for.
+    pub wants: Vec<String>,
+    /// Targets that pull this unit in (`wanted_by = ["multi-user.target"]`).
+    pub wanted_by: Vec<String>,
+    /// Commands run, one after the other, before the main process starts
+    /// (a failure fails the start; a leading `-` on the program ignores it).
+    pub exec_pre: Vec<Vec<String>>,
+    /// Commands run once it is ready, before dependents are released.
+    pub exec_post: Vec<Vec<String>>,
+    /// Run by `graninit reload` instead of sending SIGHUP.
+    pub exec_reload: Option<Vec<String>>,
+    /// Needed like `needs`, and: when one of these stops or fails, so does this unit.
+    pub binds_to: Vec<String>,
+    /// Units that cannot run at the same time as this one: starting either stops the other.
+    pub conflicts: Vec<String>,
+    /// All must hold (`!path`: must not exist) or the unit is skipped, not failed.
+    pub condition_path_exists: Vec<String>,
+    pub condition_virtualization: Option<VirtCond>,
+    /// Listening sockets PID 1 binds and passes (`sd_listen_fds`).
+    pub sockets: Vec<SocketSpec>,
+    /// Start the unit when something connects (default), not at boot.
+    pub on_demand: Option<bool>,
 }
 
 impl UnitCfg {
@@ -636,6 +846,54 @@ impl UnitCfg {
         self.extra.as_ref().and_then(|e| e.log_keep).unwrap_or(global)
     }
 
+    pub fn wants(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.wants)
+    }
+
+    pub fn wanted_by(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.wanted_by)
+    }
+
+    pub fn exec_pre(&self) -> &[Vec<String>] {
+        self.extra.as_ref().map_or(&[], |e| &e.exec_pre)
+    }
+
+    pub fn exec_post(&self) -> &[Vec<String>] {
+        self.extra.as_ref().map_or(&[], |e| &e.exec_post)
+    }
+
+    pub fn exec_reload(&self) -> Option<&Vec<String>> {
+        self.extra.as_ref().and_then(|e| e.exec_reload.as_ref())
+    }
+
+    pub fn binds_to(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.binds_to)
+    }
+
+    pub fn conflicts(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.conflicts)
+    }
+
+    pub fn condition_path_exists(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.condition_path_exists)
+    }
+
+    pub fn condition_virtualization(&self) -> Option<VirtCond> {
+        self.extra.as_ref().and_then(|e| e.condition_virtualization)
+    }
+
+    pub fn sockets(&self) -> &[SocketSpec] {
+        self.extra.as_ref().map_or(&[], |e| &e.sockets)
+    }
+
+    pub fn on_demand(&self) -> bool {
+        self.extra.as_ref().and_then(|e| e.on_demand).unwrap_or(true)
+    }
+
+    pub fn has_conditions(&self) -> bool {
+        !self.condition_path_exists().is_empty() || self.condition_virtualization().is_some()
+    }
+
     pub fn create_dirs(&self) -> &[String] {
         self.extra.as_ref().map_or(&[], |e| &e.create_dirs)
     }
@@ -647,7 +905,7 @@ impl UnitCfg {
     /// Its process output goes to a log file through a pipe PID 1 reads
     /// (and so needs a partial-line slot).
     pub fn logs_output(&self) -> bool {
-        self.output == Output::Log && self.tty.is_none() && self.builtin.as_ref().map_or(true, Builtin::uses_helper)
+        self.output == Output::Log && self.kind != Kind::Target && self.tty.is_none() && self.builtin.as_ref().map_or(true, Builtin::uses_helper)
     }
 
     pub fn new(name: &str, file: &str) -> Self {
@@ -722,6 +980,8 @@ pub struct GlobalCfg {
     pub log_max_bytes: u64,
     /// Rotated log files kept per log (`<name>.log.1` ... `.N`).
     pub log_keep: u8,
+    /// Target started at boot besides the units marked `boot` (unset: only those).
+    pub default_target: Option<String>,
     pub ctrl_alt_del: CtrlAltDel,
     pub shutdown_timeout_ms: u32,
     pub final_timeout_ms: u32,
@@ -742,6 +1002,7 @@ impl Default for GlobalCfg {
             log_dir: "/var/log/graninit".to_string(),
             log_max_bytes: 8 << 20,
             log_keep: 1,
+            default_target: None,
             ctrl_alt_del: CtrlAltDel::Reboot,
             shutdown_timeout_ms: 5_000,
             final_timeout_ms: 1_000,
@@ -793,6 +1054,26 @@ fn want_names(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
         Value::Array(items) => items.iter().map(one).collect(),
         _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
     }
+}
+
+/// `[["prog", "arg"], ["prog2"]]`, or one command `["prog", "arg"]`.
+fn want_commands(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<Vec<String>>> {
+    let bad = || format!("{where_}: '{key}' must be an array of commands, each an array of strings, e.g. [[\"/bin/true\"]]");
+    let Value::Array(items) = v else { return Err(bad()) };
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items.iter().all(|i| matches!(i, Value::Str(_))) {
+        return want_str_array(key, v, where_).map(|c| vec![c]);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::Array(_) => out.push(want_str_array(key, item, where_)?),
+            _ => return Err(bad()),
+        }
+    }
+    Ok(out)
 }
 
 fn want_str_array(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
@@ -1020,6 +1301,13 @@ impl GlobalCfg {
                                 Value::Int(i) if (4096..=1 << 40).contains(&i) => cfg.log_max_bytes = i as u64,
                                 _ => return Err(format!("{w}: 'log_max_bytes' must be an integer number of bytes")),
                             },
+                            "default_target" => {
+                                let n = want_str(&key, &v, &w)?;
+                                if !is_valid_name(n) {
+                                    return Err(format!("{w}: 'default_target' is not a valid unit name"));
+                                }
+                                cfg.default_target = Some(n.to_string());
+                            }
                             "log_keep" => match v {
                                 Value::Int(i) if (0..=32).contains(&i) => cfg.log_keep = i as u8,
                                 _ => return Err(format!("{w}: 'log_keep' must be an integer 0..=32")),
@@ -1093,7 +1381,8 @@ impl UnitCfg {
                     u.kind = match want_str(&key, &v, &w())? {
                         "daemon" => Kind::Daemon,
                         "oneshot" => Kind::Oneshot,
-                        _ => return Err(format!("{}: 'type' must be daemon or oneshot", w())),
+                        "target" => Kind::Target,
+                        _ => return Err(format!("{}: 'type' must be daemon, oneshot or target", w())),
                     }
                 }
                 "exec" => u.exec = want_str_array(&key, &v, &w())?,
@@ -1143,6 +1432,37 @@ impl UnitCfg {
                 "user" => u.user = Some(want_str(&key, &v, &w())?.to_string()),
                 "group" => u.group = Some(want_str(&key, &v, &w())?.to_string()),
                 "needs" => u.needs = want_names(&key, &v, &w())?,
+                "sockets" => u.extra_mut().sockets = want_sockets(name, &v, &w())?,
+                "on_demand" => match v {
+                    Value::Bool(b) => u.extra_mut().on_demand = Some(b),
+                    _ => return Err(format!("{}: 'on_demand' must be true or false", w())),
+                },
+                "socket_accept" => match v {
+                    Value::Bool(false) => {}
+                    _ => return Err(format!("{}: 'socket_accept = true' (one process per connection) is not supported; the daemon accepts on the passed socket", w())),
+                },
+                "exec_pre" => u.extra_mut().exec_pre = want_commands(&key, &v, &w())?,
+                "exec_post" => u.extra_mut().exec_post = want_commands(&key, &v, &w())?,
+                "exec_reload" => u.extra_mut().exec_reload = Some(want_str_array(&key, &v, &w())?),
+                "binds_to" => u.extra_mut().binds_to = want_names(&key, &v, &w())?,
+                "conflicts" => u.extra_mut().conflicts = want_names(&key, &v, &w())?,
+                "condition_path_exists" => u.extra_mut().condition_path_exists = want_names(&key, &v, &w())?,
+                "condition_virtualization" => {
+                    u.extra_mut().condition_virtualization = Some(match &v {
+                        Value::Bool(true) => VirtCond::Any,
+                        Value::Bool(false) => VirtCond::No,
+                        Value::Str(s) => match s.as_str() {
+                            "true" => VirtCond::Any,
+                            "false" => VirtCond::No,
+                            "vm" => VirtCond::Vm,
+                            "container" => VirtCond::Container,
+                            _ => return Err(format!("{}: 'condition_virtualization' must be \"true\", \"false\", \"vm\" or \"container\"", w())),
+                        },
+                        _ => return Err(format!("{}: 'condition_virtualization' must be \"true\", \"false\", \"vm\" or \"container\"", w())),
+                    })
+                }
+                "wants" => u.extra_mut().wants = want_names(&key, &v, &w())?,
+                "wanted_by" => u.extra_mut().wanted_by = want_names(&key, &v, &w())?,
                 "after" => u.after = want_names(&key, &v, &w())?,
                 "before" => u.before = want_names(&key, &v, &w())?,
                 "restart" => {
@@ -1286,6 +1606,33 @@ impl UnitCfg {
             None => u.cgroups.enabled = needs_cgroup,
         }
 
+        // A unit cannot be bound to, or in conflict with, itself, and cannot
+        // both need and exclude the same unit.
+        for (key, list) in [("binds_to", u.binds_to()), ("conflicts", u.conflicts())] {
+            if list.iter().any(|n| n == name) {
+                return Err(format!("{}: '{key}' names the unit itself", w()));
+            }
+        }
+        if let Some(c) = u.conflicts().iter().find(|c| u.needs.contains(c) || u.binds_to().contains(c)) {
+            return Err(format!("{}: 'conflicts' names '{c}', which it also needs", w()));
+        }
+        if u.kind == Kind::Target && !u.sockets().is_empty() {
+            return Err(format!("{}: a target has no process: 'sockets' do not apply", w()));
+        }
+        if u.kind == Kind::Target {
+            if !u.exec_pre().is_empty() || !u.exec_post().is_empty() || u.exec_reload().is_some() {
+                return Err(format!("{}: a target has no process: 'exec_pre', 'exec_post' and 'exec_reload' do not apply", w()));
+            }
+            if !u.exec.is_empty() || u.builtin.is_some() || u.tty.is_some() || u.exec_stop.is_some() || u.cron.is_some() || u.every_ns.is_some() {
+                return Err(format!("{}: a target has no process: 'exec', 'exec_stop', 'builtin', 'tty', 'cron' and 'every' do not apply", w()));
+            }
+            u.output = Output::Null;
+            u.cgroups.enabled = false;
+            if u.max_backoff_ms < u.backoff_ms {
+                u.max_backoff_ms = u.backoff_ms;
+            }
+            return Ok(u);
+        }
         match (&u.builtin, u.tty.is_none(), u.exec.is_empty()) {
             // Built-ins run inside PID 1: no process to supervise.
             (Some(_), true, true) => u.kind = Kind::Oneshot,
@@ -1574,6 +1921,104 @@ cgroup_delegate = true
         let d = one_unit(b"[n]\nexec = [\"x\"]\n").unwrap();
         assert_eq!((d.log_keep(7), d.log_max_bytes(9999)), (7, 9999));
         assert!(one_unit(b"[n]\nexec = [\"x\"]\nlog_max_bytes = 10\n").is_err());
+    }
+
+    #[test]
+    fn dots_in_table_names() {
+        let doc = parse(b"[multi-user.target]\ntype = \"target\"\n[\"quoted.name\"]\nx = 1\n[php8.2-fpm]\ny = 2\n").unwrap();
+        let names: Vec<&str> = doc.entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["multi-user.target", "quoted.name", "php8.2-fpm"]);
+        // Keys inside a table still cannot be dotted.
+        assert!(parse(b"[a.b]\nx.y = 1\n").is_err());
+    }
+
+    #[test]
+    fn hooks_conflicts_and_conditions() {
+        let u = one_unit(
+            b"[web]\nexec = [\"/bin/web\"]\nexec_pre = [[\"/bin/web\", \"-t\"], [\"-/bin/x\"]]\nexec_post = [\"/bin/p\", \"1\"]\nexec_reload = [\"/bin/web\", \"-s\", \"reload\"]\nbinds_to = \"net\"\nconflicts = [\"apache\"]\ncondition_path_exists = [\"/etc/web.conf\", \"!/etc/off\"]\ncondition_virtualization = \"vm\"\n",
+        )
+        .unwrap();
+        assert_eq!(u.exec_pre(), [vec!["/bin/web".to_string(), "-t".to_string()], vec!["-/bin/x".to_string()]]);
+        assert_eq!(u.exec_post(), [vec!["/bin/p".to_string(), "1".to_string()]], "one flat array is one command");
+        assert_eq!(u.exec_reload().map(|v| v.len()), Some(3));
+        assert_eq!((u.binds_to(), u.conflicts()), (&["net".to_string()][..], &["apache".to_string()][..]));
+        assert_eq!(u.condition_path_exists().len(), 2);
+        assert_eq!(u.condition_virtualization(), Some(VirtCond::Vm));
+        for (src, err) in [
+            ("exec_pre = \"x\"", "array of commands"),
+            ("exec_pre = [[\"x\"], 3]", "array of commands"),
+            ("binds_to = [\"a\"]", "names the unit itself"),
+            ("conflicts = [\"a\"]", "names the unit itself"),
+            ("needs = [\"x\"]\nconflicts = [\"x\"]", "which it also needs"),
+            ("condition_virtualization = \"yes\"", "must be"),
+        ] {
+            let e = one_unit(format!("[a]\nexec = [\"/bin/a\"]\n{src}\n").as_bytes()).unwrap_err();
+            assert!(e.contains(err), "{src}: {e}");
+        }
+        assert_eq!(one_unit(b"[a]\nexec = [\"/bin/a\"]\ncondition_virtualization = false\n").unwrap().condition_virtualization(), Some(VirtCond::No));
+        assert!(one_unit(b"[t]\ntype = \"target\"\nexec_post = [\"/bin/x\"]\n").is_err());
+    }
+
+    #[test]
+    fn socket_specs() {
+        let u = one_unit(
+            b"[cups]\nexec = [\"/bin/cups\"]\nsockets = [\n { listen = \"unix:/run/cups/cups.sock\", mode = \"0660\", name = \"cups\" },\n { listen = \"tcp:127.0.0.1:631\" },\n { listen = \"tcp6:[::1]:631\", ipv6_only = true },\n { listen = \"udp:0.0.0.0:5353\" },\n { listen = \"fifo:/run/cups/fifo\", mode = \"0600\" },\n { listen = \"unixgram:/run/cups/log\" },\n]\n",
+        )
+        .unwrap();
+        let s = u.sockets();
+        assert_eq!(s.len(), 6);
+        assert_eq!((s[0].kind, s[0].mode, s[0].name.as_str()), (SockKind::UnixStream, 0o660, "cups"));
+        assert_eq!((s[1].kind, s[1].addr.clone(), s[1].mode, s[1].name.as_str()), (SockKind::Tcp, SockAddr::V4([127, 0, 0, 1], 631), 0o666, "cups"));
+        assert_eq!((s[2].addr.clone(), s[2].ipv6_only), (SockAddr::V6(parse_ipv6("::1").unwrap(), 631), true));
+        assert_eq!((s[3].kind, s[4].kind, s[5].kind), (SockKind::Udp, SockKind::Fifo, SockKind::UnixDgram));
+        assert!(u.on_demand(), "on demand unless said otherwise");
+        let eager = one_unit(b"[a]\nexec = [\"/bin/a\"]\non_demand = false\nsockets = [{ listen = \"unix:/run/a\" }]\n").unwrap();
+        assert!(!eager.on_demand());
+        for (src, err) in [
+            ("sockets = [{ listen = \"nonsense\" }]", "not kind:address"),
+            ("sockets = [{ listen = \"carrier:/x\" }]", "unknown socket kind"),
+            ("sockets = [{ listen = \"unix:relative\" }]", "absolute"),
+            ("sockets = [{ listen = \"tcp:1.2.3:80\" }]", "bad IPv4"),
+            ("sockets = [{ listen = \"tcp:127.0.0.1:0\" }]", "bad port"),
+            ("sockets = [{ listen = \"tcp6:::1:80\" }]", "expected [address]:port"),
+            ("sockets = [{ listen = \"unix:/a\", mode = \"999\" }]", "bad mode"),
+            ("sockets = [{ listen = \"unix:/a\", name = \"a:b\" }]", "bad name"),
+            ("sockets = [{ listen = \"unix:/a\", ipv6_only = true }]", "only applies to tcp6"),
+            ("sockets = [{ listen = \"unix:/a\" }, { listen = \"unix:/a\" }]", "twice"),
+            ("sockets = [{ mode = \"0600\" }]", "needs listen"),
+            ("sockets = [{ listen = \"unix:/a\", color = \"red\" }]", "unknown or mistyped"),
+            ("sockets = \"unix:/a\"", "array of tables"),
+            ("socket_accept = true", "not supported"),
+        ] {
+            let e = one_unit(format!("[a]\nexec = [\"/bin/a\"]\n{src}\n").as_bytes()).unwrap_err();
+            assert!(e.contains(err), "{src}: {e}");
+        }
+        let many: String = (0..14).map(|i| format!("{{ listen = \"unix:/s{i}\" }},")).collect();
+        assert!(one_unit(format!("[a]\nexec = [\"/bin/a\"]\nsockets = [{many}]\n").as_bytes()).unwrap_err().contains("at most 13"));
+        assert_eq!(parse_ipv6("2001:db8::8:800:200c:417a"), Some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 8, 8, 0, 0x20, 0x0c, 0x41, 0x7a]));
+        assert_eq!(parse_ipv6("::"), Some([0; 16]));
+        assert!(parse_ipv6("1:2:3:4:5:6:7").is_none() && parse_ipv6("::g").is_none() && parse_ipv6("1::2::3").is_none());
+    }
+
+    #[test]
+    fn targets_and_wants() {
+        let u = one_unit(b"[multi-user.target]\ntype = \"target\"\nneeds = [\"a\"]\nwants = [\"b\", \"c\"]\nafter = [\"d\"]\n").unwrap();
+        assert_eq!(u.kind, Kind::Target);
+        assert_eq!(u.wants(), ["b", "c"]);
+        assert!(!u.logs_output() && !u.cgroups.enabled);
+        // A target is not a process.
+        for bad in ["exec = [\"/bin/x\"]", "builtin = \"hostname\"", "tty = \"tty1\"", "cron = \"* * * * *\"", "exec_stop = [\"/bin/x\"]"] {
+            let e = one_unit(format!("[t]\ntype = \"target\"\n{bad}\n").as_bytes()).unwrap_err();
+            assert!(e.contains("a target has no process") || e.contains("scheduled units"), "{bad}: {e}");
+        }
+        // Services can want things and be wanted by targets.
+        let s = one_unit(b"[svc]\nexec = [\"/bin/s\"]\nwants = \"x\"\nwanted_by = [\"multi-user.target\"]\n").unwrap();
+        assert_eq!((s.wants(), s.wanted_by()), (&["x".to_string()][..], &["multi-user.target".to_string()][..]));
+        assert!(one_unit(b"[plain]\nexec = [\"/bin/s\"]\n").unwrap().extra.is_none(), "ordinary units pay nothing");
+        assert!(one_unit(b"[t]\ntype = \"nonsense\"\n").unwrap_err().contains("daemon, oneshot or target"));
+        let g = GlobalCfg::from_table(parse(b"[graninit]\ndefault_target = \"multi-user.target\"\n").unwrap(), "c").unwrap();
+        assert_eq!(g.default_target.as_deref(), Some("multi-user.target"));
+        assert!(GlobalCfg::from_table(parse(b"[graninit]\ndefault_target = \"bad name\"\n").unwrap(), "c").is_err());
     }
 
     #[test]

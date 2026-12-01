@@ -287,7 +287,7 @@ pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>
     let mut is_broken = alloc::vec![false; n];
     for (i, u) in units.iter().enumerate() {
         let mut d: Vec<u32> = Vec::new();
-        for name in u.needs.iter().chain(u.after.iter()).chain(u.unknown_before.iter()) {
+        for name in u.needs.iter().chain(u.binds_to().iter()).chain(u.after.iter()).chain(u.unknown_before.iter()) {
             match name_idx.get(name, |k| units[k].name.as_str()) {
                 Some(j) => {
                     if j != i && !d.contains(&(j as u32)) {
@@ -300,7 +300,28 @@ pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>
                 }
             }
         }
+        // A target is reached after what it wants has settled; a wanted unit
+        // that does not exist is no error.
+        if u.kind == crate::config::Kind::Target {
+            for name in u.wants() {
+                if let Some(j) = name_idx.get(name, |k| units[k].name.as_str()) {
+                    if j != i && !d.contains(&(j as u32)) {
+                        d.push(j as u32);
+                    }
+                }
+            }
+        }
         deps.push(d);
+    }
+    // `wanted_by` adds to the wants of the target it names.
+    for (i, u) in units.iter().enumerate() {
+        for target in u.wanted_by() {
+            if let Some(t) = name_idx.get(target, |k| units[k].name.as_str()) {
+                if units[t].kind == crate::config::Kind::Target && t != i && !deps[t].contains(&(i as u32)) {
+                    deps[t].push(i as u32);
+                }
+            }
+        }
     }
 
     let mut indeg: Vec<u32> = deps.iter().map(|d| d.len() as u32).collect();
@@ -438,11 +459,36 @@ pub fn kind_char(kind: Kind) -> char {
     match kind {
         Kind::Daemon => 'd',
         Kind::Oneshot => 'o',
+        Kind::Target => 't',
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn targets_are_ordered_after_what_they_want() {
+        let mk = |name: &str, extra: &str| {
+            let t = config::parse(format!("[{name}]\n{extra}\n").as_bytes()).unwrap();
+            let Some((_, config::Value::Table(t))) = t.entries.into_iter().next() else { panic!() };
+            UnitCfg::from_table(name, t, "t").unwrap()
+        };
+        let units = vec![
+            mk("goal.target", "type = \"target\"\nwants = [\"a\", \"missing\"]"),
+            mk("a", "exec = [\"/bin/a\"]\nafter = [\"b\"]"),
+            mk("b", "exec = [\"/bin/b\"]"),
+            mk("c", "exec = [\"/bin/c\"]\nwanted_by = [\"goal.target\"]"),
+            mk("loner", "exec = [\"/bin/l\"]\nwants = [\"goal.target\"]"),
+        ];
+        let mut errors = Vec::new();
+        let (order, cyclic) = order(&units, &mut errors);
+        assert!(errors.is_empty() && cyclic.is_empty(), "a wanted unit that does not exist is no error: {errors:?} {cyclic:?}");
+        let pos = |n: &str| order.iter().position(|&i| units[i as usize].name == n).unwrap();
+        assert!(pos("b") < pos("a") && pos("a") < pos("goal.target") && pos("c") < pos("goal.target"), "{order:?}");
+        // A plain unit's wants are no ordering at all.
+        assert_eq!(order.len(), 5);
+    }
+
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("graninit-loader-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

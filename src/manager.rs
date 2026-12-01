@@ -17,10 +17,138 @@ use crate::loader::{self, LoadOpts, NameIndex};
 use crate::shutdown::Shutdown;
 use crate::sys::{self, EpollEvent, RawFd};
 use crate::time;
-use crate::unit::{Last, PidMap, State, Timer, Unit};
+use crate::unit::{Hook, Hooks, Last, PidMap, State, Timer, Unit};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Set in a `PidMap` value when the process is a unit's helper command
+/// (`exec_pre`, `exec_post`, `exec_reload`), not the unit's own.
+pub const HOOK_BIT: u32 = 1 << 31;
+
+/// What the machine runs in, for `condition_virtualization`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Virt {
+    /// Not looked at: no unit has the condition.
+    Unknown,
+    Hardware,
+    Vm,
+    Container,
+}
+
+/// Binds and (for stream sockets) listens, as `spec` says. The descriptors are
+/// blocking and close-on-exec: PID 1 only waits for them to become readable,
+/// and the child gets its copies through `dup3`, which clears the flag.
+/// Allocation-free apart from `mkdirs_nofollow`'s stack buffers; boot/reload only.
+fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
+    use crate::config::{SockAddr, SockKind};
+    let stream_like = matches!(spec.kind, SockKind::UnixStream | SockKind::UnixSeq | SockKind::Tcp);
+    let fd = match (spec.kind, &spec.addr) {
+        (SockKind::Fifo, SockAddr::Path(p)) => return open_fifo(p.as_bytes(), spec.mode),
+        (SockKind::UnixStream | SockKind::UnixDgram | SockKind::UnixSeq, SockAddr::Path(p)) => {
+            let ty = match spec.kind {
+                SockKind::UnixStream => sys::SOCK_STREAM,
+                SockKind::UnixDgram => sys::SOCK_DGRAM,
+                _ => sys::SOCK_SEQPACKET,
+            };
+            prepare_path(p.as_bytes(), |st| st.mode & 0o170000 == 0o140000)?;
+            let fd = sys::socket_raw(sys::AF_UNIX, ty)?;
+            // Created with exactly its mode: nobody connects through a wider one meanwhile.
+            let old = sys::umask(0o777 & !spec.mode);
+            let r = sys::SockAddrUn::new(p.as_bytes()).and_then(|sa| sys::bind(fd, &sa));
+            sys::umask(old);
+            if let Err(e) = r {
+                sys::close_quiet(fd);
+                return Err(e);
+            }
+            fd
+        }
+        (SockKind::Tcp | SockKind::Udp, addr) => {
+            let ty = if spec.kind == SockKind::Tcp { sys::SOCK_STREAM } else { sys::SOCK_DGRAM };
+            let family = if matches!(addr, SockAddr::V6(..)) { sys::AF_INET6 } else { sys::AF_INET };
+            let fd = sys::socket_raw(family, ty)?;
+            let _ = sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1);
+            let r = match addr {
+                SockAddr::V4(a, port) => sys::bind_in(fd, *a, *port),
+                SockAddr::V6(a, port) => {
+                    let _ = sys::setsockopt_int(fd, sys::SOL_IPV6, sys::IPV6_V6ONLY, spec.ipv6_only as i32);
+                    sys::bind_in6(fd, *a, *port)
+                }
+                SockAddr::Path(_) => Err(sys::Errno::INVAL),
+            };
+            if let Err(e) = r {
+                sys::close_quiet(fd);
+                return Err(e);
+            }
+            fd
+        }
+        _ => return Err(sys::Errno::INVAL),
+    };
+    if stream_like {
+        if let Err(e) = sys::listen(fd, 128) {
+            sys::close_quiet(fd);
+            return Err(e);
+        }
+    }
+    Ok(fd)
+}
+
+/// Makes the directory of `path` and clears a stale entry of the kind
+/// `stale` accepts; anything else in the way is an error.
+fn prepare_path(path: &[u8], stale: impl Fn(&sys::Stat) -> bool) -> sys::Res<()> {
+    if let Some(slash) = path.iter().rposition(|&b| b == b'/') {
+        if slash > 0 {
+            sys::mkdirs_nofollow(&path[..slash], 0o755, None)?;
+        }
+    }
+    match sys::lstat(path) {
+        Ok(st) if stale(&st) => sys::unlink(path),
+        Ok(_) => Err(sys::Errno::EXIST),
+        Err(sys::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_fifo(path: &[u8], mode: u32) -> sys::Res<RawFd> {
+    if let Some(slash) = path.iter().rposition(|&b| b == b'/') {
+        if slash > 0 {
+            sys::mkdirs_nofollow(&path[..slash], 0o755, None)?;
+        }
+    }
+    match sys::lstat(path) {
+        Ok(st) if st.mode & 0o170000 == sys::S_IFIFO => {}
+        Ok(_) => return Err(sys::Errno::EXIST),
+        Err(sys::Errno::NOENT) => {
+            let old = sys::umask(0);
+            let r = sys::mkfifoat(sys::AT_FDCWD, path, mode);
+            sys::umask(old);
+            r?;
+        }
+        Err(e) => return Err(e),
+    }
+    // Read-write: never blocks on open, and the FIFO never reports end-of-file.
+    let fd = sys::open(path, sys::o::RDWR | sys::o::NOFOLLOW | sys::o::CLOEXEC, 0)?;
+    let _ = sys::chmod(fd, mode);
+    Ok(fd)
+}
+
+/// Looks at the machine once. Allocates (reads files): boot or reload only.
+#[cold]
+#[inline(never)]
+fn detect_virt() -> Virt {
+    let has = |path: &str, needle: &str| sys::read_file(path.as_bytes(), 1 << 16).map_or(false, |t| core::str::from_utf8(&t).map_or(false, |s| s.contains(needle)));
+    if sys::exists(b"/.dockerenv") || sys::exists(b"/run/.containerenv") || has("/proc/1/environ", "container=") || !crate::shutdown::in_root_pid_ns() {
+        return Virt::Container;
+    }
+    if sys::exists(b"/sys/hypervisor/type") || has("/proc/cpuinfo", " hypervisor") {
+        return Virt::Vm;
+    }
+    let product = sys::read_file(b"/sys/class/dmi/id/product_name", 256).ok().and_then(|v| String::from_utf8(v).ok()).unwrap_or_default();
+    if ["KVM", "QEMU", "VirtualBox", "VMware", "Virtual Machine", "Bochs", "HVM domU", "Google Compute Engine", "Amazon EC2"].iter().any(|n| product.contains(n)) {
+        return Virt::Vm;
+    }
+    Virt::Hardware
+}
 
 pub const FD_FREE: u8 = 0;
 pub const FD_SIGNAL: u8 = 1;
@@ -28,6 +156,8 @@ pub const FD_LISTENER: u8 = 2;
 pub const FD_CONN: u8 = 3;
 pub const FD_OUTPUT: u8 = 4;
 pub const FD_NOTIFY: u8 = 5;
+/// A socket PID 1 holds for a unit that is not running (`State::Listening`).
+pub const FD_SOCKET_ACT: u8 = 6;
 
 /// Upper bound on descriptors PID 1 keeps open: two per logged or notifying
 /// service, plus the control socket's connections.
@@ -71,7 +201,7 @@ pub struct Stats {
     pub log_write_errors: u64,
     /// Events delivered per descriptor kind (signal, listener, connection,
     /// output, notify): a runaway entry means a spinning event loop.
-    pub events: [u64; 6],
+    pub events: [u64; 7],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,6 +234,10 @@ const ARENA_TOTAL: usize = ARENA_REPLY_OFF + ARENA_REPLY_LEN; // 516 KiB
 
 pub struct Manager {
     pub(crate) cfg: GlobalCfg,
+    /// Detected when a unit has `condition_virtualization`.
+    pub(crate) virt: Virt,
+    /// Depth of `binds_to` propagation (a cycle must not recurse for ever).
+    pub(crate) bind_depth: u8,
     pub units: Vec<Unit>,
     /// Start order: dependencies before dependents.
     pub(crate) order: Vec<u32>,
@@ -157,7 +291,104 @@ pub struct Manager {
     pub(crate) selflog_written: u64,
 }
 
-struct BootPool {
+/// Resolves the dependency names of every unit to indices and builds the
+/// reverse edges (`dependents`). Returns the number of edges.
+///
+/// A target is ordered after what it wants (so it is up once those have
+/// settled); any other unit's `wants` only pull units in. A `wants` or
+/// `wanted_by` naming a unit that does not exist is ignored.
+pub(crate) fn link_units(units: &mut [Unit]) -> usize {
+    let any = units.iter().any(|u| {
+        !u.cfg.needs.is_empty() || !u.cfg.after.is_empty() || !u.cfg.wants().is_empty() || !u.cfg.wanted_by().is_empty() || !u.cfg.binds_to().is_empty() || !u.cfg.conflicts().is_empty()
+    });
+    if !any {
+        return 0;
+    }
+    let n = units.len();
+    let name_idx = NameIndex::build(n, |i| units[i].cfg.name.as_str());
+    let find = |units: &[Unit], name: &str| name_idx.get(name, |k| units[k].cfg.name.as_str()).map(|d| d as u32);
+    let mut needs: Vec<Vec<u32>> = Vec::with_capacity(n);
+    let mut after: Vec<Vec<u32>> = Vec::with_capacity(n);
+    let mut wants: Vec<Vec<u32>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let resolve = |names: &[String]| -> Vec<u32> { names.iter().filter_map(|nm| find(units, nm)).collect() };
+        let mut nd = resolve(&units[i].cfg.needs);
+        // `binds_to` needs as well, and the other end remembers who is bound to it.
+        for b in resolve(units[i].cfg.binds_to()) {
+            if !nd.contains(&b) {
+                nd.push(b);
+            }
+        }
+        needs.push(nd);
+        after.push(resolve(&units[i].cfg.after));
+        wants.push(resolve(units[i].cfg.wants()));
+    }
+    for i in 0..n {
+        for name in units[i].cfg.wanted_by() {
+            if let Some(t) = find(units, name) {
+                if t as usize != i && !wants[t as usize].contains(&(i as u32)) {
+                    wants[t as usize].push(i as u32);
+                }
+            }
+        }
+    }
+    let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut bound_by: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut conflicts: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for name in units[i].cfg.binds_to() {
+            if let Some(t) = find(units, name) {
+                if t as usize != i && !bound_by[t as usize].contains(&(i as u32)) {
+                    bound_by[t as usize].push(i as u32);
+                }
+            }
+        }
+        // Conflicts go both ways; the other side is woken when this one stops.
+        for name in units[i].cfg.conflicts() {
+            if let Some(t) = find(units, name) {
+                if t as usize != i {
+                    if !conflicts[i].contains(&t) {
+                        conflicts[i].push(t);
+                    }
+                    if !conflicts[t as usize].contains(&(i as u32)) {
+                        conflicts[t as usize].push(i as u32);
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for &c in &conflicts[i] {
+            if !dependents[c as usize].contains(&(i as u32)) {
+                dependents[c as usize].push(i as u32);
+            }
+        }
+        if units[i].cfg.kind == Kind::Target {
+            for &w in &wants[i] {
+                if w as usize != i && !after[i].contains(&w) {
+                    after[i].push(w);
+                }
+            }
+        }
+        for &d in needs[i].iter().chain(after[i].iter()) {
+            if !dependents[d as usize].contains(&(i as u32)) {
+                dependents[d as usize].push(i as u32);
+            }
+        }
+    }
+    let edges = dependents.iter().map(Vec::len).sum();
+    for (i, unit) in units.iter_mut().enumerate() {
+        unit.needs = core::mem::take(&mut needs[i]);
+        unit.after = core::mem::take(&mut after[i]);
+        unit.wants = core::mem::take(&mut wants[i]);
+        unit.bound_by = core::mem::take(&mut bound_by[i]);
+        unit.conflicts = core::mem::take(&mut conflicts[i]);
+        unit.dependents = core::mem::take(&mut dependents[i]);
+    }
+    edges
+}
+
+pub(crate) struct BootPool {
     pool: SpawnPool,
     fails: Vec<(u32, i32, SpawnError)>,
 }
@@ -213,6 +444,8 @@ impl Manager {
             stats: Stats::default(),
             rescue: false,
             owner: sys::geteuid(),
+            virt: Virt::Unknown,
+            bind_depth: 0,
             silent: false,
             cli: crate::boot::Cmdline::default(),
             log_flushed: 0,
@@ -452,40 +685,7 @@ impl Manager {
         }
         self.partial_slab = MmapBuf::new(logged_slots as usize * PARTIAL_CAP).unwrap_or_else(|_| MmapBuf::empty());
 
-        // Dependency indices and reverse edges in O(N + E) via NameIndex.
-        let any_edges = units.iter().any(|u| !u.cfg.needs.is_empty() || !u.cfg.after.is_empty());
-        let mut edges = 0usize;
-        if any_edges {
-            let name_idx = NameIndex::build(units.len(), |i| units[i].cfg.name.as_str());
-            let mut links: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(units.len());
-            let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); units.len()];
-            for i in 0..units.len() {
-                let needs: Vec<u32> = units[i]
-                    .cfg
-                    .needs
-                    .iter()
-                    .filter_map(|n| name_idx.get(n, |k| units[k].cfg.name.as_str()).map(|d| d as u32))
-                    .collect();
-                let after: Vec<u32> = units[i]
-                    .cfg
-                    .after
-                    .iter()
-                    .filter_map(|n| name_idx.get(n, |k| units[k].cfg.name.as_str()).map(|d| d as u32))
-                    .collect();
-                for &d in needs.iter().chain(after.iter()) {
-                    if !dependents[d as usize].contains(&(i as u32)) {
-                        dependents[d as usize].push(i as u32);
-                    }
-                }
-                links.push((needs, after));
-            }
-            edges = dependents.iter().map(Vec::len).sum();
-            for ((unit, (needs, after)), deps) in units.iter_mut().zip(links).zip(dependents) {
-                unit.needs = needs;
-                unit.after = after;
-                unit.dependents = deps;
-            }
-        }
+        let edges = link_units(&mut units);
 
         self.pending = Vec::with_capacity(edges + units.len().max(64));
         self.pids = PidMap::with_capacity(units.len() + 16);
@@ -497,6 +697,8 @@ impl Manager {
             }
         }
         self.units = units;
+        self.prepare_sockets();
+        self.detect_virt_if_needed();
         self.order = order;
         for e in &errors {
             self.error(e.as_bytes());
@@ -513,6 +715,9 @@ impl Manager {
             u.last = Last::Masked;
             return Ok(u);
         }
+        if cfg.kind == Kind::Target {
+            return Ok(Unit::new(cfg));
+        }
         if !cfg.create_dirs().is_empty() {
             cfg.normalize_create_dirs(crate::config::run_alias_holds);
         }
@@ -521,7 +726,11 @@ impl Manager {
             u.tty_path = Some(if tty.starts_with('/') { tty.into_bytes() } else { format!("/dev/{tty}").into_bytes() });
         }
 
-        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify;
+        let has_sockets = !u.cfg.sockets().is_empty();
+        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify || has_sockets;
+        // What the helper commands get: the same, minus LISTEN_*: they are not
+        // handed the sockets, so they must not think they have them.
+        let mut hook_env: Option<Rc<EnvBlock>> = None;
         let env_block = if needs_custom_env {
             let mut env = self.cfg.env.clone();
             if !u.cfg.env_file.is_empty() {
@@ -542,7 +751,16 @@ impl Manager {
                 env.push(("NOTIFY_SOCKET".to_string(), path.clone()));
                 u.notify_path = Some(path.into_bytes());
             }
-            EnvBlock::new(&env).map_err(|e| format!("{name}: {e}"))?
+            if has_sockets {
+                hook_env = Some(EnvBlock::new(&env).map_err(|e| format!("{name}: {e}"))?);
+                // sd_listen_fds(3): LISTEN_PID is filled in by each child.
+                env.push(("LISTEN_FDS".to_string(), u.cfg.sockets().len().to_string()));
+                let names: Vec<&str> = u.cfg.sockets().iter().map(|s| s.name.as_str()).collect();
+                env.push(("LISTEN_FDNAMES".to_string(), names.join(":")));
+                EnvBlock::new_with_listen_pid(&env).map_err(|e| format!("{name}: {e}"))?
+            } else {
+                EnvBlock::new(&env).map_err(|e| format!("{name}: {e}"))?
+            }
         } else {
             Rc::clone(shared_env)
         };
@@ -586,7 +804,7 @@ impl Manager {
         }
         if let Some(mut stop) = u.cfg.exec_stop.clone() {
             resolve(&mut stop, &path_env);
-            u.setup_stop = Some(ExecSetup::with_env(&stop, env_block).map_err(|e| format!("{name}: exec_stop: {e}"))?);
+            u.setup_stop = Some(ExecSetup::with_env(&stop, Rc::clone(&env_block)).map_err(|e| format!("{name}: exec_stop: {e}"))?);
         }
         if let Some(user) = u.cfg.user.clone() {
             let ids = crate::builtins::resolve_user(&user, u.cfg.group.as_deref()).map_err(|e| format!("{name}: {e}"))?;
@@ -600,6 +818,44 @@ impl Manager {
             setup.umask = u.cfg.umask;
             setup.rlimits = u.cfg.rlimits.clone();
             setup.set_chdir(u.cfg.chdir.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        }
+        // Helper commands run as the service does: same environment, user,
+        // limits and directory.
+        if !u.cfg.exec_pre().is_empty() || !u.cfg.exec_post().is_empty() || u.cfg.exec_reload().is_some() {
+            let (user, nice, oom, umask, rlimits, chdir) = match u.setup.as_ref() {
+                Some(s) => (s.user.clone(), s.nice, s.oom_score_adj, s.umask, s.rlimits.clone(), s.chdir.clone()),
+                None => (None, None, crate::exec::DEFAULT_OOM_SCORE_ADJ, None, Vec::new(), None),
+            };
+            let mk = |argv: &Vec<String>, what: &str| -> Result<(ExecSetup, bool), String> {
+                let mut argv = argv.clone();
+                let mut ignore = false;
+                if let Some(p) = argv.first_mut() {
+                    if let Some(rest) = p.strip_prefix('-') {
+                        *p = rest.to_string();
+                        ignore = true;
+                    }
+                }
+                resolve(&mut argv, &path_env);
+                let mut s = ExecSetup::with_env(&argv, hook_env.clone().unwrap_or_else(|| Rc::clone(&env_block))).map_err(|e| format!("{name}: {what}: {e}"))?;
+                s.user = user.clone();
+                s.nice = nice;
+                s.oom_score_adj = oom;
+                s.umask = umask;
+                s.rlimits = rlimits.clone();
+                s.chdir = chdir.clone();
+                Ok((s, ignore))
+            };
+            let mut hooks = Hooks::default();
+            for argv in u.cfg.exec_pre() {
+                hooks.pre.push(mk(argv, "exec_pre")?);
+            }
+            for argv in u.cfg.exec_post() {
+                hooks.post.push(mk(argv, "exec_post")?);
+            }
+            if let Some(argv) = u.cfg.exec_reload() {
+                hooks.reload = Some(mk(argv, "exec_reload")?.0);
+            }
+            u.hooks = Some(alloc::boxed::Box::new(hooks));
         }
         if u.cfg.output == Output::Log {
             let dir = self.cfg.log_dir.trim_end_matches('/').as_bytes();
@@ -720,8 +976,30 @@ impl Manager {
                     self.units[idx as usize].want = true;
                     self.units[idx as usize].last = Last::None;
                     self.arm_schedule(idx, boot_now);
+                } else if !self.units[idx as usize].socks.is_empty() && self.units[idx as usize].cfg.on_demand() && self.units[idx as usize].state == State::Dead {
+                    // Not started until something connects.
+                    self.set_state(idx, State::Listening);
                 } else {
                     self.request_start(idx);
+                }
+            }
+        }
+        // The target asked for on the command line (`graninit.unit=`) or by
+        // `default_target`, with everything it needs and wants, on top of the
+        // units marked `boot`.
+        if !self.rescue {
+            let asked = if self.cli.unit().is_empty() || matches!(self.cli.unit(), "rescue" | "rescue.target" | "single") {
+                self.cfg.default_target.clone()
+            } else {
+                Some(self.cli.unit().to_string())
+            };
+            if let Some(name) = asked {
+                match self.units.iter().position(|u| u.cfg.name == name) {
+                    Some(i) if !self.units[i].cfg.masked => {
+                        any = true;
+                        self.request_start(i as u32);
+                    }
+                    _ => say!(self, error, "target '{name}' (graninit.unit= or default_target) is not a unit that can be started"),
                 }
             }
         }
@@ -762,6 +1040,7 @@ impl Manager {
         let was_open = matches!(unit.state, State::Waiting | State::Starting);
         let is_open = matches!(state, State::Waiting | State::Starting);
         let becoming_active = state == State::Active && unit.state != State::Active;
+        let was = unit.state;
         unit.state = state;
         if becoming_active && unit.ready_at == 0 {
             unit.ready_at = time::now_ns();
@@ -774,15 +1053,54 @@ impl Manager {
         if self.starting == 0 && self.boot_done.is_none() {
             self.boot_done = Some(time::now_ns());
         }
+        // Sockets held for a unit that is not running are watched for
+        // connections; a socket-activated unit that ends goes back to listening.
+        if !self.units[idx as usize].socks.is_empty() {
+            if state == State::Listening {
+                self.watch_socks(idx, true);
+            } else if was == State::Listening {
+                self.watch_socks(idx, false);
+            }
+            if state == State::Dead
+                && self.units[idx as usize].cfg.on_demand()
+                && self.units[idx as usize].last != Last::ConditionSkipped
+                && self.shutdown.is_none()
+            {
+                self.set_state(idx, State::Listening);
+                return;
+            }
+        }
+        // `binds_to`: what is bound to a unit goes down with it.
+        if !self.units[idx as usize].bound_by.is_empty()
+            && matches!(state, State::Dead | State::Stopping | State::Failed)
+            && matches!(was, State::Active | State::Starting | State::Waiting)
+            && self.shutdown.is_none()
+            && self.bind_depth < 8
+        {
+            self.bind_depth += 1;
+            // An explicit restart restarts what is bound to it (they wait for
+            // it to be up again, being needs); any other stop stops them.
+            let restarting = self.units[idx as usize].restart_after_stop;
+            for k in 0..self.units[idx as usize].bound_by.len() {
+                let b = self.units[idx as usize].bound_by[k];
+                if matches!(self.units[b as usize].state, State::Active | State::Starting | State::Waiting) {
+                    self.request_stop(b, restarting);
+                }
+            }
+            self.bind_depth -= 1;
+        }
     }
 
     pub(crate) fn request_start(&mut self, idx: u32) {
-        if self.units[idx as usize].cfg.masked {
+        let u = &self.units[idx as usize];
+        // Masked, or its sockets could not be bound: not startable (a reload
+        // tries the sockets again).
+        if u.cfg.masked || (u.socks.is_empty() && !u.cfg.sockets().is_empty() && u.cfg.kind != Kind::Target) {
             return;
         }
         let state = self.units[idx as usize].state;
         match state {
-            State::Dead | State::Failed => {
+            State::Dead | State::Failed | State::Listening => {
                 self.units[idx as usize].want = true;
                 self.units[idx as usize].last = Last::None;
                 self.set_state(idx, State::Waiting);
@@ -812,11 +1130,22 @@ impl Manager {
                 self.request_start(d);
             }
         }
+        // `wants` are pulled in the same way, but a failed or masked one is
+        // simply left out: it never fails this unit.
+        let n_wants = self.units[idx as usize].wants.len();
+        for k in 0..n_wants {
+            let d = self.units[idx as usize].wants[k];
+            if self.units[d as usize].state == State::Dead && !self.units[d as usize].cfg.masked {
+                self.request_start(d);
+            }
+        }
     }
 
     /// Stops a unit. With `restart`, it comes back up as soon as it has exited
     /// (or immediately if nothing is running).
     pub(crate) fn request_stop(&mut self, idx: u32, restart: bool) {
+        // A helper command in progress (exec_pre, exec_post) is abandoned.
+        self.cancel_hook(idx);
         // Already stopping, waiting for the rest of its process group: the
         // kill deadline stays as it is.
         if self.units[idx as usize].stop_pgid != 0 {
@@ -835,7 +1164,7 @@ impl Manager {
         unit.restart_after_stop = false;
         unit.timer = None;
         match unit.state {
-            State::Dead | State::Failed => {
+            State::Dead | State::Failed | State::Listening => {
                 if restart {
                     self.request_start(idx);
                 }
@@ -924,6 +1253,10 @@ impl Manager {
             let d = self.units[idx as usize].needs[k];
             match self.units[d as usize].state {
                 State::Active => {}
+                // Its sockets accept connections: that is all a client needs.
+                State::Listening => {}
+                // Skipped by a condition: as good as done for what needs it.
+                State::Dead if self.units[d as usize].last == Last::ConditionSkipped => {}
                 State::Failed => {
                     self.fail(idx, Last::Dependency(d));
                     return;
@@ -937,7 +1270,47 @@ impl Manager {
                 return;
             }
         }
-        if self.units[idx as usize].cfg.builtin.is_some() && self.units[idx as usize].setup.is_none() {
+        if self.units[idx as usize].cfg.has_conditions() && !self.conditions_hold(idx) {
+            let u = &mut self.units[idx as usize];
+            u.last = Last::ConditionSkipped;
+            u.want = false;
+            self.set_state(idx, State::Dead);
+            say!(self, debug, "{}: condition not met, skipped", self.units[idx as usize].cfg.name);
+            self.wake_dependents(idx);
+            return;
+        }
+        // Units that cannot run together with this one go first.
+        if !self.units[idx as usize].conflicts.is_empty() {
+            let mut blocked = false;
+            for k in 0..self.units[idx as usize].conflicts.len() {
+                let c = self.units[idx as usize].conflicts[k];
+                if matches!(self.units[c as usize].state, State::Active | State::Starting | State::Waiting | State::Scheduled) {
+                    say!(self, info, "{}: stopping {}, which conflicts with it", self.units[idx as usize].cfg.name, self.units[c as usize].cfg.name);
+                    self.request_stop(c, false);
+                }
+                blocked |= !matches!(self.units[c as usize].state, State::Dead | State::Failed);
+            }
+            if blocked {
+                return; // woken when the other one is down
+            }
+        }
+        // `exec_pre` first; the main process follows the last one.
+        if self.units[idx as usize].cfg.kind != Kind::Target && self.units[idx as usize].hooks.as_ref().map_or(false, |h| !h.pre.is_empty()) && self.units[idx as usize].hook == Hook::None {
+            self.units[idx as usize].last = Last::None;
+            self.set_state(idx, State::Starting);
+            self.run_hook(idx, Hook::Pre(0));
+            return;
+        }
+        if self.units[idx as usize].cfg.kind == Kind::Target {
+            // Nothing to run: up as soon as what it needs is up and what it
+            // wants has settled.
+            let u = &mut self.units[idx as usize];
+            u.last = Last::None;
+            u.started_at = time::now_ns();
+            u.completed = true;
+            self.set_state(idx, State::Active);
+            self.wake_dependents(idx);
+        } else if self.units[idx as usize].cfg.builtin.is_some() && self.units[idx as usize].setup.is_none() {
             self.run_builtin(idx);
         } else {
             let u = &self.units[idx as usize];
@@ -999,6 +1372,115 @@ impl Manager {
         }
     }
 
+    /// Binds the sockets of every unit that has them and does not hold them
+    /// yet (boot and reload). A unit whose sockets cannot be bound fails.
+    pub(crate) fn prepare_sockets(&mut self) {
+        for idx in 0..self.units.len() {
+            let u = &self.units[idx];
+            if u.cfg.sockets().is_empty() || !u.socks.is_empty() || u.cfg.masked || u.last == Last::Invalid || u.cfg.kind == Kind::Target {
+                continue;
+            }
+            let specs = u.cfg.sockets().to_vec();
+            let mut fds: Vec<RawFd> = Vec::with_capacity(specs.len());
+            let mut failed = None;
+            for spec in &specs {
+                match bind_socket(spec) {
+                    Ok(fd) => fds.push(fd),
+                    Err(e) => {
+                        failed = Some((spec.clone(), e));
+                        break;
+                    }
+                }
+            }
+            match failed {
+                None => {
+                    self.units[idx].socks = fds;
+                    // A retry after a reload that fixed what was in the way.
+                    if matches!(self.units[idx].last, Last::Socket(_)) {
+                        self.units[idx].state = State::Dead;
+                        self.units[idx].last = Last::None;
+                    }
+                }
+                Some((spec, e)) => {
+                    for fd in fds {
+                        sys::close_quiet(fd);
+                    }
+                    let what = match &spec.addr {
+                        crate::config::SockAddr::Path(p) => p.clone(),
+                        crate::config::SockAddr::V4(a, port) => format!("{}.{}.{}.{}:{port}", a[0], a[1], a[2], a[3]),
+                        crate::config::SockAddr::V6(_, port) => format!("[IPv6]:{port}"),
+                    };
+                    let name = self.units[idx].cfg.name.clone();
+                    self.error(format!("{name}: cannot listen on {what}: {e}").as_bytes());
+                    self.units[idx].state = State::Failed;
+                    self.units[idx].last = Last::Socket(e);
+                    // Never started at boot, even in rescue mode.
+                    self.units[idx].cfg.boot = false;
+                    self.units[idx].cfg.rescue = false;
+                }
+            }
+        }
+    }
+
+    /// Starts or stops waiting for connections on the unit's sockets.
+    pub(crate) fn watch_socks(&mut self, idx: u32, on: bool) {
+        for k in 0..self.units[idx as usize].socks.len() {
+            let fd = self.units[idx as usize].socks[k];
+            if fd < 0 || (fd as usize) >= MAX_FDS {
+                continue;
+            }
+            if on {
+                let _ = sys::epoll_ctl(self.epfd, sys::EPOLL_CTL_ADD, fd, EpollEvent { events: sys::EPOLIN, data: fd as u64 });
+                self.set_fd_slot(fd as usize, FdKind { kind: FD_SOCKET_ACT, unit: idx });
+            } else {
+                let _ = sys::epoll_ctl(self.epfd, sys::EPOLL_CTL_DEL, fd, EpollEvent { events: 0, data: 0 });
+                self.set_fd_slot(fd as usize, FdKind { kind: FD_FREE, unit: 0 });
+            }
+        }
+    }
+
+    /// Closes the sockets PID 1 holds for a unit.
+    pub(crate) fn close_socks(&mut self, idx: u32) {
+        self.watch_socks(idx, false);
+        for fd in core::mem::take(&mut self.units[idx as usize].socks) {
+            sys::close_quiet(fd);
+        }
+    }
+
+    /// `condition_path_exists` and `condition_virtualization`, without
+    /// allocating (the paths are checked through stack buffers).
+    fn conditions_hold(&self, idx: u32) -> bool {
+        let cfg = &self.units[idx as usize].cfg;
+        for p in cfg.condition_path_exists() {
+            let (negate, path) = match p.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, p.as_str()),
+            };
+            if sys::stat(path.as_bytes()).is_ok() == negate {
+                return false;
+            }
+        }
+        match cfg.condition_virtualization() {
+            None => true,
+            Some(want) => {
+                let v = self.virt;
+                match want {
+                    crate::config::VirtCond::Any => matches!(v, Virt::Vm | Virt::Container),
+                    crate::config::VirtCond::No => v == Virt::Hardware,
+                    crate::config::VirtCond::Vm => v == Virt::Vm,
+                    crate::config::VirtCond::Container => v == Virt::Container,
+                }
+            }
+        }
+    }
+
+    /// Looks at the machine if a unit asks about it (boot and reload only).
+    fn detect_virt_if_needed(&mut self) {
+        if self.virt == Virt::Unknown && self.units.iter().any(|u| u.cfg.condition_virtualization().is_some()) {
+            self.virt = detect_virt();
+        }
+    }
+
     /// Logs it if the unit's last child could not set its `oom_score_adj`.
     /// The service keeps running: with the value it inherited.
     pub(crate) fn check_oom_error(&mut self, idx: u32) {
@@ -1050,14 +1532,14 @@ impl Manager {
     /// clone itself then only has to dup descriptors and exec.
     /// `pool`: the boot pool, if it is still running; `use_pool`: whether
     /// this unit may start in it (otherwise it is spawned synchronously).
-    fn spawn_unit(&mut self, idx: u32, pool: Option<&mut BootPool>, use_pool: bool) {
+    pub(crate) fn spawn_unit(&mut self, idx: u32, pool: Option<&mut BootPool>, use_pool: bool) {
         let now = time::now_ns();
         let pooled = pool.is_some() && use_pool;
         // A previous incarnation may have left its output pipe behind (a
         // grandchild still holding the write end); it must not accumulate.
         self.close_output(idx);
         self.close_notify(idx);
-        let mut fds: [(RawFd, RawFd); 5] = [(0, 0); 5];
+        let mut fds: [(RawFd, RawFd); crate::exec::MAX_SPAWN_FDS] = [(0, 0); crate::exec::MAX_SPAWN_FDS];
         let mut nfds = 0;
         let mut close_after: [RawFd; 3] = [0; 3];
         let mut nclose = 0;
@@ -1118,10 +1600,28 @@ impl Manager {
             }
         }
 
+        // Sockets PID 1 holds go to fd 3 and up (sd_listen_fds(3)).
+        let has_socks = !self.units[idx as usize].socks.is_empty();
+        for k in 0..self.units[idx as usize].socks.len().min(crate::config::MAX_SOCKETS) {
+            fds[nfds] = (self.units[idx as usize].socks[k], 3 + k as RawFd);
+            nfds += 1;
+        }
+
         // Readiness: a pipe as fd 3 in the service (a pipe, not a socket, so
         // that the service closing it shows up as end-of-file), plus a bound
         // socket for sd_notify-style clients.
-        if failure.is_none() && self.units[idx as usize].cfg.ready == Ready::Notify {
+        if failure.is_none() && has_socks && self.units[idx as usize].cfg.ready == Ready::Notify {
+            // Fd 3 is the first socket: NOTIFY_SOCKET is the only channel.
+            if let Some(path) = self.units[idx as usize].notify_path.as_deref() {
+                let _ = sys::unlink(path);
+                if let Ok(bound) = sys::socket(sys::SOCK_DGRAM) {
+                    let bound_ok = sys::SockAddrUn::new(path).and_then(|sa| sys::bind(bound, &sa)).is_ok() && self.fd_register(bound, FD_NOTIFY, idx, sys::EPOLIN).is_ok();
+                    if bound_ok {
+                        notify_bound = Some(bound);
+                    }
+                }
+            }
+        } else if failure.is_none() && self.units[idx as usize].cfg.ready == Ready::Notify {
             // PID 1 drains the read end until EAGAIN, so it does not block; the
             // service's end keeps ordinary blocking semantics.
             match sys::pipe_for_output() {
@@ -1219,7 +1719,11 @@ impl Manager {
                 // PID 1 reads the service's output from this end and must
                 // close it at end-of-file (see `drain_output`).
                 self.units[idx as usize].out_fd = pipe_read;
-                self.units[idx as usize].notify = notify_pair.map(|pair| crate::unit::Notify { pair, bound: notify_bound.unwrap_or(-1) });
+                self.units[idx as usize].notify = if notify_pair.is_some() || notify_bound.is_some() {
+                    Some(crate::unit::Notify { pair: notify_pair.unwrap_or(-1), bound: notify_bound.unwrap_or(-1) })
+                } else {
+                    None
+                };
                 let (kind, ready, ready_timeout) = {
                     let u = &self.units[idx as usize];
                     (u.cfg.kind, u.cfg.ready, u.cfg.ready_timeout_ms)
@@ -1233,8 +1737,7 @@ impl Manager {
                     if self.units[idx as usize].ready_at == 0 {
                         self.units[idx as usize].ready_at = now;
                     }
-                    self.set_state(idx, State::Active);
-                    self.wake_dependents(idx);
+                    self.become_ready(idx);
                 }
             }
             None => {
@@ -1403,11 +1906,27 @@ impl Manager {
                     let base = old_slot * PARTIAL_CAP;
                     preserved_partials.push((pos, old_slab[base..base + old_len].to_vec()));
                 }
+                // The sockets stay (clients may be queued on them) unless the
+                // unit now asks for others.
+                if !old.socks.is_empty() {
+                    if old.cfg.sockets() == dst.cfg.sockets() {
+                        dst.socks = core::mem::take(&mut old.socks);
+                    } else {
+                        for fd in core::mem::take(&mut old.socks) {
+                            self.fd_close(fd);
+                        }
+                        if old.state == State::Listening {
+                            old.state = State::Dead;
+                        }
+                    }
+                }
                 // Preserve live runtime state and open descriptors.
                 if (dst.last != Last::Invalid && dst.last != Last::Masked) || old.pid != 0 {
                     dst.state = old.state;
                     dst.want = old.want;
                     dst.pid = old.pid;
+                    dst.hook = old.hook;
+                    dst.hook_pid = old.hook_pid;
                     dst.started_at = old.started_at;
                     dst.ready_at = old.ready_at;
                     dst.restarts = old.restarts;
@@ -1459,6 +1978,9 @@ impl Manager {
                 if let Some(log) = old.log.take() {
                     sys::close_quiet(log.fd);
                 }
+                for fd in core::mem::take(&mut old.socks) {
+                    self.fd_close(fd);
+                }
                 removed += 1;
             }
         }
@@ -1488,25 +2010,7 @@ impl Manager {
         self.partial_slab = new_slab;
 
         // Rebuild dependency links and reverse edges.
-        let mut links: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(new_units.len());
-        let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); new_units.len()];
-        for i in 0..new_units.len() {
-            let find = |n: &str| new_units.iter().position(|u| u.cfg.name == n).map(|d| d as u32);
-            let needs: Vec<u32> = new_units[i].cfg.needs.iter().filter_map(|n| find(n)).collect();
-            let after: Vec<u32> = new_units[i].cfg.after.iter().filter_map(|n| find(n)).collect();
-            for &d in needs.iter().chain(after.iter()) {
-                if !dependents[d as usize].contains(&(i as u32)) {
-                    dependents[d as usize].push(i as u32);
-                }
-            }
-            links.push((needs, after));
-        }
-        let edges: usize = dependents.iter().map(Vec::len).sum();
-        for ((unit, (needs, after)), deps) in new_units.iter_mut().zip(links).zip(dependents) {
-            unit.needs = needs;
-            unit.after = after;
-            unit.dependents = deps;
-        }
+        let edges = link_units(&mut new_units);
 
         // Rebuild pid map, fd->unit index table, and live/starting counts.
         self.pids = PidMap::with_capacity(new_units.len() + 16);
@@ -1517,6 +2021,10 @@ impl Manager {
             let idx = i as u32;
             if u.pid > 0 {
                 self.pids.insert(u.pid, idx);
+                self.live += 1;
+            }
+            if u.hook_pid > 0 {
+                self.pids.insert(u.hook_pid, idx | HOOK_BIT);
                 self.live += 1;
             }
             if matches!(u.state, State::Waiting | State::Starting) {
@@ -1551,6 +2059,13 @@ impl Manager {
             }
         }
         self.units = new_units;
+        self.prepare_sockets();
+        for idx in 0..self.units.len() as u32 {
+            if self.units[idx as usize].state == State::Listening {
+                self.watch_socks(idx, true);
+            }
+        }
+        self.detect_virt_if_needed();
         self.order = order;
         self.prepare_cgroups();
         for e in &errors {
@@ -1558,5 +2073,76 @@ impl Manager {
         }
         say!(self, info, "reloaded config: {} units (+{added} ~{updated} -{removed})", self.units.len());
         (added, updated, removed, errors)
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use crate::config::{SockAddr, SockKind, SocketSpec};
+
+    fn spec(kind: SockKind, addr: SockAddr, mode: u32) -> SocketSpec {
+        SocketSpec { kind, addr, mode, name: "t".into(), ipv6_only: false }
+    }
+
+    fn dir(name: &str) -> String {
+        let d = std::env::temp_dir().join(format!("graninit-bind-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn unix_sockets_and_fifos_are_bound_with_their_mode() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let d = dir("unix");
+        for (kind, mode, name) in [(SockKind::UnixStream, 0o600, "s"), (SockKind::UnixSeq, 0o660, "q"), (SockKind::UnixDgram, 0o666, "d")] {
+            let path = format!("{d}/sub/{name}.sock");
+            let fd = bind_socket(&spec(kind, SockAddr::Path(path.clone()), mode)).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            assert!(meta.file_type().is_socket());
+            assert_eq!(meta.permissions().mode() & 0o777, mode, "{name}");
+            // Not inherited by what PID 1 execs.
+            assert_ne!(sys::fcntl(fd, sys::F_GETFD).unwrap() & sys::FD_CLOEXEC as usize, 0);
+            sys::close_quiet(fd);
+            // A stale socket file from a previous run is replaced.
+            let again = bind_socket(&spec(kind, SockAddr::Path(path), mode)).unwrap();
+            sys::close_quiet(again);
+        }
+        // Something else in the way is never removed.
+        std::fs::write(format!("{d}/file"), "x").unwrap();
+        assert_eq!(bind_socket(&spec(SockKind::UnixStream, SockAddr::Path(format!("{d}/file")), 0o600)).unwrap_err(), sys::Errno::EXIST);
+        assert!(std::path::Path::new(&format!("{d}/file")).exists());
+        // FIFOs: created once, reused after.
+        let fifo = format!("{d}/fifo");
+        let a = bind_socket(&spec(SockKind::Fifo, SockAddr::Path(fifo.clone()), 0o620)).unwrap();
+        assert!(std::fs::metadata(&fifo).unwrap().file_type().is_fifo());
+        assert_eq!(std::fs::metadata(&fifo).unwrap().permissions().mode() & 0o777, 0o620);
+        let b = bind_socket(&spec(SockKind::Fifo, SockAddr::Path(fifo), 0o620)).unwrap();
+        sys::close_quiet(a);
+        sys::close_quiet(b);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ip_sockets_listen() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let fd = bind_socket(&spec(SockKind::Tcp, SockAddr::V4([127, 0, 0, 1], port), 0)).unwrap();
+        // Connecting works with nobody accepting: the kernel queues it.
+        std::net::TcpStream::connect(("127.0.0.1", port)).expect("PID 1's listening socket takes the connection");
+        sys::close_quiet(fd);
+        let fd = bind_socket(&spec(SockKind::Udp, SockAddr::V4([127, 0, 0, 1], port), 0)).unwrap();
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"x", ("127.0.0.1", port)).unwrap();
+        sys::close_quiet(fd);
+        // IPv6 only where the machine has it.
+        match bind_socket(&spec(SockKind::Tcp, SockAddr::V6(crate::config::parse_ipv6("::1").unwrap(), port), 0)) {
+            Ok(fd) => sys::close_quiet(fd),
+            Err(e) => assert!(matches!(e, sys::Errno(97) | sys::Errno(99)), "unexpected {e}"),
+        }
+        // In use: reported.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tport = taken.local_addr().unwrap().port();
+        assert!(bind_socket(&spec(SockKind::Tcp, SockAddr::V4([127, 0, 0, 1], tport), 0)).is_err());
     }
 }

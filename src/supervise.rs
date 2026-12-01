@@ -14,12 +14,14 @@ use crate::manager::{
     FD_FREE,
     FD_LISTENER,
     FD_NOTIFY,
+    FD_SOCKET_ACT,
     FD_OUTPUT,
     FD_SIGNAL,
 };
 use crate::sys::{self, RawFd};
 use crate::time;
-use crate::unit::{Last, LogSink, State, Timer};
+use crate::exec::SpawnError;
+use crate::unit::{Hook, Last, LogSink, State, Timer};
 
 /// Most work one readable descriptor gets per event-loop tick (see
 /// `drain_output`): 4 x 64 KiB of service output, 16 notify datagrams.
@@ -64,7 +66,7 @@ impl Manager {
                 if kind.kind == FD_FREE {
                     continue; // closed since this batch was fetched
                 }
-                self.stats.events[(kind.kind as usize).min(5)] += 1;
+                self.stats.events[(kind.kind as usize).min(6)] += 1;
                 self.handle_event(fd, kind, bits);
             }
             let mut now = time::now_ns();
@@ -93,6 +95,7 @@ impl Manager {
             FD_CONN => self.ctl_readable(fd),
             FD_OUTPUT => self.drain_output(kind.unit, fd, OUTPUT_READS_PER_TICK),
             FD_NOTIFY => self.drain_notify(kind.unit, fd),
+            FD_SOCKET_ACT => self.on_socket_activity(kind.unit),
             _ => {}
         }
     }
@@ -142,6 +145,7 @@ impl Manager {
                         continue;
                     }
                     match self.pids.remove(pid) {
+                        Some(v) if v & crate::manager::HOOK_BIT != 0 => self.on_hook_exit(v & !crate::manager::HOOK_BIT, pid, status),
                         Some(idx) => self.on_exit(idx, status),
                         None => {
                             // An orphan reparented to PID 1, or a shutdown helper.
@@ -165,6 +169,8 @@ impl Manager {
         let signal = status & 0x7f;
         let exited = signal == 0;
         let code = status >> 8;
+        // An exec_post still running means nothing now.
+        self.cancel_hook(idx);
         let (old_pid, kill_timer) = {
             let u = &mut self.units[idx as usize];
             let old = (u.pid, u.timer.filter(|(t, _)| *t == Timer::Kill));
@@ -207,11 +213,20 @@ impl Manager {
                     if self.units[idx as usize].want && self.units[idx as usize].is_scheduled() {
                         self.arm_schedule(idx, now);
                     } else {
-                        self.set_state(idx, if exited && code == 0 { State::Active } else { State::Failed });
+                        if exited && code == 0 {
+                            self.become_ready(idx);
+                        } else {
+                            self.set_state(idx, State::Failed);
+                            self.wake_dependents(idx);
+                        }
                     }
-                    self.wake_dependents(idx);
+                    if self.units[idx as usize].state != State::Starting {
+                        self.wake_dependents(idx);
+                    }
                 }
                 Kind::Daemon => self.plan_restart(idx, now, exited, code),
+                // No process: nothing can exit.
+                Kind::Target => {}
             },
             _ => {}
         }
@@ -231,6 +246,8 @@ impl Manager {
         } else {
             self.units[idx as usize].want = false;
             self.set_state(idx, State::Dead);
+            // What conflicts with it may have been waiting for this.
+            self.wake_dependents(idx);
         }
     }
 
@@ -398,8 +415,7 @@ impl Manager {
                     );
                     self.units[idx as usize].last = Last::None;
                     if self.units[idx as usize].state == State::Starting {
-                        self.set_state(idx, State::Active);
-                        self.wake_dependents(idx);
+                        self.become_ready(idx);
                     }
                 }
             }
@@ -450,8 +466,7 @@ impl Manager {
         }
         if ready && waiting {
             self.units[idx as usize].timer = None;
-            self.set_state(idx, State::Active);
-            self.wake_dependents(idx);
+            self.become_ready(idx);
         }
     }
 
@@ -663,6 +678,226 @@ impl Manager {
                 rotate_files(&path[..n], keep);
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------ hooks
+
+impl Manager {
+    /// Abandons the helper command in progress: it is killed and its exit,
+    /// when it comes, means nothing.
+    pub(crate) fn cancel_hook(&mut self, idx: u32) {
+        let u = &mut self.units[idx as usize];
+        if u.hook_pid > 0 {
+            // setsid() made it a group of its own.
+            let _ = sys::kill_group(u.hook_pid, sys::SIGKILL);
+        }
+        u.hook_pid = 0;
+        u.hook = Hook::None;
+    }
+
+    fn hook_count(&self, idx: u32, kind: Hook) -> usize {
+        self.units[idx as usize].hooks.as_ref().map_or(0, |h| match kind {
+            Hook::Pre(_) => h.pre.len(),
+            Hook::Post(_) => h.post.len(),
+            Hook::Reload => h.reload.is_some() as usize,
+            Hook::None => 0,
+        })
+    }
+
+    fn hook_ignores(&self, idx: u32, hook: Hook) -> bool {
+        self.units[idx as usize].hooks.as_ref().map_or(false, |h| match hook {
+            Hook::Pre(i) => h.pre.get(i as usize).map_or(false, |x| x.1),
+            Hook::Post(i) => h.post.get(i as usize).map_or(false, |x| x.1),
+            _ => false,
+        })
+    }
+
+    /// Starts helper command `hook` of unit `idx`. A command that cannot be
+    /// started is handled like one that failed. Returns whether a process runs.
+    pub(crate) fn run_hook(&mut self, idx: u32, hook: Hook) -> bool {
+        match self.spawn_unit_hook(idx, hook) {
+            Ok(()) => true,
+            Err(e) => {
+                let mut buf = [0u8; 256];
+                let mut out = Out::new(&mut buf);
+                out.push_str(&self.units[idx as usize].cfg.name);
+                out.push_str(": cannot start ");
+                out.push_str(hook_name(hook));
+                out.push_str(": ");
+                out.push_str(e.errno.name());
+                self.error(out.as_bytes());
+                if self.hook_ignores(idx, hook) {
+                    self.hook_done(idx, hook);
+                } else {
+                    self.hook_failed(idx, hook, Last::Spawn(e));
+                }
+                false
+            }
+        }
+    }
+
+    fn spawn_unit_hook(&mut self, idx: u32, hook: Hook) -> Result<(), SpawnError> {
+        let out = match self.units[idx as usize].cfg.output {
+            Output::Console => self.console,
+            Output::Inherit => 1,
+            Output::Null => self.devnull,
+            // Raw lines: the hook writes straight into the unit's log file.
+            Output::Log => {
+                if self.ensure_log(idx) {
+                    self.units[idx as usize].log.as_ref().map_or(self.console, |l| l.fd)
+                } else {
+                    self.console
+                }
+            }
+        };
+        let fds = [(self.devnull, 0), (out, 1), (out, 2)];
+        let setup: Option<*const crate::exec::ExecSetup> = self.units[idx as usize].hooks.as_ref().and_then(|h| match hook {
+            Hook::Pre(i) => h.pre.get(i as usize).map(|x| &x.0 as *const _),
+            Hook::Post(i) => h.post.get(i as usize).map(|x| &x.0 as *const _),
+            Hook::Reload => h.reload.as_ref().map(|x| x as *const _),
+            Hook::None => None,
+        });
+        let Some(setup) = setup else {
+            return Err(SpawnError { stage: crate::exec::Stage::Internal, errno: sys::Errno::INVAL });
+        };
+        // SAFETY: the setup lives in `self.units[idx].hooks`, which nothing
+        // touches until `spawn` returns.
+        let pid = unsafe { &*setup }.spawn(&fds, None, true)?;
+        self.pids.insert(pid, idx | crate::manager::HOOK_BIT);
+        self.live += 1;
+        let u = &mut self.units[idx as usize];
+        u.hook = hook;
+        u.hook_pid = pid;
+        dbg!(self, "hook {} of {} as pid {pid}", hook_name(hook), self.units[idx as usize].cfg.name);
+        Ok(())
+    }
+
+    pub(crate) fn on_hook_exit(&mut self, idx: u32, pid: i32, status: i32) {
+        self.live = self.live.saturating_sub(1);
+        let u = &mut self.units[idx as usize];
+        // An abandoned command (stopped meanwhile, or replaced): nothing follows.
+        if u.hook_pid != pid || u.hook == Hook::None {
+            return;
+        }
+        u.hook_pid = 0;
+        let hook = u.hook;
+        u.hook = Hook::None;
+        let signal = status & 0x7f;
+        let ok = signal == 0 && (status >> 8) == 0;
+        if ok || self.hook_ignores(idx, hook) {
+            self.hook_done(idx, hook);
+        } else {
+            let last = if signal == 0 { Last::Code(status >> 8) } else { Last::Signal(signal) };
+            self.hook_failed(idx, hook, last);
+        }
+        self.flush_pending();
+    }
+
+    /// A helper command succeeded (or its failure is ignored): the next one,
+    /// or what follows the last.
+    fn hook_done(&mut self, idx: u32, hook: Hook) {
+        self.units[idx as usize].hook = Hook::None;
+        match hook {
+            Hook::Pre(i) if (i as usize) + 1 < self.hook_count(idx, hook) => {
+                self.run_hook(idx, Hook::Pre(i + 1));
+            }
+            // The last exec_pre: now the service itself.
+            Hook::Pre(_) => {
+                if self.units[idx as usize].state == State::Starting && self.units[idx as usize].want {
+                    self.spawn_unit(idx, None, false);
+                }
+            }
+            Hook::Post(i) if (i as usize) + 1 < self.hook_count(idx, hook) => {
+                self.run_hook(idx, Hook::Post(i + 1));
+            }
+            // The last exec_post: ready at last.
+            Hook::Post(_) => {
+                if self.units[idx as usize].state == State::Starting {
+                    self.set_state(idx, State::Active);
+                    self.wake_dependents(idx);
+                }
+            }
+            Hook::Reload | Hook::None => {}
+        }
+    }
+
+    fn hook_failed(&mut self, idx: u32, hook: Hook, last: Last) {
+        self.units[idx as usize].hook = Hook::None;
+        let mut buf = [0u8; 320];
+        let mut out = Out::new(&mut buf);
+        out.push_str(&self.units[idx as usize].cfg.name);
+        out.push_str(": ");
+        out.push_str(hook_name(hook));
+        out.push_str(" failed (");
+        {
+            let u = &self.units[idx as usize];
+            last.write(u, &self.units, &mut out);
+        }
+        out.push_str(")");
+        match hook {
+            Hook::Pre(_) => {
+                self.error(out.as_bytes());
+                self.fail(idx, last);
+            }
+            Hook::Post(_) => {
+                self.error(out.as_bytes());
+                // Started but not properly: not left running half-way.
+                self.request_stop(idx, false);
+            }
+            Hook::Reload => self.error(out.as_bytes()),
+            Hook::None => {}
+        }
+    }
+
+    /// The unit's process is up: run its `exec_post` commands, if it has
+    /// any, before releasing what waits for it.
+    pub(crate) fn become_ready(&mut self, idx: u32) {
+        if self.units[idx as usize].hook != Hook::None {
+            return; // exec_post already running
+        }
+        if self.hook_count(idx, Hook::Post(0)) > 0 && self.shutdown.is_none() {
+            if self.units[idx as usize].state == State::Waiting {
+                self.set_state(idx, State::Starting);
+            }
+            self.run_hook(idx, Hook::Post(0));
+            return;
+        }
+        self.set_state(idx, State::Active);
+        self.wake_dependents(idx);
+    }
+
+    /// Something connected to (or wrote to) a socket held for a unit that is
+    /// not running: start it, with the sockets.
+    fn on_socket_activity(&mut self, idx: u32) {
+        if idx as usize >= self.units.len() {
+            return;
+        }
+        if self.units[idx as usize].state == State::Listening && self.shutdown.is_none() {
+            dbg!(self, "socket activity: starting {}", self.units[idx as usize].cfg.name);
+            self.request_start(idx);
+            self.flush_pending();
+        } else {
+            // Not ours to wake any more: stop watching or epoll reports it for ever.
+            self.watch_socks(idx, false);
+        }
+    }
+
+    /// `graninit reload` for a unit with `exec_reload`. False if one is running.
+    pub(crate) fn reload_hook(&mut self, idx: u32) -> bool {
+        if self.units[idx as usize].hook != Hook::None {
+            return false;
+        }
+        self.run_hook(idx, Hook::Reload)
+    }
+}
+
+fn hook_name(h: Hook) -> &'static str {
+    match h {
+        Hook::Pre(_) => "exec_pre",
+        Hook::Post(_) => "exec_post",
+        Hook::Reload => "exec_reload",
+        Hook::None => "hook",
     }
 }
 

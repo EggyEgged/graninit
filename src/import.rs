@@ -91,6 +91,10 @@ pub struct Spec {
     pub skipped_deps: Vec<String>,
     /// Other services this one pulls in (`Requires=`, `Wants=`).
     pub pulls: Vec<String>,
+    /// A milestone (`type = "target"`), not a process.
+    pub target: bool,
+    /// Pulled in without being needed (`wants = [...]`).
+    pub wants: Vec<String>,
 }
 
 fn push_unique(v: &mut Vec<String>, s: &str) {
@@ -203,6 +207,8 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
     let mut after = keep(&spec.after, &mut dropped);
     after.retain(|a| !needs.contains(a));
     let before = keep(&spec.before, &mut dropped);
+    // A wanted unit that does not exist is not worth a comment.
+    let wants: Vec<String> = spec.wants.iter().filter(|w| *w != &spec.name && known(w)).cloned().collect();
     let mut skipped = spec.skipped_deps.clone();
     for d in dropped {
         push_unique(&mut skipped, &d);
@@ -216,8 +222,11 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
     if spec.oneshot {
         out.push_str("type = \"oneshot\"\n");
     }
+    if spec.target {
+        out.push_str("type = \"target\"\n");
+    }
     let builtin = spec.extras.iter().any(|e| e.starts_with("builtin ="));
-    let placeholder = spec.exec.is_empty() && !builtin;
+    let placeholder = spec.exec.is_empty() && !builtin && !spec.target;
     if placeholder {
         out.push_str("# TODO: no command could be determined; set exec = [\"/path/to/program\"]\n");
         out.push_str("exec = [\"/bin/false\"]\n");
@@ -229,6 +238,9 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
     }
     if !needs.is_empty() {
         out.push_str(&format!("needs = {}\n", toml_array(&needs)));
+    }
+    if !wants.is_empty() {
+        out.push_str(&format!("wants = {}\n", toml_array(&wants)));
     }
     if !after.is_empty() {
         out.push_str(&format!("after = {}\n", toml_array(&after)));
@@ -269,6 +281,34 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
         out.push_str("boot = false\n");
     }
     out
+}
+
+/// The milestones: what `graninit start multi-user.target` brings up, and
+/// what `default_target` or `graninit.unit=` on the kernel command line can
+/// name. `services` are the imported units (`50-*.gran`).
+pub fn target_specs(services: &[String]) -> Vec<Spec> {
+    let t = |name: &str, comment: &str| {
+        let mut s = Spec { name: name.into(), target: true, ..Spec::default() };
+        s.comments.push(comment.into());
+        s.extras.push("boot = false".into());
+        s
+    };
+    let mut local = t("local-fs.target", "the file systems of /etc/fstab are mounted");
+    local.after.push("fstab".into());
+    let mut basic = t("basic.target", "early boot is over: tmpfiles.d applied");
+    basic.wants.push("local-fs.target".into());
+    basic.after.push("tmpfiles".into());
+    let mut online = t("network-online.target", "the network is up (a default route), or 30 s have passed");
+    online.wants.push(NETWORK_ONLINE.into());
+    let mut multi = t("multi-user.target", "everything imported, started");
+    multi.wants.extend(["basic.target", "udevd", "udev-trigger", "dbus", "elogind"].map(String::from));
+    multi.wants.extend(services.iter().cloned());
+    multi.after.push("basic.target".into());
+    let mut graphical = t("graphical.target", "multi-user plus a display manager");
+    graphical.wants.push("multi-user.target".into());
+    graphical.wants.extend(services.iter().filter(|n| ["sddm", "gdm", "lightdm", "greetd", "lxdm", "ly"].contains(&n.as_str())).cloned());
+    graphical.after.push("multi-user.target".into());
+    vec![local, basic, online, multi, graphical]
 }
 
 // ------------------------------------------------------------ shell words
@@ -1697,6 +1737,8 @@ pub fn plan(opts: &Options, notes: &mut Vec<String>) -> (Vec<Output>, Option<Sou
         let file = format!("50-{}.gran", spec.name);
         take(file, vec![spec], &mut newly, &mut files, notes);
     }
+    let service_names: Vec<String> = files.iter().filter(|(f, _)| f.starts_with("50-")).flat_map(|(_, specs)| specs.iter().filter(|s| !s.no_boot).map(|s| s.name.clone())).collect();
+    take("01-targets.gran".to_string(), target_specs(&service_names), &mut newly, &mut files, notes);
     let mut online_wanted = false;
     for (_, specs) in &files {
         for s in specs {
@@ -1923,6 +1965,39 @@ mod tests {
         for s in ["nginx", "rsyncd"] {
             t.link(&format!("etc/systemd/system/multi-user.target.wants/{s}.service"), &format!("/{lib}/{s}.service"));
         }
+    }
+
+    #[test]
+    fn targets_are_written_and_pull_the_imported_services() {
+        let t = arch();
+        t.exe("usr/local/sbin/graninit");
+        wants_network(&t);
+        let (files, _, _) = import_into(&t);
+        let text = file(&files, "01-targets.gran");
+        let units = units_of(text);
+        let get = |n: &str| units.iter().find(|u| u.name == n).unwrap_or_else(|| panic!("no {n} in:\n{text}"));
+        for n in ["local-fs.target", "basic.target", "network-online.target", "multi-user.target", "graphical.target"] {
+            assert_eq!(get(n).kind, crate::config::Kind::Target, "{n}");
+            assert!(!get(n).boot, "a target does not start by itself unless asked for: {n}");
+        }
+        assert_eq!(get("local-fs.target").after, vec!["fstab"]);
+        let multi = get("multi-user.target");
+        assert!(multi.wants().iter().any(|w| w == "nginx") && multi.wants().iter().any(|w| w == "dhcpcd"), "{text}");
+        assert!(multi.wants().iter().any(|w| w == "basic.target"));
+        // What is not installed is not listed (no udevd, dbus or elogind here).
+        assert!(!multi.wants().iter().any(|w| w == "elogind"), "{text}");
+        assert_eq!(get("network-online.target").wants(), ["network-online"], "{text}");
+        // The generated files still load together.
+        let mut errors = Vec::new();
+        let dir = std::env::temp_dir().join(format!("graninit-import-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, body) in &files {
+            std::fs::write(dir.join(n), body).unwrap();
+        }
+        let loaded = crate::loader::load(&[dir.to_string_lossy().into_owned()], &mut errors);
+        assert!(loaded.cyclic.is_empty(), "{errors:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

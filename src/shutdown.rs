@@ -574,6 +574,8 @@ impl Manager {
             if let Some(log) = self.units[idx as usize].log.take() {
                 sys::close_quiet(log.fd);
             }
+            // A FIFO held open for writing would keep the root file system busy.
+            self.close_socks(idx);
             self.close_output(idx);
         }
         if let Some(fd) = self.selflog.take() {

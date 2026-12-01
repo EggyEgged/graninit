@@ -120,7 +120,7 @@ fn kv(out: &mut Out, key: &str, value: u64) {
 /// 0 if up (or an armed periodic schedule), 3 otherwise, 4 if failed.
 fn unit_code(state: State) -> u32 {
     match state {
-        State::Active | State::Scheduled => EXIT_OK,
+        State::Active | State::Scheduled | State::Listening => EXIT_OK,
         State::Failed => EXIT_FAILED,
         _ => EXIT_DOWN,
     }
@@ -375,6 +375,7 @@ impl Manager {
         out.byte(match u.cfg.kind {
             Kind::Daemon => b'd',
             Kind::Oneshot => b'o',
+            Kind::Target => b't',
         });
         out.byte(b'\t');
         out.int(u.pid as i64);
@@ -468,7 +469,13 @@ impl Manager {
             }
             "reload" => {
                 for k in 0..n {
-                    self.signal_unit(idxs[k], sys::SIGHUP);
+                    // `exec_reload` if there is one, SIGHUP otherwise.
+                    let has_hook = self.units[idxs[k] as usize].hooks.as_ref().map_or(false, |h| h.reload.is_some());
+                    if has_hook && self.units[idxs[k] as usize].pid != 0 {
+                        self.reload_hook(idxs[k]);
+                    } else {
+                        self.signal_unit(idxs[k], sys::SIGHUP);
+                    }
                 }
             }
             _ => unreachable!("caller filters verbs"),
@@ -529,6 +536,7 @@ impl Manager {
         kv(out, "heap_allocs", h.allocs);
         kv(out, "heap_frees", h.frees);
         kv(out, "heap_bytes", h.live_bytes as u64);
+        kv(out, "heap_peak", h.peak_bytes as u64);
         kv(out, "runtime_allocs", h.runtime_allocs);
         kv(out, "runtime_frees", h.runtime_frees);
         kv(out, "pid", sys::getpid() as u64);

@@ -35,7 +35,7 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::heap::MmapBuf;
 use crate::sys::{self, Errno, RawFd};
@@ -172,13 +172,33 @@ impl SpawnError {
 /// default global environment without per-unit overrides.
 #[derive(Debug)]
 pub struct EnvBlock {
+    /// Atomic bytes only so that a child may fill in `LISTEN_PID` (see
+    /// [`EnvBlock::new_with_listen_pid`]) in memory it shares with its parent.
     #[allow(dead_code)]
-    buf: Box<[u8]>,
+    buf: Box<[AtomicU8]>,
     ptrs: Box<[*const u8]>,
+    /// Where the digits of `LISTEN_PID` go, if the block has that variable.
+    listen_pid_off: Option<usize>,
 }
+
+/// Room for the digits of a pid and the NUL after them.
+const LISTEN_PID_SPACE: usize = 12;
 
 impl EnvBlock {
     pub fn new(envp: &[(String, String)]) -> Result<Rc<EnvBlock>, String> {
+        Self::build(envp, false)
+    }
+
+    /// Like [`EnvBlock::new`], plus a `LISTEN_PID` that each child sets to its
+    /// own pid just before `execve` (sd_listen_fds(3) refuses descriptors
+    /// meant for another process). The pid is not known when the block is
+    /// made and the child must not allocate, so the variable is a fixed-size
+    /// area the child writes into.
+    pub fn new_with_listen_pid(envp: &[(String, String)]) -> Result<Rc<EnvBlock>, String> {
+        Self::build(envp, true)
+    }
+
+    fn build(envp: &[(String, String)], listen_pid: bool) -> Result<Rc<EnvBlock>, String> {
         let mut total = 0usize;
         for (k, v) in envp {
             if k.contains('\0') || v.contains('\0') {
@@ -195,14 +215,51 @@ impl EnvBlock {
             buf.extend_from_slice(v.as_bytes());
             buf.push(0);
         }
-        let boxed = buf.into_boxed_slice();
-        let base = boxed.as_ptr();
-        let mut ptrs = Vec::with_capacity(envp.len() + 1);
+        let mut listen_pid_off = None;
+        if listen_pid {
+            offsets.push(buf.len());
+            buf.extend_from_slice(b"LISTEN_PID=");
+            listen_pid_off = Some(buf.len());
+            buf.extend_from_slice(&[b'0'; LISTEN_PID_SPACE - 1]);
+            buf.push(0);
+        }
+        let boxed: Box<[AtomicU8]> = buf.iter().map(|&b| AtomicU8::new(b)).collect();
+        let base = boxed.as_ptr() as *const u8;
+        let mut ptrs = Vec::with_capacity(offsets.len() + 1);
         for off in offsets {
             ptrs.push(unsafe { base.add(off) });
         }
         ptrs.push(core::ptr::null());
-        Ok(Rc::new(EnvBlock { buf: boxed, ptrs: ptrs.into_boxed_slice() }))
+        Ok(Rc::new(EnvBlock { buf: boxed, ptrs: ptrs.into_boxed_slice(), listen_pid_off }))
+    }
+
+    /// Writes `pid` into the `LISTEN_PID` variable, if there is one. Called
+    /// by the child; allocation-free.
+    fn set_listen_pid(&self, pid: i32) {
+        let Some(off) = self.listen_pid_off else { return };
+        let mut digits = [0u8; 10];
+        let mut n = 0;
+        let mut v = pid.max(0) as u32;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for i in 0..n {
+            self.buf[off + i].store(digits[n - 1 - i], Ordering::Relaxed);
+        }
+        self.buf[off + n].store(0, Ordering::Relaxed);
+    }
+
+    /// The text of `LISTEN_PID`, for tests.
+    #[cfg(test)]
+    pub fn listen_pid_text(&self) -> Option<String> {
+        let off = self.listen_pid_off?;
+        let bytes: Vec<u8> = self.buf[off..].iter().map(|b| b.load(Ordering::Relaxed)).take_while(|&b| b != 0).collect();
+        Some(String::from_utf8(bytes).unwrap())
     }
 
     #[inline]
@@ -535,7 +592,10 @@ pub fn quarantined(pid: i32) -> Option<usize> {
 
 const POOL_SLOTS: usize = 32;
 const POOL_STACK: usize = 8192;
-const POOL_SLOTS_PAGE: usize = 4096;
+const POOL_SLOTS_PAGE: usize = 8192;
+/// Descriptor pairs a child sets up: stdin, stdout, stderr, and up to
+/// `config::MAX_SOCKETS` passed sockets (fds 3 and up).
+pub const MAX_SPAWN_FDS: usize = 16;
 
 struct PoolSlot {
     /// Set to `1` before `clone_vm_async`; atomically cleared to `0` by Linux
@@ -552,7 +612,7 @@ struct PoolSlot {
     setup: *const ExecSetup,
     argv: *const *const u8,
     envp: *const *const u8,
-    fds: [(RawFd, RawFd); 5],
+    fds: [(RawFd, RawFd); MAX_SPAWN_FDS],
     nfds: u8,
     ctty: Option<RawFd>,
     new_session: bool,
@@ -572,7 +632,7 @@ impl PoolSlot {
             setup: core::ptr::null(),
             argv: core::ptr::null(),
             envp: core::ptr::null(),
-            fds: [(0, 0); 5],
+            fds: [(0, 0); MAX_SPAWN_FDS],
             nfds: 0,
             ctty: None,
             new_session: true,
@@ -583,8 +643,8 @@ impl PoolSlot {
         self.setup = setup;
         self.argv = setup.argvp.as_ptr();
         self.envp = setup.env.as_ptr();
-        self.nfds = fds.len().min(5) as u8;
-        for (k, &pair) in fds.iter().take(5).enumerate() {
+        self.nfds = fds.len().min(MAX_SPAWN_FDS) as u8;
+        for (k, &pair) in fds.iter().take(MAX_SPAWN_FDS).enumerate() {
             self.fds[k] = pair;
         }
         self.ctty = ctty;
@@ -827,7 +887,22 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
         // EPERM only if we are already a session leader, which is fine.
         let _ = sys::setsid();
     }
-    for &(src, dst) in c.fds {
+    // A descriptor that is the *target* of another pair would be overwritten
+    // before it is copied (a socket that happens to be fd 4 when fd 4 is the
+    // target of the previous one): such sources are first moved out of the
+    // way, above anything a target can be. Only this child's table changes.
+    let mut pairs = [(0 as RawFd, 0 as RawFd); MAX_SPAWN_FDS];
+    let n = c.fds.len().min(MAX_SPAWN_FDS);
+    pairs[..n].copy_from_slice(&c.fds[..n]);
+    for i in 0..n {
+        let src = pairs[i].0;
+        if src != pairs[i].1 && pairs[..n].iter().any(|&(_, dst)| dst == src) {
+            if let Ok(high) = sys::fcntl_arg(src, sys::F_DUPFD_CLOEXEC, 64) {
+                pairs[i].0 = high as RawFd;
+            }
+        }
+    }
+    for &(src, dst) in &pairs[..n] {
         if src == dst {
             // Already in place, but it must also survive execve: PID 1's own
             // descriptor may be close-on-exec (dup3 refuses src == dst).
@@ -869,6 +944,7 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
     if let Some(nice) = c.setup.nice {
         let _ = sys::setpriority(nice);
     }
+    c.setup.env.set_listen_pid(sys::getpid());
     // SAFETY: argv[0] is a NUL-terminated path and both arrays are
     // NUL-terminated vectors of NUL-terminated strings.
     unsafe { sys::execve(c.argv, c.envp) }.map_err(at(Stage::Exec))
@@ -920,6 +996,60 @@ pub(crate) mod tests {
                 assert_eq!(v, inherited);
             }
         }
+    }
+
+    /// Runs `setup` with `fds` and returns the pid and what it printed.
+    fn run_capture(setup: &ExecSetup, extra: &[(RawFd, RawFd)]) -> (i32, String) {
+        let null = sys::open(b"/dev/null", sys::o::RDWR, 0).unwrap();
+        let [r, w] = sys::pipe2().unwrap();
+        let mut fds = vec![(null, 0), (w, 1), (null, 2)];
+        fds.extend_from_slice(extra);
+        let pid = setup.spawn(&fds, None, true).unwrap();
+        sys::close_quiet(w);
+        let (_, status) = sys::wait_pid(pid).unwrap();
+        assert_eq!(status, 0);
+        let out = sys::read_fd_all(r, 4096).unwrap();
+        sys::close_quiet(r);
+        sys::close_quiet(null);
+        (pid, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_source_that_is_another_pairs_target_is_not_overwritten() {
+        // Pair 1 puts A on fd x; pair 2 wants the *parent's* fd x (holding B)
+        // on fd y. Done naively, y would get A.
+        let pipe_with = |text: &[u8]| {
+            let [r, w] = sys::pipe2().unwrap();
+            sys::write_all(w, text).unwrap();
+            sys::close_quiet(w);
+            r
+        };
+        let a = pipe_with(b"AAA");
+        let b = pipe_with(b"BBB");
+        let x = sys::fcntl_arg(b, sys::F_DUPFD_CLOEXEC, 10).unwrap() as RawFd;
+        let y_probe = sys::fcntl_arg(b, sys::F_DUPFD_CLOEXEC, x as usize + 1).unwrap() as RawFd;
+        sys::close_quiet(y_probe);
+        let y = y_probe;
+        let setup = ExecSetup::new(&strings(&["/bin/sh", "-c", &format!("cat /proc/self/fd/{x}; cat /proc/self/fd/{y}")]), &[]).unwrap();
+        let (_, out) = run_capture(&setup, &[(a, x), (x, y)]);
+        for fd in [a, b, x] {
+            sys::close_quiet(fd);
+        }
+        assert_eq!(out, "AAABBB");
+    }
+
+    #[test]
+    fn listen_pid_is_the_childs_own() {
+        let env = EnvBlock::new_with_listen_pid(&[("LISTEN_FDS".to_string(), "1".to_string())]).unwrap();
+        assert_eq!(env.listen_pid_text().as_deref(), Some("00000000000"));
+        let setup = ExecSetup::with_env(&strings(&["/bin/sh", "-c", "echo $LISTEN_PID $LISTEN_FDS $$"]), env.clone()).unwrap();
+        for _ in 0..2 {
+            let (pid, out) = run_capture(&setup, &[]);
+            assert_eq!(out.trim(), format!("{pid} 1 {pid}"));
+        }
+        // A block without the variable never has one.
+        let plain = ExecSetup::new(&strings(&["/bin/sh", "-c", "echo [$LISTEN_PID]"]), &[]).unwrap();
+        assert_eq!(run_capture(&plain, &[]).1.trim(), "[]");
     }
 
     #[test]

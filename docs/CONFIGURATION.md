@@ -23,6 +23,7 @@ The syntax is a strict subset of TOML (`[section]`, `key = value`, basic/literal
 | `cgroup2` | bool | `true` | Mount unified cgroup v2 on `/sys/fs/cgroup` if absent |
 | `services_dir` | string \| array | `["/etc/graninit/services.d"]` | Directories containing `*.gran` unit files |
 | `quiet` | bool | `false` | Suppress routine boot/shutdown progress on `/dev/console` |
+| `default_target` | string | — | A [target](#targets-hooks-conditions-and-sockets) started at boot, with what it needs and wants, in addition to the units marked `boot` (not in rescue mode). `graninit.unit=NAME` on the kernel command line overrides it |
 | `debug` | bool | `false` | Record every spawn, exit, timer, and shutdown transition in `graninit.log` |
 
 ### `[getty]`
@@ -46,7 +47,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `type` | string | `"daemon"` | `"daemon"` (long-running supervised process) or `"oneshot"` (runs to exit 0) |
+| `type` | string | `"daemon"` | `"daemon"` (long-running supervised process), `"oneshot"` (runs to exit 0) or `"target"` (a milestone, no process: see below) |
 | `exec` | array | — | Command and arguments (direct `execve`, no shell). A program without `/` is looked up once when the configuration loads, in the unit's `PATH` then `/usr/lib/systemd` and `/lib/systemd`; absolute paths (what `graninit import` writes) skip that |
 | `exec_stop` | array | — | Optional teardown command run in reverse start order during shutdown |
 | `log_max_bytes`, `log_keep` | int | *(global)* | This unit's own rotation settings (see `[graninit]`) |
@@ -68,6 +69,17 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `nice` | int | — | Scheduling priority (`-20..=19`) |
 | `oom_score_adj` | int | `0` | OOM killer score adjustment (`-1000..=1000`). PID 1 runs at `-1000` and the kernel passes that on to children, so every process graninit starts writes this value (default `0`) before dropping privileges. A failed write is logged; the service still starts. |
 | `needs` | string \| array | `[]` | Hard dependencies: must be active first; failed dep fails this unit |
+| `wants` | string \| array | `[]` | Pulled in when this unit starts, but a failure (or absence) of one does not fail it. On a target they are also waited for |
+| `wanted_by` | string \| array | `[]` | Targets that pull this unit in (it should have `boot = false`) |
+| `binds_to` | string \| array | `[]` | Like `needs`, and this unit is stopped when one of them stops or fails |
+| `conflicts` | string \| array | `[]` | Units that cannot run together with this one: starting either stops the other (it waits for them to be down) |
+| `exec_pre` | array of commands | `[]` | Run one after the other before `exec`: `[["/usr/sbin/nginx", "-t"]]`. A failure fails the start; a `-` before the program (`"-/bin/x"`) ignores it |
+| `exec_post` | array of commands | `[]` | Run once the unit is ready, before what waits for it is released. A failure stops the unit |
+| `exec_reload` | array | — | What `graninit reload` runs instead of sending `SIGHUP` |
+| `condition_path_exists` | string \| array | `[]` | Every path must exist (`"!/path"`: must not), or the unit is *skipped*: stopped, not failed, and what needs it still starts |
+| `condition_virtualization` | string | — | `"true"` (any VM or container), `"false"` (real hardware), `"vm"` or `"container"`; otherwise skipped |
+| `sockets` | array of tables | `[]` | Sockets PID 1 binds and passes to the unit (see below) |
+| `on_demand` | bool | `true` | With `sockets`: start the unit when something connects, not at boot |
 | `after` | string \| array | `[]` | Soft ordering: wait until listed units settle (active, stopped, or failed) |
 | `before` | string \| array | `[]` | Inverse of `after` |
 | `restart` | string | `"always"` | `"always"`, `"on-failure"`, or `"never"` |
@@ -95,6 +107,31 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `tty` | string | — | Controlling terminal (e.g. `"tty1"` or `"/dev/console"`) |
 | `boot` | bool | `true` | Start automatically during normal boot |
 | `rescue` | bool | `false` | Start automatically in rescue mode (`single` / `graninit.rescue`) |
+
+---
+
+## Targets, hooks, conditions and sockets
+
+**Targets.** `type = "target"` is a milestone with no process and no descriptors. It is active when what it `needs` is active and what it `wants` and is ordered `after` has settled; a failed `wants` does not fail it. `graninit start multi-user.target` brings up everything it pulls in (transitively), and stopping it stops nothing else. `graninit import` writes `01-targets.gran` with `local-fs.target`, `basic.target`, `network-online.target`, `multi-user.target` (wanting every imported service) and `graphical.target`, all with `boot = false`; set `default_target = "multi-user.target"` or boot with `graninit.unit=multi-user.target` to start one. A section name may contain dots (`[multi-user.target]`).
+
+**Helper commands.** `exec_pre` run before the process (a failure fails the unit, so `nginx -t` keeps a broken configuration from replacing a working server), `exec_post` after it is ready, `exec_reload` for `graninit reload`. They run as the unit's user, with its environment, limits and directory, and write to its log (without timestamps). Stopping the unit abandons a helper in progress. `binds_to` stops a unit when what it is bound to stops or fails; `graninit restart` of that unit restarts the bound ones with it (they wait for it to be up). Helper commands are not handed the sockets, so they get no `LISTEN_*` variables.
+
+**Conditions.** A unit whose condition does not hold is shown as `stopped (skipped: condition not met)`. It is no failure: dependents that `need` it start. `condition_virtualization` looks at the machine once, at boot.
+
+**Socket activation** (`sd_listen_fds(3)`):
+
+```toml
+[cupsd]
+exec = ["/usr/sbin/cupsd", "-f"]
+sockets = [
+  { listen = "unix:/run/cups/cups.sock", mode = "0666", name = "cups" },
+  { listen = "tcp:127.0.0.1:631" },
+  { listen = "tcp6:[::1]:631", ipv6_only = true },
+  { listen = "fifo:/run/cups/cmd", mode = "0600" },
+]
+```
+
+`listen` is `unix:`, `unixgram:`, `unixseq:`, `fifo:` plus an absolute path, or `tcp:`, `udp:` plus `a.b.c.d:port`, or `tcp6:`, `udp6:` plus `[addr]:port`; `mode` (octal string, default `"0666"`) applies to socket and FIFO files; `name` (default: the unit name) is what `LISTEN_FDNAMES` says. At most 13 per unit. PID 1 creates them (and the directories, never through a symlink) at boot, shows the unit as `listening`, and starts it when something connects or writes. The process gets them as fds 3, 4, ... with `LISTEN_PID`, `LISTEN_FDS` and `LISTEN_FDNAMES` set. PID 1 keeps the sockets while the service is down or restarting, so clients queue instead of being refused. A unit that stops listens again (`mask` it to keep it down). With `on_demand = false` the unit starts at boot as usual and only the sockets outlive it. `ready = "notify"` together with `sockets` uses `NOTIFY_SOCKET` only: fd 3 is the first socket, not the readiness pipe. A socket that cannot be bound (the address is in use, a file is in the way) fails the unit; a reload tries again. One process per connection (`socket_accept = true`) is not supported. `graninit import` does not turn `.socket` units into `sockets` yet.
 
 ---
 
@@ -139,7 +176,7 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit start NAME...` | Start units (automatically starts stopped `needs` dependencies) |
 | `graninit stop NAME...` | Stop units |
 | `graninit restart NAME...` | Restart units |
-| `graninit reload NAME...` | Send `SIGHUP` to running units |
+| `graninit reload NAME...` | Run the unit's `exec_reload`, or send `SIGHUP` if it has none |
 | `graninit signal NAME SIG` | Send signal (`HUP`, `INT`, `QUIT`, `USR1`, `USR2`, `TERM`, `KILL`) |
 | `graninit daemon-reload` | Reload `graninit.conf` and `services.d/*.gran` live without disturbing running services |
 | `graninit analyze` | Print boot duration and per-unit start/ready timeline |
@@ -167,4 +204,4 @@ Pass `--tsv` to any command for script-friendly tab-separated output.
 - `quiet`, `graninit.quiet`, `graninit-quiet`: suppress routine boot progress on `/dev/console`.
 - `graninit.debug`, `graninit.debug=1|true`: debug logging, as `debug = true` (`graninit.debug=0` leaves it to the configuration).
 - `graninit.mask=NAME[,NAME...]` (repeatable, up to 8 names of 48 characters): units that are never started, whatever the configuration, so a crashing unit cannot keep the machine from booting. `graninit status NAME` shows them as failed (`masked`) and what needs them fails with a reason.
-- `graninit.unit=rescue`: same as `rescue`. Other values are recorded for named targets.
+- `graninit.unit=rescue`: same as `rescue`. Any other name is a target (or unit) started at boot besides the units marked `boot`, replacing `default_target`.

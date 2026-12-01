@@ -1,5 +1,6 @@
 //! Per-service runtime state.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::config::{Kind, UnitCfg};
@@ -24,6 +25,9 @@ pub enum State {
     Scheduled,
     /// Start failed (exec error, non-zero oneshot, failed dependency).
     Failed,
+    /// Not running; PID 1 holds its sockets and starts it when something
+    /// connects (`sockets` with `on_demand`).
+    Listening,
 }
 
 impl State {
@@ -34,10 +38,12 @@ impl State {
             State::Waiting => "waiting",
             State::Starting => "starting",
             State::Active if kind == Kind::Daemon => "running",
+            State::Active if kind == Kind::Target => "active",
             State::Active => "done",
             State::Stopping => "stopping",
             State::Scheduled => "scheduled",
             State::Failed => "failed",
+            State::Listening => "listening",
         }
     }
 
@@ -48,7 +54,7 @@ impl State {
 
     /// Its start job is over, as far as `after` ordering is concerned.
     pub fn is_settled(self) -> bool {
-        matches!(self, State::Active | State::Dead | State::Stopping | State::Scheduled | State::Failed)
+        matches!(self, State::Active | State::Dead | State::Stopping | State::Scheduled | State::Failed | State::Listening)
     }
 }
 
@@ -85,6 +91,10 @@ pub enum Last {
     Invalid,
     /// The unit is masked and cannot be started.
     Masked,
+    /// A `condition_*` did not hold: skipped, not failed.
+    ConditionSkipped,
+    /// Its sockets could not be bound.
+    Socket(sys::Errno),
     Builtin(sys::Errno),
 }
 
@@ -118,6 +128,11 @@ impl Last {
             Last::Cycle => out.push_str("dependency cycle"),
             Last::Invalid => out.push_str("invalid configuration"),
             Last::Masked => out.push_str("masked"),
+            Last::ConditionSkipped => out.push_str("skipped: condition not met"),
+            Last::Socket(e) => {
+                out.push_str("cannot listen: ");
+                out.push_str(e.name());
+            }
             Last::Builtin(e) => {
                 out.push_str("builtin failed: ");
                 out.push_str(e.name());
@@ -178,14 +193,46 @@ pub struct Notify {
     pub bound: RawFd,
 }
 
+/// Which helper command of a unit is running, if any (`exec_pre`,
+/// `exec_post`, `exec_reload`), by index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hook {
+    None,
+    Pre(u8),
+    Post(u8),
+    Reload,
+}
+
+/// The helper commands of a unit that has any (`Unit::hooks`): ready to
+/// spawn, with whether a failure of each is ignored (`-` before the program).
+#[derive(Default)]
+pub struct Hooks {
+    pub pre: Vec<(ExecSetup, bool)>,
+    pub post: Vec<(ExecSetup, bool)>,
+    pub reload: Option<ExecSetup>,
+}
+
 pub struct Unit {
     pub cfg: UnitCfg,
     pub needs: Vec<u32>,
     pub after: Vec<u32>,
+    /// Pulled in when this unit starts (see `UnitExtra::wants`).
+    pub wants: Vec<u32>,
+    /// Units bound to this one: they stop when it stops or fails.
+    pub bound_by: Vec<u32>,
+    /// Units that cannot run together with this one (symmetric).
+    pub conflicts: Vec<u32>,
     /// Units that `needs` this one or are ordered `after` it.
     pub dependents: Vec<u32>,
     pub setup: Option<ExecSetup>,
     pub setup_stop: Option<ExecSetup>,
+    pub hooks: Option<Box<Hooks>>,
+    /// Listening descriptors PID 1 holds for the unit (`sockets`), in the
+    /// order they are passed (fd 3 first).
+    pub socks: Vec<RawFd>,
+    /// The helper command running now, and its pid (0: none).
+    pub hook: Hook,
+    pub hook_pid: i32,
     /// Device path of `cfg.tty`, or `None`.
     pub tty_path: Option<Vec<u8>>,
     pub notify_path: Option<Vec<u8>>,
@@ -227,9 +274,16 @@ impl Unit {
             cfg,
             needs: Vec::new(),
             after: Vec::new(),
+            wants: Vec::new(),
+            bound_by: Vec::new(),
+            conflicts: Vec::new(),
             dependents: Vec::new(),
             setup: None,
             setup_stop: None,
+            hooks: None,
+            socks: Vec::new(),
+            hook: Hook::None,
+            hook_pid: 0,
             tty_path: None,
             notify_path: None,
             log_path: None,

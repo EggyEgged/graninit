@@ -1,0 +1,33 @@
+# Socket activation: PID 1 binds the sockets and starts the daemon when
+# something connects. The daemon gets them as fds 3 and 4 (sd_listen_fds(3)).
+# Clients are never refused while it restarts: PID 1 keeps the sockets.
+
+[cupsd]
+exec = ["/usr/sbin/cupsd", "-f"]
+sockets = [
+  { listen = "unix:/run/cups/cups.sock", mode = "0666", name = "cups" },
+  { listen = "tcp:127.0.0.1:631", name = "ipp" },
+]
+# on_demand = false   # start at boot like any unit; only the sockets outlive it
+after = ["fstab", "tmpfiles"]
+boot = true
+
+# Helper commands, conditions, conflicts and a target that pulls it all in.
+[nginx]
+exec = ["/usr/sbin/nginx", "-g", "daemon off;"]
+exec_pre = [["/usr/sbin/nginx", "-t"]]
+exec_reload = ["/usr/sbin/nginx", "-s", "reload"]
+condition_path_exists = ["/etc/nginx/nginx.conf", "!/etc/nginx/disabled"]
+conflicts = ["apache2"]
+after = ["fstab", "tmpfiles"]
+wanted_by = ["web.target"]
+boot = false
+
+[apache2]
+exec = ["/usr/sbin/apache2", "-DFOREGROUND"]
+boot = false
+
+[web.target]
+type = "target"
+wants = ["nginx"]
+boot = false
