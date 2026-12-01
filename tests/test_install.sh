@@ -128,10 +128,7 @@ if run_install --replace-init; then fail "--replace-init ran on an unknown distr
 check "refusal changed nothing" nothing_replaced /sbin/other-init
 check "--any-distro overrides" run_install --replace-init --any-distro
 check "kexec untouched with --any-distro" kexec_intact
-# ID_LIKE counts: Granola is built on Void, Linux Mint on Ubuntu/Debian.
-setup merged granola-desktop
-printf 'ID=granola-desktop\nID_LIKE="granola void"\n' > "$R/etc/os-release"
-check "accepted ID_LIKE=granola" run_install --replace-init
+# ID_LIKE counts: Linux Mint is built on Ubuntu/Debian.
 setup split linuxmint /lib/systemd/systemd
 printf 'ID=linuxmint\nID_LIKE="ubuntu debian"\n' > "$R/etc/os-release"
 check "accepted ID_LIKE=ubuntu debian" run_install --replace-init

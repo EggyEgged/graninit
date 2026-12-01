@@ -40,7 +40,7 @@ REPLACE_INIT=0
 ANY_DISTRO=0
 POWER_CMDS="poweroff reboot halt shutdown"
 # Distributions whose layout install.sh knows (ID or ID_LIKE).
-KNOWN_IDS="void granola arch artix debian ubuntu devuan fedora rhel centos alpine gentoo"
+KNOWN_IDS="void arch artix debian ubuntu devuan fedora rhel centos alpine gentoo"
 
 usage() {
     cat <<EOF

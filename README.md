@@ -1,6 +1,6 @@
 # graninit
 
-An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for **Granola Linux** and other minimal systems: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units. It has booted minimal Alpine, Debian and Arch images built from their stock packages in QEMU (see the [Tested matrix](#tested-matrix)), but it is **not yet a drop-in replacement for systemd, OpenRC, runit, s6 or dinit on a desktop**: there is no logind and no journal.
+An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for minimal systems: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units. It has booted minimal Alpine, Debian and Arch images built from their stock packages in QEMU (see the [Tested matrix](#tested-matrix)), but it is **not yet a drop-in replacement for systemd, OpenRC, runit, s6 or dinit on a desktop**: there is no logind and no journal.
 
 - **530 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~365 KiB of it (297 KiB of code, 68 KiB of read-only data); the ~163 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
 - **344–420 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
@@ -112,7 +112,7 @@ Images are cached in `~/.cache/graninit-vm/` and reassembled (graninit + `import
 
 Not booted by `tests/vm`; `import` and the early-boot builtins know their layouts (unit tests with mocked trees only):
 
-- **Fedora** (`dbus-broker`, SELinux not handled), **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links), **Granola Linux**;
+- **Fedora** (`dbus-broker`, SELinux not handled), **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links);
 - any desktop session (GNOME, KDE, Xfce through elogind or seatd), real hardware, UEFI boot through a boot loader entry written by `scripts/install.sh --add-boot-entry`;
 - root on dm-crypt, LVM, mdadm, btrfs subvolumes or ZFS; dm-crypt/LVM-backed fstab entries (`UUID=`/`LABEL=`/`PARTUUID=` entries for plain second disks are booted by `tests/vm`: ext4 by UUID, ext4 by a label with a space, swap by PARTUUID, on Alpine with mdev too).
 
@@ -120,7 +120,7 @@ Not booted by `tests/vm`; `import` and the early-boot builtins know their layout
 
 The binary needs only a Linux kernel: no libc and no distribution files beyond the ones every distribution uses (`/etc/fstab`, `/etc/hostname`, `sysctl.d`, `modules-load.d`, `vconsole.conf`, `/etc/passwd`/`/etc/group`) plus `/etc/graninit`. Where distributions differ, graninit reads the older spellings too (`/etc/modules`, Void's `/etc/rc.conf`, OpenRC's `/etc/conf.d/{hostname,keymaps,consolefont}`, `/lib/sysctl.d` on split-usr systems).
 
-| | Arch | Debian / Ubuntu | Fedora | Alpine | Gentoo | Void / Granola |
+| | Arch | Debian / Ubuntu | Fedora | Alpine | Gentoo | Void |
 | --- | --- | --- | --- | --- | --- | --- |
 | Layout | usr-merged | usr-merged (12+) or split | usr-merged | split, BusyBox | split or merged | usr-merged |
 | `import` reads | systemd units | systemd units (SysV rc links on Devuan) | systemd units | OpenRC runlevels | OpenRC runlevels (or systemd) | runit `/var/service` |
