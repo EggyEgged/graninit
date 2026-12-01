@@ -129,14 +129,19 @@ fn apply_dropins(name: &str, table: &mut config::Table, layers: &Layers, errors:
             match config::parse(&bytes) {
                 Err(e) => errors.push(format!("{path}:{e}")),
                 // `[name]` or bare `key = value` lines.
-                Ok(mut overlay) => match overlay.take(name) {
-                    Some(config::Value::Table(t)) => table.merge_overlay(t),
-                    Some(other) => {
-                        overlay.entries.push((name.to_string(), other));
-                        table.merge_overlay(overlay);
+                Ok(mut overlay) => {
+                    let merged = match overlay.take(name) {
+                        Some(config::Value::Table(t)) => table.merge_overlay(t),
+                        Some(other) => {
+                            overlay.entries.push((name.to_string(), other));
+                            table.merge_overlay(overlay)
+                        }
+                        None => table.merge_overlay(overlay),
+                    };
+                    if let Err(e) = merged {
+                        errors.push(format!("{path}: {e}"));
                     }
-                    None => table.merge_overlay(overlay),
-                },
+                }
             }
         }
     }

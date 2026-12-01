@@ -35,6 +35,16 @@ GROUP = "root:x:0:\nnobody:x:65534:\nsvc:x:991:\nusers:x:100:nobody\n"
 MACHINES = []
 
 
+def real_root():
+    """Whether this is root of the initial user namespace (setuid to other users works).
+    Inside `unshare -Urm` most scenarios run, but the ones that switch users cannot."""
+    try:
+        with open("/proc/self/uid_map") as f:
+            return f.read().split()[:3] == ["0", "0", "4294967295"]
+    except OSError:
+        return True
+
+
 class Fail(Exception):
     pass
 
@@ -1926,6 +1936,118 @@ exec_reload = {sh('echo "[$LISTEN_FDS|$LISTEN_FDNAMES|$LISTEN_PID]" > /marks/lso
     check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for hooks: {s}")
 
 
+def hook_timeouts(t):
+    """M6: exec_pre, exec_post and exec_reload that never end are killed (with their group) after hook_timeout_ms."""
+    sh = lambda script: '["/bin/sh", "-c", "%s"]' % script.replace('"', '\\"')
+
+    def stuck(name):
+        # The group's other member would write its mark late if the group were not killed.
+        return sh(f"echo started >> /marks/{name}-hook; (/bin/busybox sleep 1.2; echo late >> /marks/{name}-late) & exec /bin/busybox sleep 300")
+
+    units = {
+        "slowpre.gran": unit("slowpre", f"""exec = {sh("echo ran > /marks/slowpre-main; exec /bin/busybox sleep 300")}
+exec_pre = [{stuck("slowpre")}]
+hook_timeout_ms = 300"""),
+        # `-`: a timeout is no failure.
+        "slowpreign.gran": unit("slowpreign", f"""exec = {sh("echo ran > /marks/slowpreign-main; exec /bin/busybox sleep 300")}
+exec_pre = [["-/bin/sh", "-c", "exec /bin/busybox sleep 300"]]
+hook_timeout_ms = 300"""),
+        "slowpost.gran": unit("slowpost", f"""exec = {sh("echo ran > /marks/slowpost-main; exec /bin/busybox sleep 300")}
+exec_post = [{stuck("slowpost")}]
+hook_timeout_ms = 300"""),
+        "slowrel.gran": unit("slowrel", f"""exec = {sh("echo up > /marks/slowrel-up; exec /bin/busybox sleep 300")}
+exec_reload = {stuck("slowrel")}
+hook_timeout_ms = 300"""),
+        # Nothing set: the default of 30 s is no limit that a quick command meets.
+        "quick.gran": unit("quick", f"""exec = {sh("exec /bin/busybox sleep 300")}
+exec_pre = [{sh("echo ok > /marks/quick-pre")}]"""),
+    }
+    rfs = Rootfs("hook-timeouts", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["slowpre-hook", "slowpost-main", "slowrel-up", "quick-pre", "slowpreign-main"])
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and m.status("slowpre")["state"] != "failed":
+        time.sleep(0.02)
+    st = m.status("slowpre")
+    check(st["state"] == "failed", f"an exec_pre that never ends did not fail the unit: {st}")
+    check(not os.path.exists(rfs.mark("slowpre-main")), "the unit started although its exec_pre never succeeded")
+    check(m.status("slowpreign")["state"] == "running", f"a timed-out '-' exec_pre should not fail the unit: {m.status('slowpreign')}")
+    check(m.status("quick")["state"] == "running", f"quick: {m.status('quick')}")
+    # exec_post: the unit is not left half-way.
+    m.wait_state("slowpost", ("failed", "stopped"), timeout=5)
+    # exec_reload: the hook is killed, so the next reload is not refused.
+    r = m.ctl("reload", "slowrel")
+    check(r.returncode == 0, f"reload: {r.returncode} {r.stdout!r} {r.stderr!r}")
+    time.sleep(0.8)
+    r = m.ctl("reload", "slowrel")
+    check(r.returncode == 0, f"a second reload, after the first hook should have been killed: {r.returncode} {r.stdout!r} {r.stderr!r}")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and open(rfs.mark("slowrel-hook")).read().count("started") < 2:
+        time.sleep(0.02)
+    check(open(rfs.mark("slowrel-hook")).read().count("started") == 2, "the second exec_reload did not run")
+    time.sleep(1.2)
+    for n in ("slowpre", "slowpost", "slowrel"):
+        check(not os.path.exists(rfs.mark(n + "-late")), f"{n}: the hook's process group was not killed")
+    err = selflog(rfs)
+    for n, h in (("slowpre", "exec_pre"), ("slowpost", "exec_post"), ("slowrel", "exec_reload")):
+        check(f"{n}: {h} timed out after 300 ms" in err, f"no log line about {n}'s {h}: {err[-600:]!r}")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for hook timeouts: {s}")
+
+
+def notify_socket_ownership(t):
+    """M5: NOTIFY_SOCKET belongs to the unit's user, 0600: it can send READY=1, nobody else can."""
+    if not real_root():
+        t.info("skipped: switching users needs root of the initial user namespace")
+        return
+    rfs = Rootfs("notify-owner", CONF, {})
+
+    def svc(name, script, body):
+        write(rfs.path(f"etc/graninit/services.d/{name}.gran"), sh_unit(rfs, name, script, body))
+
+    # Not root, and ready only by what it sends itself.
+    svc("owned", """
+/bin/graninit bench sdnotify "$NOTIFY_SOCKET" 'STATUS=up' 'READY=1'; echo $? > /marks/owned-send
+exec /bin/busybox sleep 1000
+""", 'user = "svc"\nready = "notify"\nready_timeout_ms = 30000')
+    svc("after-owned", "echo ran > /marks/after-owned; exec /bin/busybox sleep 1000", 'needs = ["owned"]')
+    # Waits for a READY=1 that only somebody else sends.
+    svc("victim", """
+echo up > /marks/victim-up
+exec /bin/busybox sleep 1000
+""", 'user = "svc"\nready = "notify"\nready_timeout_ms = 30000')
+    svc("after-victim", "echo ran > /marks/after-victim; exec /bin/busybox sleep 1000", 'needs = ["victim"]')
+    # Another user speaks for the victim.
+    svc("intruder", """
+while [ ! -S /run/graninit/notify/victim ]; do /bin/busybox sleep 0.02; done
+/bin/graninit bench sdnotify /run/graninit/notify/victim 'READY=1' 2> /marks/intruder-err; echo $? > /marks/intruder-rc
+exec /bin/busybox sleep 1000
+""", 'user = "nobody"')
+    # A watchdog service that is not root pets it.
+    svc("pets", """
+echo up >> /marks/pets-up
+while :; do /bin/graninit bench sdnotify "$NOTIFY_SOCKET" WATCHDOG=1; /bin/busybox sleep 0.1; done
+""", 'user = "svc"\nwatchdog_ms = 500\nrestart = "always"')
+    m = Machine(rfs)
+    rfs.marks(["owned-send", "after-owned", "victim-up", "intruder-rc", "pets-up"], timeout=8)
+    # Released by what it sent, not by the 30 s fallback.
+    check(open(rfs.mark("owned-send")).read().strip() == "0", f"a unit that is not root could not send to NOTIFY_SOCKET: {open(rfs.mark('owned-send')).read()!r}")
+    check(m.status("owned")["state"] == "running", f"owned: {m.status('owned')}")
+    st = os.stat(rfs.path("run/graninit/notify/owned"))
+    check(st.st_uid == 991 and st.st_gid == 991 and (st.st_mode & 0o7777) == 0o600, f"NOTIFY_SOCKET owner/mode: {st.st_uid}:{st.st_gid} {oct(st.st_mode)}")
+    ds = os.stat(rfs.path("run/graninit/notify"))
+    check(ds.st_mode & 0o005 == 0o005, f"/run/graninit/notify must stay traversable: {oct(ds.st_mode)}")
+    # Another user's READY=1 does not release what waits for the victim.
+    check(open(rfs.mark("intruder-rc")).read().strip() != "0", "another user sent to someone else's NOTIFY_SOCKET")
+    time.sleep(0.4)
+    check(m.status("victim")["state"] == "starting" and not os.path.exists(rfs.mark("after-victim")), f"spoofed READY=1 released the victim's dependents: {m.status('victim')}")
+    # The pets arrive: no restarts in several watchdog periods.
+    time.sleep(1.2)
+    check(m.status("pets")["restarts"] == 0, f"a non-root service could not pet its watchdog: {m.status('pets')}")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for NOTIFY_SOCKET: {s}")
+
+
 def socket_activation(t):
     """sockets: bound by PID 1, passed as fds 3.. with LISTEN_*, started on demand."""
     import socket as pysock
@@ -1942,6 +2064,8 @@ def socket_activation(t):
             ('/bin/busybox ls /proc/self/fd > /marks/nsvc-fds; /bin/graninit bench sdnotify "$NOTIFY_SOCKET" READY=1; echo up > /marks/nsvc-up; exec /bin/busybox sleep 300')).replace('"', '\\"')),
         "after-nsvc.gran": daemon("after-nsvc", 'needs = ["nsvc"]'),
         "bad.gran": unit("bad", 'exec = ["/bin/sleep"]\nsockets = [{ listen = "unix:/marks/in-the-way" }]'),
+        # H3: ends at once without reading what woke it, which is still there to wake it again.
+        "spin.gran": unit("spin", 'exec = ["/bin/sh", "-c", "echo up >> /marks/spin-up"]\nrestart = "never"\nsockets = [{ listen = "unixgram:/marks/spin.sock", mode = "0666" }]'),
     }
     rfs = Rootfs("sockets", CONF, units)
     write(rfs.path("marks/in-the-way"), "a file that must stay")
@@ -2016,6 +2140,14 @@ def socket_activation(t):
     while time.monotonic() < deadline and not (m.status("eager")["state"] == "running" and m.status("eager")["pid"] != pid):
         time.sleep(0.02)
     check(m.status("eager")["state"] == "running" and m.status("eager")["pid"] != pid, f"eager was not restarted: {m.status('eager')}")
+    # H3: a unit that ends at once, leaving its datagram queued, is not started in a tight loop.
+    d = pysock.socket(pysock.AF_UNIX, pysock.SOCK_DGRAM)
+    d.sendto(b"never read", rfs.path("marks/spin.sock"))
+    d.close()
+    time.sleep(1.5)
+    starts = open(rfs.mark("spin-up")).read().count("up")
+    check(3 <= starts <= 14, f"spin was started {starts} times in 1.5 s (a backoff gives about 6, a tight loop hundreds)")
+    check(m.status("spin")["state"] in ("listening", "done", "stopped", "running"), f"spin: {m.status('spin')}")
     s = m.stats()
     check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for sockets: {s}")
 
@@ -2229,6 +2361,19 @@ def admin_cli_and_live_logs(t):
 
 def process_sandboxing(t):
     """no_new_privs, capabilities, private_tmp, protect_system, read_only/read_write paths."""
+    def cwd_script(name, where):
+        return """
+{ echo x > relfile; } 2> /marks/NAME-rel-err; echo $? > /marks/NAME-rel
+{ echo x > WHERE/absfile; } 2> /marks/NAME-abs-err; echo $? > /marks/NAME-abs
+""".replace("NAME", name).replace("WHERE", where)
+
+    def data_script(name):
+        return """
+{ echo x > /data/file; } 2> /marks/NAME-top-err; echo $? > /marks/NAME-top
+{ echo x > /data/ro/file; } 2> /marks/NAME-ro-err; echo $? > /marks/NAME-ro
+{ echo x > /data/ro/sub/file; } 2> /marks/NAME-sub-err; echo $? > /marks/NAME-sub
+""".replace("NAME", name)
+
     def run(label, conf):
         scripts = []
 
@@ -2238,33 +2383,67 @@ def process_sandboxing(t):
 
         report = """
 /bin/busybox grep -E 'NoNewPrivs|CapBnd|CapAmb|CapEff|CapPrm' /proc/self/status > /marks/NAME-caps
-echo x > /tmp/private-file 2> /dev/null; echo $? > /marks/NAME-tmp
+{ echo x > /tmp/private-file; } 2> /marks/NAME-tmp-err; echo $? > /marks/NAME-tmp
 { echo x > /etc/forbidden; } 2> /marks/NAME-etc-err; echo $? > /marks/NAME-etc
 echo x > /marks/NAME-rw-ok; echo $? > /marks/NAME-rw
-echo x > /sub/file 2> /dev/null; echo $? > /marks/NAME-sub
-echo x > /ro/file 2> /dev/null; echo $? > /marks/NAME-ro
-echo x > /root/file 2> /dev/null; echo $? > /marks/NAME-root
+{ echo x > /sub/file; } 2> /marks/NAME-sub-err; echo $? > /marks/NAME-sub
+{ echo x > /ro/file; } 2> /marks/NAME-ro-err; echo $? > /marks/NAME-ro
+{ echo x > /root/file; } 2> /marks/NAME-root-err; echo $? > /marks/NAME-root
 """
         units = {
-            "prep.gran": unit("prep", 'exec = ["/bin/sh", "-c", "/bin/busybox mount -t tmpfs tmpfs /sub"]\ntype = "oneshot"'),
+            "prep.gran": unit("prep", 'exec = ["/bin/sh", "/prep.sh"]\ntype = "oneshot"'),
             "strict.gran": probe_script("strict", 'protect_system = "strict"\nprivate_tmp = true\nread_write_paths = ["/marks"]\ncap_bounding = []\n', report.replace("NAME", "strict")),
             "holes.gran": probe_script("holes", 'protect_system = "strict"\nread_write_paths = ["/marks", "/sub"]\nread_only_paths = ["/ro"]\n', report.replace("NAME", "holes")),
             "full.gran": probe_script("full", 'protect_system = "full"\n', report.replace("NAME", "full")),
             "plain.gran": probe_script("plain", "", report.replace("NAME", "plain")),
-            "caps.gran": probe_script("caps", 'user = "svc"\ncap_bounding = ["CAP_NET_BIND_SERVICE"]\ncap_ambient = ["CAP_NET_BIND_SERVICE"]\n', report.replace("NAME", "caps")),
+            **({"caps.gran": probe_script("caps", 'user = "svc"\ncap_bounding = ["CAP_NET_BIND_SERVICE"]\ncap_ambient = ["CAP_NET_BIND_SERVICE"]\n', report.replace("NAME", "caps"))} if real_root() else {}),
             "nnp.gran": probe_script("nnp", "no_new_privs = true\n", report.replace("NAME", "nnp")),
+            # H1: the working directory is entered after the mounts, so a relative
+            # path from it meets the read-only bind mounts, not what is below them.
+            "cwdfull.gran": probe_script("cwdfull", 'protect_system = "full"\nchdir = "/etc"\n', cwd_script("cwdfull", "/etc")),
+            "cwdro.gran": probe_script("cwdro", 'read_only_paths = ["/ro"]\nchdir = "/ro"\n', cwd_script("cwdro", "/ro")),
+            "cwdstrict.gran": probe_script("cwdstrict", 'protect_system = "strict"\nread_write_paths = ["/marks"]\nchdir = "/usr"\n', cwd_script("cwdstrict", "/usr")),
+            # M3: a mount that was read-only before the sandbox stays so in a hole
+            # around it, and in a hole made in it.
+            "datarw.gran": probe_script("datarw", 'protect_system = "strict"\nread_write_paths = ["/marks", "/data"]\n', data_script("datarw")),
+            "dataro.gran": probe_script("dataro", 'protect_system = "strict"\nread_write_paths = ["/marks", "/data/ro"]\n', data_script("dataro")),
+            "datasub.gran": probe_script("datasub", 'protect_system = "strict"\nread_write_paths = ["/marks", "/data/ro/sub"]\n', data_script("datasub")),
         }
+        # H2: a symbolic link anywhere in a configured path (/lnk -> etc) fails the
+        # unit before it runs, instead of aiming the bind mount.
+        refused = {
+            "lnkrw": 'protect_system = "strict"\nread_write_paths = ["/marks", "/lnk"]\n',
+            "lnkro": 'read_only_paths = ["/lnk"]\n',
+            "lnkmid": 'read_only_paths = ["/lnk/inner"]\n',
+            "lnkmidrw": 'protect_system = "strict"\nread_write_paths = ["/marks", "/lnk/inner"]\n',
+            "lnklast": 'protect_system = "strict"\nread_write_paths = ["/marks", "/etc/lastlink"]\n',
+        }
+        for name, body in refused.items():
+            units[name + ".gran"] = probe_script(name, body, "echo ran > /marks/%s-ran; { echo x > /etc/%s-file; } 2> /marks/%s-etc-err; echo $? > /marks/%s-etc" % (name, name, name, name))
         rfs = Rootfs("sandbox-" + label, conf, units)
-        for d in ("sub", "ro"):
+        for d in ("sub", "ro", "data", "usr", "etc/inner"):
             os.makedirs(rfs.path(d), exist_ok=True)
+        os.symlink("etc", rfs.path("lnk"))
+        os.symlink("../ro", rfs.path("etc/lastlink"))
+        write(rfs.path("prep.sh"), """#!/bin/sh
+set -e
+/bin/busybox mount -t tmpfs tmpfs /sub
+/bin/busybox mount -t tmpfs tmpfs /data
+/bin/busybox mkdir /data/ro
+/bin/busybox mount -t tmpfs tmpfs /data/ro
+/bin/busybox mkdir /data/ro/sub
+# Read-only as a mount, not as a file system: only this flag can be undone from below.
+/bin/busybox mount --bind /data/ro /data/ro
+/bin/busybox mount -o remount,bind,ro /data/ro
+""", 0o755)
         for name, script in scripts:
             write(rfs.path(name + ".sh"), "#!/bin/sh\n" + script.strip("\n") + "\n", 0o755)
         m = Machine(rfs)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and m.ctl("ping").returncode != 0:
             time.sleep(0.02)
-        done = ["strict", "holes", "full", "plain", "caps", "nnp"]
-        for n in done:
+        done = ["strict", "holes", "full", "plain", "nnp", "cwdfull", "cwdro", "cwdstrict", "datarw", "dataro", "datasub"] + (["caps"] if real_root() else [])
+        for n in done + list(refused):
             m.wait_state(n, ("done", "failed"), timeout=10)
         for n in done:
             check(m.status(n)["state"] == "done", f"{label}: {n}: {m.status(n)}")
@@ -2294,15 +2473,35 @@ echo x > /root/file 2> /dev/null; echo $? > /marks/NAME-root
         # protect_system = full: /etc read-only, the rest as before.
         check(code("full-etc") != 0 and code("full-root") == 0 and code("full-sub") == 0, f"{label}: full")
         # Capabilities: only CAP_NET_BIND_SERVICE (bit 10), as ambient too.
-        c = caps("caps")
-        check(c["CapBnd"] == "0000000000000400" and c["CapAmb"] == "0000000000000400" and c["CapEff"] == "0000000000000400", f"{label}: caps {c}")
+        if real_root():
+            c = caps("caps")
+            check(c["CapBnd"] == "0000000000000400" and c["CapAmb"] == "0000000000000400" and c["CapEff"] == "0000000000000400", f"{label}: caps {c}")
         check(caps("nnp")["NoNewPrivs"] == "1", f"{label}: no_new_privs")
+        # H1: relative and absolute writes from the working directory meet the same read-only mount.
+        for n in ("cwdfull", "cwdro", "cwdstrict"):
+            check(code(n + "-abs") != 0, f"{label}: {n}: an absolute path is writable")
+            check(code(n + "-rel") != 0, f"{label}: {n}: a path relative to the working directory wrote through the read-only mount")
+        for leaked in ("etc/relfile", "ro/relfile", "usr/relfile", "etc/absfile", "ro/absfile"):
+            check(not os.path.exists(rfs.path(leaked)), f"{label}: {leaked} was written")
+        # H2: the unit is refused, never started, and nothing was made writable or read-only through the link.
+        for n in refused:
+            st = m.status(n)
+            check(st["state"] == "failed" and "sandbox" in st["last"], f"{label}: {n} through a symlink: {st}")
+            check(not os.path.exists(rfs.mark(n + "-ran")), f"{label}: {n} ran in a sandbox that was aimed through a symlink")
+            check(not os.path.exists(rfs.path(f"etc/{n}-file")), f"{label}: {n} wrote /etc/{n}-file")
+        # M3: what was read-only before stays read-only.
+        check(code("datarw-top") == 0, f"{label}: /data (a hole) is not writable")
+        check(code("datarw-ro") != 0, f"{label}: a read-only mount inside a hole was made writable")
+        check(code("dataro-ro") != 0, f"{label}: a hole in a read-only mount made it writable")
+        check(code("datasub-sub") != 0 and code("datasub-ro") != 0, f"{label}: a hole at a directory of a read-only mount made it writable (sub {text('datasub-sub')} mount {text('datasub-ro')})")
+        check(not os.path.exists(rfs.path("data/file")) and not os.path.exists(rfs.path("data/ro/file")) and not os.path.exists(rfs.path("data/ro/sub/file")), f"{label}: files in /data")
         s = m.stats()
         check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"{label}: PID 1 allocated for sandboxing: {s}")
         m.stop()
 
     run("setattr", CONF)
     run("mountinfo", CONF.replace("debug = true", "debug = true\nsandbox_mount_setattr = false"))
+    run("walk", CONF.replace("debug = true", "debug = true\nsandbox_openat2 = false"))
 
 
 def watchdog_restart(t):
@@ -2442,6 +2641,8 @@ SCENARIOS = [
     cmdline_overrides,
     named_targets,
     hooks_and_conditions,
+    hook_timeouts,
+    notify_socket_ownership,
     socket_activation,
     user_supervisor_session,
     admin_cli_and_live_logs,

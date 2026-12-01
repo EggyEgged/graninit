@@ -81,6 +81,7 @@ pub mod nr {
     pub const EPOLL_WAIT: usize = 232;
     pub const EPOLL_CTL: usize = 233;
     pub const OPENAT: usize = 257;
+    pub const OPENAT2: usize = 437;
     pub const MKDIRAT: usize = 258;
     pub const NEWFSTATAT: usize = 262;
     pub const UNLINKAT: usize = 263;
@@ -236,6 +237,7 @@ impl Errno {
     pub const FAULT: Errno = Errno(14);
     pub const BUSY: Errno = Errno(16);
     pub const EXIST: Errno = Errno(17);
+    pub const XDEV: Errno = Errno(18);
     pub const ISDIR: Errno = Errno(21);
     pub const INVAL: Errno = Errno(22);
     pub const NFILE: Errno = Errno(23);
@@ -278,6 +280,7 @@ impl Errno {
             Errno::PIPE => "EPIPE",
             Errno::RANGE => "ERANGE",
             Errno::NAMETOOLONG => "ENAMETOOLONG",
+            Errno::XDEV => "EXDEV",
             Errno::NOSYS => "ENOSYS",
             Errno::NOTEMPTY => "ENOTEMPTY",
             Errno::NOTDIR => "ENOTDIR",
@@ -1265,6 +1268,104 @@ pub unsafe fn openat_c(dirfd: RawFd, path: *const u8, flags: i32) -> Res<RawFd> 
     unsafe { ck(sc4(nr::OPENAT, dirfd as usize, path as usize, flags as usize, 0)) }.map(|fd| fd as RawFd)
 }
 
+/// `openat2(2)` `resolve` bits (`linux/openat2.h`).
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const SIZEOF_OPEN_HOW: usize = 24;
+/// `AT_EMPTY_PATH`: the descriptor itself is the file.
+pub const AT_EMPTY_PATH: usize = 0x1000;
+
+/// `struct open_how` of openat2(2).
+#[repr(C)]
+pub struct OpenHow {
+    pub flags: u64,
+    pub mode: u64,
+    pub resolve: u64,
+}
+
+/// `openat2(2)` on a NUL-terminated path, no stack buffer. `ENOSYS` before
+/// Linux 5.6.
+///
+/// # Safety
+/// `path` must point at a NUL-terminated string.
+pub unsafe fn openat2_c(dirfd: RawFd, path: *const u8, how: &OpenHow) -> Res<RawFd> {
+    unsafe { ck(sc4(nr::OPENAT2, dirfd as usize, path as usize, how as *const OpenHow as usize, SIZEOF_OPEN_HOW)) }.map(|fd| fd as RawFd)
+}
+
+/// Opens `name` inside `dirfd` (an `O_CLOEXEC` descriptor) with the `RESOLVE_*`
+/// restrictions `resolve`; `None` where the kernel has no `openat2`.
+pub fn openat2(dirfd: RawFd, name: &[u8], flags: i32, resolve: u64) -> Option<Res<RawFd>> {
+    let how = OpenHow { flags: (flags | o::CLOEXEC) as u64, mode: 0, resolve };
+    match with_path(name, |p| unsafe { openat2_c(dirfd, p, &how) }) {
+        Err(Errno::NOSYS) => None,
+        r => Some(r),
+    }
+}
+
+/// Opens directory `name` inside `dirfd` the way [`open_dir_nofollow`] does,
+/// and also refuses to enter another mount, bind mounts of the same file
+/// system included (`EXDEV`). Kernels without `openat2` cannot tell a bind
+/// mount apart, so there only the callers' own device check applies.
+pub fn open_dir_noxdev(dirfd: RawFd, name: &[u8], flags: i32) -> Res<RawFd> {
+    match openat2(dirfd, name, flags | o::DIRECTORY, RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS) {
+        Some(Err(Errno::LOOP)) => Err(Errno::LOOP),
+        Some(r) => r,
+        None => open_dir_nofollow(dirfd, name, flags),
+    }
+}
+
+/// Whether the `O_PATH` descriptor `fd` is a symbolic link (`readlinkat` of
+/// the empty name, which the kernel answers with `ENOENT` for anything else;
+/// nothing is stored beyond one byte).
+pub fn fd_is_symlink(fd: RawFd) -> Res<bool> {
+    let mut b = 0u8;
+    match unsafe { ck(sc4(nr::READLINKAT, fd as usize, b"\0".as_ptr() as usize, &mut b as *mut u8 as usize, 1)) } {
+        Ok(_) => Ok(true),
+        Err(Errno::INVAL) | Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// `readlink(2)` of a NUL-terminated path into `buf`; the length, or
+/// `ENAMETOOLONG` when it did not fit whole.
+///
+/// # Safety
+/// `path` must point at a NUL-terminated string.
+pub unsafe fn readlink_c(path: *const u8, buf: &mut [u8]) -> Res<usize> {
+    let n = unsafe { ck(sc4(nr::READLINKAT, AT_FDCWD as usize, path as usize, buf.as_mut_ptr() as usize, buf.len()))? };
+    if n >= buf.len() {
+        return Err(Errno::NAMETOOLONG);
+    }
+    Ok(n)
+}
+
+/// `/proc/self/fd/<fd>` and a NUL in `buf`: a path that names what the
+/// descriptor holds, for `mount(2)` and friends (which have no `*at` form).
+pub fn fd_path(fd: RawFd, buf: &mut [u8; 32]) -> *const u8 {
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 10];
+    let mut n = 0;
+    let mut v = fd as u32;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut at = PREFIX.len();
+    while n > 0 {
+        n -= 1;
+        buf[at] = digits[n];
+        at += 1;
+    }
+    buf[at] = 0;
+    buf.as_ptr()
+}
+
 /// `renameat(2)`.
 pub fn renameat(olddir: RawFd, old: &[u8], newdir: RawFd, new: &[u8]) -> Res<()> {
     with_path(old, |a| with_path(new, |b| unsafe { ck(sc4(nr::RENAMEAT, olddir as usize, a as usize, newdir as usize, b as usize)) })).map(|_| ())
@@ -1657,6 +1758,15 @@ pub fn ioctl_us(fd: RawFd, req: usize, arg: usize) -> Res<usize> {
 #[cfg(test)]
 pub(crate) fn still_open(fd: RawFd, was: &Stat) -> bool {
     matches!(fstat(fd), Ok(now) if (now.dev, now.ino) == (was.dev, was.ino))
+}
+
+/// Tests only: the calling thread gets a mount namespace of its own, with
+/// nothing propagating out of it (what a test mounts goes away with the
+/// thread). `false` where that is not permitted (not root, or not in a user
+/// namespace): such a test then has nothing to check and returns.
+#[cfg(test)]
+pub(crate) fn private_mount_ns() -> bool {
+    unshare(CLONE_NEWNS).is_ok() && mount(None, b"/", None, MS_REC | MS_PRIVATE, None).is_ok()
 }
 
 #[cfg(test)]

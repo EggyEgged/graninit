@@ -42,14 +42,26 @@ impl Table {
     /// Applies a drop-in over this table, key by key: a scalar or array
     /// replaces the earlier value (an empty array clears it), a non-empty
     /// inline table (`env`) is merged entry by entry and an empty one clears.
-    pub fn merge_overlay(&mut self, overlay: Table) {
+    ///
+    /// Nesting deeper than [`MAX_NEST`] is an error, not a stack overflow
+    /// (the parser refuses such documents; this holds for tables built any
+    /// other way).
+    pub fn merge_overlay(&mut self, overlay: Table) -> Result<(), String> {
+        self.merge_at(overlay, 0)
+    }
+
+    fn merge_at(&mut self, overlay: Table, depth: u32) -> Result<(), String> {
+        if depth > MAX_NEST {
+            return Err(format!("tables nested more than {MAX_NEST} deep"));
+        }
         for (key, value) in overlay.entries {
             match (self.get_mut(&key), value) {
-                (Some(Value::Table(base)), Value::Table(over)) if !over.entries.is_empty() => base.merge_overlay(over),
+                (Some(Value::Table(base)), Value::Table(over)) if !over.entries.is_empty() => base.merge_at(over, depth + 1)?,
                 (Some(slot), value) => *slot = value,
                 (None, value) => self.entries.push((key, value)),
             }
         }
+        Ok(())
     }
 
     fn insert(&mut self, key: String, value: Value) -> Result<(), String> {
@@ -65,12 +77,19 @@ pub type PResult<T> = Result<T, String>;
 
 /// Parses one document. Errors read `line:column: message`.
 pub fn parse(src: &[u8]) -> PResult<Table> {
-    Parser { src, pos: 0 }.document()
+    Parser { src, pos: 0, depth: 0 }.document()
 }
+
+/// Deepest nesting of arrays and inline tables. Every level is a stack frame
+/// of the parser (and later of the drop, clone and merge of the tree) in PID
+/// 1, which a few hundred KiB of `[` in a unit file must not overflow.
+pub const MAX_NEST: u32 = 32;
 
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    /// Arrays and inline tables open at this point.
+    depth: u32,
 }
 
 fn is_bare_key_byte(b: u8) -> bool {
@@ -241,13 +260,16 @@ impl<'a> Parser<'a> {
     fn value(&mut self) -> PResult<Value> {
         match self.peek() {
             Some(b'"') | Some(b'\'') => self.string().map(Value::Str),
-            Some(b'[') => {
+            Some(b'[') | Some(b'{') => {
+                if self.depth >= MAX_NEST {
+                    return self.fail(self.pos, "arrays and tables nested too deeply");
+                }
+                self.depth += 1;
+                let open = self.src[self.pos];
                 self.pos += 1;
-                self.array()
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                self.inline_table()
+                let r = if open == b'[' { self.array() } else { self.inline_table() };
+                self.depth -= 1;
+                r
             }
             Some(b't') if self.starts_with(b"true") => {
                 self.pos += 4;
@@ -601,6 +623,8 @@ pub struct UnitCfg {
     pub kill_mode: KillMode,
     pub ready: Ready,
     pub ready_timeout_ms: u32,
+    /// How long an `exec_pre`, `exec_post` or `exec_reload` command may run (0: for ever).
+    pub hook_timeout_ms: u32,
     pub output: Output,
     /// TTY the process gets as its controlling terminal and standard I/O.
     pub tty: Option<String>,
@@ -1051,6 +1075,7 @@ impl UnitCfg {
             kill_mode: KillMode::Group,
             ready: Ready::Spawn,
             ready_timeout_ms: 10_000,
+            hook_timeout_ms: 30_000,
             output: Output::Log,
             tty: None,
             oom_score_adj: None,
@@ -1101,6 +1126,8 @@ pub struct GlobalCfg {
     pub watchdog_device: String,
     /// Use mount_setattr(2) to make mount trees read-only (else mountinfo).
     pub sandbox_mount_setattr: bool,
+    /// Use openat2(2) to open sandbox paths without symlinks (else component by component).
+    pub sandbox_openat2: bool,
     pub ctrl_alt_del: CtrlAltDel,
     pub shutdown_timeout_ms: u32,
     pub final_timeout_ms: u32,
@@ -1125,6 +1152,7 @@ impl Default for GlobalCfg {
             watchdog_sec: 0,
             watchdog_device: "/dev/watchdog".to_string(),
             sandbox_mount_setattr: true,
+            sandbox_openat2: true,
             ctrl_alt_del: CtrlAltDel::Reboot,
             shutdown_timeout_ms: 5_000,
             final_timeout_ms: 1_000,
@@ -1435,6 +1463,7 @@ impl GlobalCfg {
                                 cfg.watchdog_device = d.to_string();
                             }
                             "sandbox_mount_setattr" => cfg.sandbox_mount_setattr = want_bool(&key, &v, &w)?,
+                            "sandbox_openat2" => cfg.sandbox_openat2 = want_bool(&key, &v, &w)?,
                             "default_target" => {
                                 let n = want_str(&key, &v, &w)?;
                                 if !is_valid_name(n) {
@@ -1683,6 +1712,7 @@ impl UnitCfg {
                     }
                 }
                 "ready_timeout_ms" => u.ready_timeout_ms = want_ms(&key, &v, &w())?,
+                "hook_timeout_ms" => u.hook_timeout_ms = want_ms(&key, &v, &w())?,
                 "output" => {
                     u.output = match want_str(&key, &v, &w())? {
                         "log" => Output::Log,
@@ -2090,13 +2120,57 @@ cgroup_delegate = true
         let parse_tbl = |s: &str| parse(s.as_bytes()).unwrap();
         let mut base = parse_tbl("[a]\nexec = [\"/bin/x\"]\nrestart = \"always\"\nneeds = [\"p\", \"q\"]\nenv = { A = \"1\", B = \"2\" }\n");
         let Some(Value::Table(a)) = base.get_mut("a") else { panic!() };
-        a.merge_overlay(parse_tbl("restart = \"never\"\nneeds = []\nenv = { B = \"3\", C = \"4\" }\nnice = 5\n"));
+        a.merge_overlay(parse_tbl("restart = \"never\"\nneeds = []\nenv = { B = \"3\", C = \"4\" }\nnice = 5\n")).unwrap();
         let u = UnitCfg::from_table("a", a.clone(), "f").unwrap();
         assert_eq!((u.restart, u.nice), (Restart::Never, Some(5)));
         assert!(u.needs.is_empty(), "an empty array clears");
         assert_eq!(u.env, vec![("A".to_string(), "1".to_string()), ("B".to_string(), "3".to_string()), ("C".to_string(), "4".to_string())]);
-        a.merge_overlay(parse_tbl("env = {}\n"));
+        a.merge_overlay(parse_tbl("env = {}\n")).unwrap();
         assert!(UnitCfg::from_table("a", a.clone(), "f").unwrap().env.is_empty(), "an empty table clears env");
+    }
+
+    #[test]
+    fn hook_timeout_and_sandbox_openat2_keys() {
+        let unit = |body: &str| {
+            let doc = parse(format!("[a]\nexec = [\"/bin/true\"]\n{body}").as_bytes()).unwrap();
+            let Value::Table(t) = doc.entries[0].1.clone() else { panic!() };
+            UnitCfg::from_table("a", t, "t")
+        };
+        assert_eq!(unit("").unwrap().hook_timeout_ms, 30_000, "a helper command gets 30 s by default");
+        assert_eq!(unit("hook_timeout_ms = 250\n").unwrap().hook_timeout_ms, 250);
+        assert_eq!(unit("hook_timeout_ms = 0\n").unwrap().hook_timeout_ms, 0, "0: no limit");
+        assert!(unit("hook_timeout_ms = \"soon\"\n").is_err());
+        assert!(GlobalCfg::default().sandbox_openat2);
+        let g = GlobalCfg::from_table(parse(b"[graninit]\nsandbox_openat2 = false\n").unwrap(), "c").unwrap();
+        assert!(!g.sandbox_openat2);
+    }
+
+    #[test]
+    fn nesting_is_bounded_in_the_parser_and_in_the_merge() {
+        // Far deeper than a test thread's stack could take, were it followed.
+        for (open, close) in [("[", "]"), ("{ a = ", " }")] {
+            let ok = format!("k = {}1{}\n", open.repeat(MAX_NEST as usize), close.repeat(MAX_NEST as usize));
+            assert!(parse(ok.as_bytes()).is_ok(), "{MAX_NEST} levels are fine");
+            let deep = format!("k = {}1{}\n", open.repeat(MAX_NEST as usize + 1), close.repeat(MAX_NEST as usize + 1));
+            let e = parse(deep.as_bytes()).unwrap_err();
+            assert!(e.contains("nested too deeply"), "{e}");
+            let huge = format!("k = {}", open.repeat(200_000));
+            assert!(parse(huge.as_bytes()).unwrap_err().contains("nested too deeply"));
+        }
+        // The merge of tables built some other way.
+        let mut t = Table::default();
+        for _ in 0..MAX_NEST + 8 {
+            t = Table { entries: vec![("a".to_string(), Value::Table(t))] };
+        }
+        let mut base = t.clone();
+        let e = base.merge_overlay(t).unwrap_err();
+        assert!(e.contains("nested more than"), "{e}");
+        // Deep, but within the limit, merges.
+        let mut shallow = Table::default();
+        for _ in 0..MAX_NEST - 1 {
+            shallow = Table { entries: vec![("a".to_string(), Value::Table(shallow))] };
+        }
+        shallow.clone().merge_overlay(shallow).unwrap();
     }
 
     #[test]

@@ -44,6 +44,7 @@ C_EXPR = {
     "STAT_OFF_SIZE": "offsetof(struct stat, st_size)",
     "IFLA_IFNAME": "(int)IFLA_IFNAME",  # an enum, not a macro
     "KCMP_VM": "(int)KCMP_VM",  # an enum too
+    "SIZEOF_OPEN_HOW": "sizeof(struct open_how)",
     "SIZEOF_NLMSGHDR": "sizeof(struct nlmsghdr)",
     "SIZEOF_IFINFOMSG": "sizeof(struct ifinfomsg)",
     "SIZEOF_NLMSGERR": "sizeof(struct nlmsgerr)",
@@ -70,6 +71,12 @@ UNVERIFIED = {
     "MOUNT_ATTR_RDONLY": (0x1,),
     "AT_RECURSIVE": (0x8000,),
     "SIZEOF_MOUNT_ATTR": (32,),
+    # linux/include/uapi/linux/openat2.h, arch syscall tables (kernel 5.6).
+    "nr::OPENAT2": (437,),
+    "RESOLVE_NO_XDEV": (0x1,),
+    "RESOLVE_NO_MAGICLINKS": (0x2,),
+    "RESOLVE_NO_SYMLINKS": (0x4,),
+    "SIZEOF_OPEN_HOW": (24,),
     # linux/include/linux/magic.h
     "DEVTMPFS_MAGIC": (0x9FA2,),
     # linux/include/linux/proc_ns.h (also visible as `readlink /proc/1/ns/pid`
@@ -128,6 +135,9 @@ C_HEADERS = r"""
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <time.h>
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
 """
 
 INT = r"(0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9_]+)"

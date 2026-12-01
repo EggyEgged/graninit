@@ -961,9 +961,6 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
         Err(e) => e.0 as u32,
     };
     c.setup.oom_error.store(oom, Ordering::Release);
-    if let Some(dir) = &c.setup.chdir {
-        sys::chdir(dir).map_err(at(Stage::Chdir))?;
-    }
     if let Some(mask) = c.setup.umask {
         sys::umask(mask);
     }
@@ -975,7 +972,14 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
     // capabilities that must survive it.
     if let Some(sb) = c.setup.sandbox.as_deref() {
         sb.mounts().map_err(at(Stage::Sandbox))?;
-        sb.caps_before_user_switch(c.setup.user.is_some());
+        sb.caps_before_user_switch(c.setup.user.is_some()).map_err(at(Stage::Sandbox))?;
+    }
+    // After the mounts: a directory entered before them stays on the mount
+    // it was on, below the read-only bind mounts laid over its path, and a
+    // relative path from it would write straight through them. Still before
+    // the user switch, as root.
+    if let Some(dir) = &c.setup.chdir {
+        sys::chdir(dir).map_err(at(Stage::Chdir))?;
     }
     if let Some((uid, gid, groups)) = &c.setup.user {
         sys::setgroups(groups).map_err(at(Stage::SetGroups))?;

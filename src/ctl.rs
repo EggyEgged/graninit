@@ -150,6 +150,10 @@ impl Manager {
                 let _ = sys::mkdirs(dir.as_bytes(), 0o755);
             }
             let _ = sys::mkdir(notify.as_bytes(), 0o755);
+            // Services that are not root reach their own NOTIFY_SOCKET (0600,
+            // theirs) through here: traversable whatever PID 1's umask was.
+            let _ = sys::chmod_path(dir.as_bytes(), 0o755);
+            let _ = sys::chmod_path(notify.as_bytes(), 0o755);
         }
         let fd = sys::socket(sys::SOCK_SEQPACKET)?;
         sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_SNDBUF, 256 << 10)?;

@@ -344,6 +344,12 @@ impl Manager {
                 None => {}
             }
         }
+        for u in &self.units {
+            if u.hook_deadline != 0 {
+                let ms_left = u.hook_deadline.saturating_sub(now) / 1_000_000;
+                earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+            }
+        }
         if let Some(at) = self.ctl_deadline() {
             let ms_left = at.saturating_sub(now) / 1_000_000;
             earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
@@ -376,6 +382,9 @@ impl Manager {
         self.ctl_expire(now);
         let mut real_cache: Option<u64> = None;
         for idx in 0..self.units.len() as u32 {
+            if self.units[idx as usize].hook_deadline != 0 && self.units[idx as usize].hook_deadline <= now {
+                self.hook_expired(idx);
+            }
             let due = match self.units[idx as usize].timer {
                 Some((Timer::Cron, at)) => {
                     let real = *real_cache.get_or_insert_with(|| time::realtime_ns().max(0) as u64);
@@ -394,6 +403,12 @@ impl Manager {
             dbg!(self, "timer {kind:?} for {}", self.units[idx as usize].cfg.name);
             match kind {
                 Timer::Restart => self.pending.push(idx),
+                Timer::Relisten => {
+                    // Still nobody's: listen again (a unit started meanwhile has them).
+                    if self.units[idx as usize].state == State::Listening && self.shutdown.is_none() {
+                        self.watch_socks(idx, true);
+                    }
+                }
                 Timer::Watchdog => self.watchdog_expired(idx),
                 Timer::Scheduled | Timer::Cron => {
                     if self.units[idx as usize].pid == 0 && self.units[idx as usize].want {
@@ -813,7 +828,37 @@ impl Manager {
             let _ = sys::kill_group(u.hook_pid, sys::SIGKILL);
         }
         u.hook_pid = 0;
+        u.hook_deadline = 0;
         u.hook = Hook::None;
+    }
+
+    /// A helper command that outstayed `hook_timeout_ms`: its process group
+    /// is killed and it counts as failed (or, for `-` commands, as done). Its
+    /// exit, when it is reaped, means nothing.
+    fn hook_expired(&mut self, idx: u32) {
+        let u = &mut self.units[idx as usize];
+        u.hook_deadline = 0;
+        let hook = u.hook;
+        if u.hook_pid <= 0 || hook == Hook::None {
+            return;
+        }
+        let _ = sys::kill_group(u.hook_pid, sys::SIGKILL);
+        u.hook_pid = 0;
+        u.hook = Hook::None;
+        let mut buf = [0u8; 256];
+        let mut out = Out::new(&mut buf);
+        out.push_str(&self.units[idx as usize].cfg.name);
+        out.push_str(": ");
+        out.push_str(hook_name(hook));
+        out.push_str(" timed out after ");
+        out.uint(self.units[idx as usize].cfg.hook_timeout_ms as u64);
+        out.push_str(" ms; killed");
+        self.error(out.as_bytes());
+        if self.hook_ignores(idx, hook) {
+            self.hook_done(idx, hook);
+        } else {
+            self.hook_failed(idx, hook, Last::Signal(sys::SIGKILL));
+        }
     }
 
     fn hook_count(&self, idx: u32, kind: Hook) -> usize {
@@ -886,9 +931,11 @@ impl Manager {
         let pid = unsafe { &*setup }.spawn(&fds, None, true)?;
         self.pids.insert(pid, idx | crate::manager::HOOK_BIT);
         self.live += 1;
+        let limit = self.units[idx as usize].cfg.hook_timeout_ms as u64;
         let u = &mut self.units[idx as usize];
         u.hook = hook;
         u.hook_pid = pid;
+        u.hook_deadline = if limit == 0 { 0 } else { time::now_ns() + limit * 1_000_000 };
         dbg!(self, "hook {} of {} as pid {pid}", hook_name(hook), self.units[idx as usize].cfg.name);
         Ok(())
     }
@@ -901,6 +948,7 @@ impl Manager {
             return;
         }
         u.hook_pid = 0;
+        u.hook_deadline = 0;
         let hook = u.hook;
         u.hook = Hook::None;
         let signal = status & 0x7f;
@@ -1103,6 +1151,73 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(sys::SIGTERM), "the running job was not signalled");
         for fd in [m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
+    }
+
+    /// An on-demand unit holding `held`, as the manager has it once its
+    /// sockets are bound: a manager, the unit's index (0) and the socket.
+    fn socket_unit() -> (Manager, RawFd, RawFd) {
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        let mut u = crate::unit::Unit::new(crate::config::UnitCfg::new("act", "t"));
+        let [held, peer] = sys::socketpair(sys::SOCK_DGRAM).unwrap();
+        u.socks = alloc::vec![held];
+        m.units.push(u);
+        m.set_state(0, State::Listening);
+        (m, held, peer)
+    }
+
+    /// One activation: it starts, and ends again `ran_ms` later without
+    /// having read what woke it.
+    fn activation(m: &mut Manager, ran_ms: u64) {
+        assert_eq!(m.units[0].state, State::Listening);
+        m.set_state(0, State::Active);
+        m.units[0].started_at = time::now_ns() - ran_ms * 1_000_000;
+        m.set_state(0, State::Dead);
+    }
+
+    #[test]
+    fn a_socket_unit_that_ends_at_once_is_listened_for_again_only_after_a_growing_delay() {
+        let (mut m, held, peer) = socket_unit();
+        let watched = |m: &Manager| m.fd_kind(held).kind == FD_SOCKET_ACT;
+        assert!(watched(&m));
+        // `burst` (2) ends are free: the sockets are watched again at once.
+        for n in 1..=2 {
+            activation(&mut m, 5);
+            assert_eq!(m.units[0].state, State::Listening, "end {n}");
+            assert!(watched(&m) && m.units[0].timer.is_none(), "end {n}: the first ones are not delayed");
+        }
+        // Then not: the data that woke it is still there, and would wake it
+        // again and again. The delay doubles up to `max_backoff_ms`.
+        let mut last = 0;
+        for (n, expect_ms) in [(3, 50u64), (4, 100), (5, 200), (6, 400), (7, 800), (8, 1000), (9, 1000)] {
+            activation(&mut m, 5);
+            assert_eq!(m.units[0].state, State::Listening, "end {n}");
+            assert!(!watched(&m), "end {n}: its sockets are watched at once, so the same data starts it again");
+            let Some((Timer::Relisten, at)) = m.units[0].timer else { panic!("end {n}: no timer: {:?}", m.units[0].timer) };
+            let delay_ms = at.saturating_sub(time::now_ns()) / 1_000_000;
+            assert!(delay_ms <= expect_ms && delay_ms + 100 >= expect_ms, "end {n}: waits {delay_ms} ms, not {expect_ms}");
+            last = at;
+        }
+        // The timer ends the wait.
+        m.fire_timers(last + 1);
+        assert!(watched(&m), "still unwatched after the delay");
+        assert!(m.units[0].timer.is_none());
+        // A unit that runs for a while starts over from nothing...
+        activation(&mut m, 5_000);
+        assert!(watched(&m) && m.units[0].burst == 0 && m.units[0].timer.is_none(), "a long run is no burst");
+        // ... and one that is stopped on purpose meanwhile is not woken by a late timer.
+        for _ in 0..4 {
+            activation(&mut m, 5);
+        }
+        assert!(!watched(&m));
+        m.set_state(0, State::Active);
+        m.fire_timers(u64::MAX / 2);
+        assert!(!watched(&m), "a timer that was left behind listens for a unit that runs");
+        for fd in [held, peer, m.sigfd, m.epfd, m.devnull] {
             sys::close_quiet(fd);
         }
     }

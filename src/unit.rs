@@ -72,6 +72,9 @@ pub enum Timer {
     Cron,
     /// The service has not sent `WATCHDOG=1` in time.
     Watchdog,
+    /// A socket-activated unit that keeps ending at once: its sockets are
+    /// watched again (the backoff is over).
+    Relisten,
 }
 
 /// How a unit last ended or why it is not up. Structured rather than a
@@ -239,6 +242,8 @@ pub struct Unit {
     /// The helper command running now, and its pid (0: none).
     pub hook: Hook,
     pub hook_pid: i32,
+    /// When the helper command in progress is killed (`CLOCK_BOOTTIME` ns; 0: no limit).
+    pub hook_deadline: u64,
     /// Device path of `cfg.tty`, or `None`.
     pub tty_path: Option<Vec<u8>>,
     pub notify_path: Option<Vec<u8>>,
@@ -290,6 +295,7 @@ impl Unit {
             socks: Vec::new(),
             hook: Hook::None,
             hook_pid: 0,
+            hook_deadline: 0,
             tty_path: None,
             notify_path: None,
             log_path: None,

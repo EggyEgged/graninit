@@ -903,9 +903,10 @@ impl Manager {
             setup.set_chdir(u.cfg.chdir.as_deref()).map_err(|e| format!("{name}: {e}"))?;
         }
         let use_setattr = self.cfg.sandbox_mount_setattr;
+        let use_openat2 = self.cfg.sandbox_openat2;
         let make_sandbox = |cfg: &UnitCfg| -> Result<Option<alloc::boxed::Box<crate::sandbox::SandboxSetup>>, String> {
             match cfg.sandbox() {
-                Some(sb) => Ok(Some(alloc::boxed::Box::new(crate::sandbox::SandboxSetup::new(sb, cfg.create_dirs(), use_setattr).map_err(|e| format!("{}: {e}", cfg.name))?))),
+                Some(sb) => Ok(Some(alloc::boxed::Box::new(crate::sandbox::SandboxSetup::new(sb, cfg.create_dirs(), use_setattr, use_openat2).map_err(|e| format!("{}: {e}", cfg.name))?))),
                 None => Ok(None),
             }
         };
@@ -1221,6 +1222,25 @@ impl Manager {
     }
 
     /// Every state change goes through here so `starting` stays exact.
+    /// How long a socket-activated unit that has just ended is not listened
+    /// for (ns). Runs shorter than `settle_ms` count as a burst, as they do for
+    /// a restarted service: the first `burst` are free, then the delay doubles
+    /// from `backoff_ms` up to `max_backoff_ms`.
+    fn relisten_delay(&mut self, idx: u32) -> u64 {
+        let now = time::now_ns();
+        let u = &mut self.units[idx as usize];
+        if u.started_at != 0 && now.saturating_sub(u.started_at) < ms(u.cfg.settle_ms) {
+            u.burst = u.burst.saturating_add(1);
+        } else {
+            u.burst = 0;
+        }
+        let over = u.burst.saturating_sub(u.cfg.burst);
+        if over == 0 {
+            return 0;
+        }
+        (ms(u.cfg.backoff_ms) << (over - 1).min(20)).min(ms(u.cfg.max_backoff_ms))
+    }
+
     pub(crate) fn set_state(&mut self, idx: u32, state: State) {
         let unit = &mut self.units[idx as usize];
         let was_open = matches!(unit.state, State::Waiting | State::Starting);
@@ -1252,7 +1272,15 @@ impl Manager {
                 && self.units[idx as usize].last != Last::ConditionSkipped
                 && self.shutdown.is_none()
             {
+                // A unit that ends at once (without having taken what woke
+                // it, say) would be woken by the same data again and again:
+                // the sockets stay unwatched for a growing while.
+                let delay = self.relisten_delay(idx);
                 self.set_state(idx, State::Listening);
+                if delay > 0 {
+                    self.watch_socks(idx, false);
+                    self.units[idx as usize].timer = Some((Timer::Relisten, time::now_ns() + delay));
+                }
                 return;
             }
         }
@@ -1810,15 +1838,7 @@ impl Manager {
         if failure.is_none() && wants_socket && (has_socks || self.units[idx as usize].cfg.ready != Ready::Notify) {
             // NOTIFY_SOCKET only: fd 3 is the first socket (or the unit is not
             // ready-gated, and only the watchdog listens).
-            if let Some(path) = self.units[idx as usize].notify_path.as_deref() {
-                let _ = sys::unlink(path);
-                if let Ok(bound) = sys::socket(sys::SOCK_DGRAM) {
-                    let bound_ok = sys::SockAddrUn::new(path).and_then(|sa| sys::bind(bound, &sa)).is_ok() && self.fd_register(bound, FD_NOTIFY, idx, sys::EPOLIN).is_ok();
-                    if bound_ok {
-                        notify_bound = Some(bound);
-                    }
-                }
-            }
+            notify_bound = self.bind_notify_socket(idx);
         } else if failure.is_none() && self.units[idx as usize].cfg.ready == Ready::Notify {
             // PID 1 drains the read end until EAGAIN, so it does not block; the
             // service's end keeps ordinary blocking semantics.
@@ -1831,18 +1851,7 @@ impl Manager {
                         failure = Some(Last::Spawn(SpawnError { stage: Stage::Internal, errno: sys::Errno::NFILE }));
                     } else {
                         notify_pair = Some(parent);
-                        if let Some(path) = self.units[idx as usize].notify_path.as_deref() {
-                            let _ = sys::unlink(path);
-                            if let Ok(bound) = sys::socket(sys::SOCK_DGRAM) {
-                                let bound_ok = sys::SockAddrUn::new(path)
-                                    .and_then(|sa| sys::bind(bound, &sa))
-                                    .is_ok()
-                                    && self.fd_register(bound, FD_NOTIFY, idx, sys::EPOLIN).is_ok();
-                                if bound_ok {
-                                    notify_bound = Some(bound);
-                                }
-                            }
-                        }
+                        notify_bound = self.bind_notify_socket(idx);
                         fds[nfds] = (child, 3);
                         nfds += 1;
                         close_after[nclose] = child;
@@ -1954,6 +1963,33 @@ impl Manager {
                 self.fail(idx, failure.unwrap_or(Last::Invalid));
             }
         }
+    }
+
+    /// The datagram socket a unit's `NOTIFY_SOCKET` names: created closed
+    /// (0600, whatever PID 1's umask), then handed to the user the service
+    /// runs as, who is the only one besides root to reach it. Otherwise a
+    /// service that is not root could not send `READY=1` or `WATCHDOG=1`, and
+    /// anyone else on the machine could send them in its name.
+    fn bind_notify_socket(&mut self, idx: u32) -> Option<RawFd> {
+        let owner = self.units[idx as usize].setup.as_ref().and_then(|s| s.user.as_ref()).map(|(uid, gid, _)| (*uid, *gid));
+        let path = self.units[idx as usize].notify_path.as_deref()?;
+        let _ = sys::unlink(path);
+        let sa = sys::SockAddrUn::new(path).ok()?;
+        let bound = sys::socket(sys::SOCK_DGRAM).ok()?;
+        let old = sys::umask(0o177);
+        let bind = sys::bind(bound, &sa);
+        sys::umask(old);
+        let owned = bind.is_ok() && owner.map_or(true, |(uid, gid)| sys::chown(path, uid, gid).is_ok());
+        if owned && self.fd_register(bound, FD_NOTIFY, idx, sys::EPOLIN).is_ok() {
+            return Some(bound);
+        }
+        sys::close_quiet(bound);
+        if bind.is_ok() {
+            if let Some(path) = self.units[idx as usize].notify_path.as_deref() {
+                let _ = sys::unlink(path);
+            }
+        }
+        None
     }
 
     /// Creates the unit's `create_dirs` (owned by its user) before a start.

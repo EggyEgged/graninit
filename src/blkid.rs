@@ -231,17 +231,38 @@ pub fn scan() -> Vec<Found> {
 
 /// The device whose `tag` (`UUID`, `LABEL`, `PARTUUID` or `PARTLABEL`) is
 /// `value`. UUIDs compare without case.
+///
+/// `None` when more than one device matches (a disk image copied, a cloned
+/// partition, a label two sticks share): which one the name meant is
+/// unknowable, and mounting the first in sorted order would put the wrong
+/// data at, say, `/home`. A warning goes to standard error.
 pub fn lookup<'a>(found: &'a [Found], tag: &str, value: &str) -> Option<&'a str> {
-    found
-        .iter()
-        .find(|f| match tag {
-            "UUID" => f.ident.as_ref().map_or(false, |i| !i.uuid.is_empty() && i.uuid.eq_ignore_ascii_case(value)),
-            "LABEL" => f.ident.as_ref().map_or(false, |i| !i.label.is_empty() && i.label == value),
-            "PARTUUID" => f.part.as_ref().map_or(false, |p| p.uuid.eq_ignore_ascii_case(value)),
-            "PARTLABEL" => f.part.as_ref().map_or(false, |p| !p.label.is_empty() && p.label == value),
-            _ => false,
-        })
-        .map(|f| f.dev.as_str())
+    lookup_with(found, tag, value, &mut |msg| {
+        let _ = sys::write_all(2, msg.as_bytes());
+    })
+}
+
+/// [`lookup`] with the warning handed to `warn`.
+pub fn lookup_with<'a>(found: &'a [Found], tag: &str, value: &str, warn: &mut dyn FnMut(&str)) -> Option<&'a str> {
+    let mut hits = found.iter().filter(|f| match tag {
+        "UUID" => f.ident.as_ref().map_or(false, |i| !i.uuid.is_empty() && i.uuid.eq_ignore_ascii_case(value)),
+        "LABEL" => f.ident.as_ref().map_or(false, |i| !i.label.is_empty() && i.label == value),
+        "PARTUUID" => f.part.as_ref().map_or(false, |p| p.uuid.eq_ignore_ascii_case(value)),
+        "PARTLABEL" => f.part.as_ref().map_or(false, |p| !p.label.is_empty() && p.label == value),
+        _ => false,
+    });
+    let first = hits.next()?;
+    if let Some(second) = hits.next() {
+        let mut msg = format!("graninit: mount-local: {tag}={value} is on more than one device ({}, {}", first.dev, second.dev);
+        for more in hits {
+            msg.push_str(", ");
+            msg.push_str(&more.dev);
+        }
+        msg.push_str("); not guessing which\n");
+        warn(&msg);
+        return None;
+    }
+    Some(first.dev.as_str())
 }
 
 #[cfg(test)]
@@ -360,5 +381,35 @@ mod tests {
         assert_eq!(lookup(&found, "PARTLABEL", "data"), Some("/dev/sda1"));
         assert_eq!(lookup(&found, "LABEL", ""), None, "an empty label matches nothing");
         assert_eq!(lookup(&found, "UUID", "nope"), None);
+    }
+
+    #[test]
+    fn a_name_that_two_devices_share_matches_neither() {
+        let ident = |uuid: &str, label: &str| Some(Ident { fstype: "ext4", uuid: uuid.into(), label: label.into() });
+        let part = |uuid: &str, label: &str| Some(PartId { uuid: uuid.into(), label: label.into() });
+        let found = vec![
+            Found { dev: "/dev/sda1".into(), ident: ident(U_TEXT, "backup"), part: part("0a1b2c3d-01", "data") },
+            // A clone of it, and a second device that shares only the label.
+            Found { dev: "/dev/sdb1".into(), ident: ident(&U_TEXT.to_uppercase(), "backup"), part: part("0a1b2c3d-01", "data") },
+            Found { dev: "/dev/sdc1".into(), ident: ident("ABCD-1234", "backup"), part: None },
+            Found { dev: "/dev/sdd1".into(), ident: ident("1111-2222", "other"), part: None },
+        ];
+        for (tag, value, devs) in [
+            ("UUID", U_TEXT, "/dev/sda1, /dev/sdb1"),
+            ("LABEL", "backup", "/dev/sda1, /dev/sdb1, /dev/sdc1"),
+            ("PARTUUID", "0A1B2C3D-01", "/dev/sda1, /dev/sdb1"),
+            ("PARTLABEL", "data", "/dev/sda1, /dev/sdb1"),
+        ] {
+            let mut warned = Vec::new();
+            assert_eq!(lookup_with(&found, tag, value, &mut |m| warned.push(m.to_string())), None, "{tag}={value}");
+            assert_eq!(warned.len(), 1, "one warning for {tag}={value}");
+            assert!(warned[0].contains(&format!("{tag}={value}")) && warned[0].contains(devs), "{}", warned[0]);
+        }
+        // What only one device has still resolves, without a word.
+        let mut warned = Vec::new();
+        assert_eq!(lookup_with(&found, "UUID", "abcd-1234", &mut |m| warned.push(m.to_string())), Some("/dev/sdc1"));
+        assert_eq!(lookup_with(&found, "LABEL", "other", &mut |m| warned.push(m.to_string())), Some("/dev/sdd1"));
+        assert_eq!(lookup_with(&found, "LABEL", "missing", &mut |m| warned.push(m.to_string())), None);
+        assert!(warned.is_empty());
     }
 }

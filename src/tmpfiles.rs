@@ -51,8 +51,12 @@ Ages are ignored. Exits 1 if a line without the '-' modifier failed.
 /// Directories searched, highest precedence first.
 const DIRS: [&str; 5] = ["/etc/tmpfiles.d", "/run/tmpfiles.d", "/usr/local/lib/tmpfiles.d", "/usr/lib/tmpfiles.d", "/lib/tmpfiles.d"];
 
-/// Deepest tree `R`, `Z` and `D --remove` descend into.
+/// Components of a glob pattern below its first wildcard.
 const MAX_DEPTH: u32 = 32;
+/// `Z` recursion: one descriptor and one 8 KiB read buffer on the stack per
+/// level of the tree, so about 1 MiB at the bound (`R` and `D` are iterative
+/// and have none).
+const MAX_FIX_DEPTH: u32 = 128;
 /// Symlinks followed while resolving one path.
 const MAX_LINKS: u32 = 16;
 
@@ -618,21 +622,23 @@ fn has_glob(c: &[u8]) -> bool {
 }
 
 /// Matches the remaining components below `dir`. A directory that cannot be
-/// opened (not a directory, a symlink, gone) is skipped, not an error.
+/// opened (not a directory, a symlink, gone) is skipped, not an error. The
+/// directory is read as it is matched, a batch at a time: one with millions
+/// of names costs no memory.
 fn glob_walk(dir: RawFd, comps: &[&[u8]], depth: u32, f: &mut dyn FnMut(RawFd, &[u8]) -> Res<()>) -> Res<()> {
     let Some((pat, rest)) = comps.split_first() else { return Ok(()) };
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let names = list_dir(dir);
     let mut result = Ok(());
-    for name in names {
-        if !crate::builtins::glob_match(pat, &name) {
-            continue;
+    let _ = sys::seek_to(dir, 0);
+    let _ = sys::read_dir_each_fd(dir, |name, _| {
+        if !crate::builtins::glob_match(pat, name) {
+            return true;
         }
         let r = if rest.is_empty() {
-            f(dir, &name)
-        } else if let Ok(sub) = sys::open_dir_nofollow(dir, &name, sys::o::RDONLY) {
+            f(dir, name)
+        } else if let Ok(sub) = sys::open_dir_nofollow(dir, name, sys::o::RDONLY) {
             let r = glob_walk(sub, rest, depth + 1, f);
             sys::close_quiet(sub);
             r
@@ -642,53 +648,189 @@ fn glob_walk(dir: RawFd, comps: &[&[u8]], depth: u32, f: &mut dyn FnMut(RawFd, &
         if r.is_err() && result.is_ok() {
             result = r;
         }
-    }
+        true
+    });
     result
 }
 
-/// Names in an open directory (not `.` or `..`).
-fn list_dir(fd: RawFd) -> Vec<Vec<u8>> {
-    let mut names = Vec::new();
-    let _ = sys::seek_to(fd, 0);
-    let _ = sys::read_dir_each_fd(fd, |name, _| {
-        if name != b"." && name != b".." {
-            names.push(name.to_vec());
+/// What removing one directory entry came to.
+enum Step {
+    Removed,
+    /// Not there, or not ours to touch (another mount).
+    Left,
+    Failed(Errno),
+    /// A directory (open, on the same mount) whose contents come first.
+    Enter(RawFd),
+}
+
+fn remove_step(dir: RawFd, name: &[u8], dev: u64) -> Step {
+    let st = match sys::fstatat_in(dir, name, sys::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Step::Left,
+        Err(e) => return Step::Failed(e),
+    };
+    if !st.is_dir() {
+        return match sys::unlinkat(dir, name, 0) {
+            Ok(()) => Step::Removed,
+            Err(Errno::NOENT) => Step::Left,
+            Err(e) => Step::Failed(e),
+        };
+    }
+    if st.dev != dev {
+        return Step::Left; // a mount point: not ours to empty
+    }
+    // Never through a link, and never into another mount: a bind mount of a
+    // directory of this very file system has the same device number, and what
+    // is below it is not this tree's to delete.
+    match sys::open_dir_noxdev(dir, name, sys::o::RDONLY) {
+        Ok(fd) => match sys::fstat(fd) {
+            Ok(s) if s.dev == dev => Step::Enter(fd),
+            Ok(_) => {
+                sys::close_quiet(fd);
+                Step::Left
+            }
+            Err(e) => {
+                sys::close_quiet(fd);
+                Step::Failed(e)
+            }
+        },
+        Err(Errno::XDEV) | Err(Errno::NOENT) | Err(Errno::NOTDIR) | Err(Errno::LOOP) => Step::Left,
+        Err(e) => Step::Failed(e),
+    }
+}
+
+/// Removes everything below the open directory `top` (which stays), staying
+/// on its file system. Whatever cannot be removed does not stop the rest;
+/// the first error is returned.
+///
+/// No depth limit and no list of names: the directory is read a batch at a
+/// time and each entry is taken as it comes; a directory that has
+/// subdirectories is entered, and left again by `..` (checked against the
+/// device and inode of the directory it was entered from, so a tree rearranged
+/// meanwhile stops the work instead of redirecting it). One descriptor is
+/// open at a time, however deep or wide the tree is.
+fn remove_children(top: RawFd) -> Res<()> {
+    struct Frame {
+        dev: u64,
+        ino: u64,
+        name_at: usize,
+    }
+    let dev = sys::fstat(top)?.dev;
+    let mut cur = top;
+    let mut frames: Vec<Frame> = Vec::new();
+    // The names of the directories from `top` down to `cur`, back to back.
+    let mut names: Vec<u8> = Vec::new();
+    // Directories that could not be removed: (level, name), not entered again.
+    let mut skips: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut result: Res<()> = Ok(());
+    let close_cur = |cur: RawFd| {
+        if cur != top {
+            sys::close_quiet(cur);
         }
-        true
-    });
-    names
+    };
+    loop {
+        let level = frames.len();
+        let mut enter: Option<(RawFd, Vec<u8>)> = None;
+        // Passes over this directory, until one takes nothing (a file system
+        // may skip entries when the ones before them go) or finds a directory.
+        loop {
+            let mut progress = false;
+            let _ = sys::seek_to(cur, 0);
+            let read = sys::read_dir_each_fd(cur, |name, _| {
+                if skips.iter().any(|(l, n)| *l == level && n.as_slice() == name) {
+                    return true;
+                }
+                match remove_step(cur, name, dev) {
+                    Step::Removed => progress = true,
+                    Step::Left => {}
+                    Step::Failed(e) => {
+                        if result.is_ok() {
+                            result = Err(e);
+                        }
+                    }
+                    Step::Enter(fd) => {
+                        enter = Some((fd, name.to_vec()));
+                        return false;
+                    }
+                }
+                true
+            });
+            if let Err(e) = read {
+                if result.is_ok() {
+                    result = Err(e);
+                }
+            }
+            if enter.is_some() || !progress {
+                break;
+            }
+        }
+        if let Some((fd, name)) = enter {
+            let st = match sys::fstat(cur) {
+                Ok(st) => st,
+                Err(e) => {
+                    sys::close_quiet(fd);
+                    close_cur(cur);
+                    return Err(e);
+                }
+            };
+            frames.push(Frame { dev: st.dev, ino: st.ino, name_at: names.len() });
+            names.extend_from_slice(&name);
+            close_cur(cur);
+            cur = fd;
+            continue;
+        }
+        // Nothing more can be taken from `cur`: back up and remove it.
+        let Some(frame) = frames.pop() else { return result };
+        let parent = match sys::openat(cur, b"..", sys::o::RDONLY | sys::o::DIRECTORY, 0) {
+            Ok(fd) => fd,
+            Err(e) => {
+                close_cur(cur);
+                return Err(e);
+            }
+        };
+        match sys::fstat(parent) {
+            Ok(st) if st.dev == frame.dev && st.ino == frame.ino => {}
+            _ => {
+                sys::close_quiet(parent);
+                close_cur(cur);
+                return Err(Errno::IO); // not where it was: somebody moved it
+            }
+        }
+        close_cur(cur);
+        cur = parent;
+        let name = names[frame.name_at..].to_vec();
+        names.truncate(frame.name_at);
+        while skips.last().map_or(false, |(l, _)| *l > frames.len()) {
+            skips.pop();
+        }
+        match sys::unlinkat(cur, &name, sys::AT_REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => {
+                if result.is_ok() {
+                    result = Err(e);
+                }
+                skips.push((frames.len(), name));
+            }
+        }
+    }
 }
 
 /// Removes `name` below `parent`, directories with what they contain. Does
-/// not cross into another file system (`dev` is the one it started on).
-fn remove_all(parent: RawFd, name: &[u8], depth: u32, dev: u64) -> Res<()> {
+/// not cross into another file system or mount (`dev` is the one it started on).
+fn remove_all(parent: RawFd, name: &[u8], dev: u64) -> Res<()> {
     if name == b"." || name == b".." || name.is_empty() {
         return Err(Errno::INVAL);
     }
-    let st = match sys::fstatat_in(parent, name, sys::AT_SYMLINK_NOFOLLOW) {
-        Ok(st) => st,
-        Err(Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if !st.is_dir() {
-        return sys::unlinkat(parent, name, 0).or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) });
-    }
-    if st.dev != dev {
-        return Ok(()); // a mount point: not ours to empty
-    }
-    if depth >= MAX_DEPTH {
-        return Err(Errno::NAMETOOLONG);
-    }
-    let sub = sys::open_dir_nofollow(parent, name, sys::o::RDONLY)?;
-    let mut result = Ok(());
-    for child in list_dir(sub) {
-        if let Err(e) = remove_all(sub, &child, depth + 1, dev) {
-            result = Err(e);
+    match remove_step(parent, name, dev) {
+        Step::Removed | Step::Left => Ok(()),
+        Step::Failed(e) => Err(e),
+        Step::Enter(fd) => {
+            let r = remove_children(fd);
+            sys::close_quiet(fd);
+            r?;
+            sys::unlinkat(parent, name, sys::AT_REMOVEDIR)
         }
     }
-    sys::close_quiet(sub);
-    result?;
-    sys::unlinkat(parent, name, sys::AT_REMOVEDIR)
 }
 
 // ------------------------------------------------------------ applying lines
@@ -783,7 +925,7 @@ impl<'a> Run<'a> {
                 self.fs.each(path, false, false, &mut |dir, leaf| {
                     let r = if it.typ == b'R' {
                         let dev = sys::fstatat_in(dir, b".", 0).map(|s| s.dev).unwrap_or(0);
-                        remove_all(dir, leaf, 0, dev)
+                        remove_all(dir, leaf, dev)
                     } else if leaf == b"." {
                         Err(Errno::INVAL)
                     } else {
@@ -858,13 +1000,7 @@ impl<'a> Run<'a> {
                 Err(Errno::NOENT) | Err(Errno::NOTDIR) => return Ok(()),
                 Err(e) => return Err(e),
             };
-            let dev = sys::fstat(fd)?.dev;
-            let mut result = Ok(());
-            for child in list_dir(fd) {
-                if let Err(e) = remove_all(fd, &child, 1, dev) {
-                    result = Err(e);
-                }
-            }
+            let result = remove_children(fd);
             sys::close_quiet(fd);
             result
         })();
@@ -972,7 +1108,7 @@ impl<'a> Run<'a> {
                     return Ok(()); // something else is there: left alone
                 }
                 let dev = sys::fstatat_in(dir, b".", 0)?.dev;
-                remove_all(dir, &leaf, 0, dev)?;
+                remove_all(dir, &leaf, dev)?;
                 sys::symlinkat(target.as_bytes(), dir, &leaf)
             }
             Err(e) => Err(e),
@@ -1045,21 +1181,39 @@ fn fix_one(dir: RawFd, name: &[u8], it: &Item, uid: Option<u32>, gid: Option<u32
     let mut result = Ok(());
     // Regular files and directories only: a FIFO or device would be opened.
     if is_dir || st.is_regular() {
-        let fd = if is_dir { sys::open_dir_nofollow(dir, name, o::RDONLY) } else { sys::openat(dir, name, o::RDONLY | o::NOFOLLOW | o::NONBLOCK, 0) };
+        // Below the first level, never into another mount (a bind mount of
+        // this very file system has this device number too).
+        let fd = if is_dir && depth > 0 {
+            sys::open_dir_noxdev(dir, name, o::RDONLY)
+        } else if is_dir {
+            sys::open_dir_nofollow(dir, name, o::RDONLY)
+        } else {
+            sys::openat(dir, name, o::RDONLY | o::NOFOLLOW | o::NONBLOCK, 0)
+        };
         match fd {
             Ok(fd) => {
                 let mode = it.mode.map(|m| if is_dir && recursive { dir_mode(m) } else { m });
                 result = adjust(fd, &st, mode, uid, gid);
-                if is_dir && recursive && depth < MAX_DEPTH {
-                    for child in list_dir(fd) {
-                        if let Err(e) = fix_one(fd, &child, it, uid, gid, recursive, false, depth + 1, dev) {
+                if is_dir && recursive {
+                    if depth >= MAX_FIX_DEPTH {
+                        result = Err(Errno::NAMETOOLONG);
+                    } else {
+                        // A batch of names at a time, not the whole directory.
+                        let _ = sys::seek_to(fd, 0);
+                        let read = sys::read_dir_each_fd(fd, |child, _| {
+                            if let Err(e) = fix_one(fd, child, it, uid, gid, recursive, false, depth + 1, dev) {
+                                result = Err(e);
+                            }
+                            true
+                        });
+                        if let Err(e) = read {
                             result = Err(e);
                         }
                     }
                 }
                 sys::close_quiet(fd);
             }
-            Err(Errno::NOENT) => {}
+            Err(Errno::NOENT) | Err(Errno::XDEV) => {}
             Err(e) => result = Err(e),
         }
     }
@@ -1332,6 +1486,134 @@ w /etc/motd - - - - ignored-for-a-different-reason
         std::fs::write(format!("{root}/tmp/keep/again"), "").unwrap();
         assert!(apply("D /tmp/keep 0700 - - -\n", &root, true, false).is_empty());
         assert!(ex("/tmp/keep/again"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `outside` (with a file in it) bind-mounted at `root/<at>`: the same
+    /// file system, the same device number, another place in the tree.
+    fn bind_outside(root: &str, at: &str) -> bool {
+        std::fs::create_dir_all(format!("{root}/outside")).unwrap();
+        std::fs::write(format!("{root}/outside/precious"), "keep me").unwrap();
+        std::fs::create_dir_all(format!("{root}{at}")).unwrap();
+        sys::mount(Some(format!("{root}/outside").as_bytes()), format!("{root}{at}").as_bytes(), None, sys::MS_BIND, None).is_ok()
+    }
+
+    #[test]
+    fn removing_never_crosses_into_a_bind_mount_of_the_same_file_system() {
+        if !sys::private_mount_ns() {
+            eprintln!("skipped: needs root (a mount namespace of its own)");
+            return;
+        }
+        for conf in ["D /keep 0755 - - -\n", "R /keep - - - -\n"] {
+            let root = tmp("bind-remove");
+            std::fs::create_dir_all(format!("{root}/keep/sub")).unwrap();
+            std::fs::write(format!("{root}/keep/sub/f"), "").unwrap();
+            assert!(bind_outside(&root, "/keep/sub/mnt"), "mounting a bind mount");
+            // More directories that cannot go because of a mount in them, among
+            // entries that can: whatever order the file system lists them in,
+            // some of those come after a failure and must go all the same.
+            for n in 0..10 {
+                std::fs::write(format!("{root}/keep/file-{n:02}"), "").unwrap();
+                std::fs::create_dir_all(format!("{root}/keep/stuck-{n:02}")).unwrap();
+                assert!(bind_outside(&root, &format!("/keep/stuck-{n:02}/mnt")), "mounting a bind mount");
+                std::fs::create_dir_all(format!("{root}/keep/plain-{n:02}/inner")).unwrap();
+                std::fs::write(format!("{root}/keep/plain-{n:02}/inner/g"), "").unwrap();
+            }
+            let errors = apply(conf, &root, false, true);
+            let ex = |p: &str| std::path::Path::new(&format!("{root}{p}")).exists();
+            assert!(ex("/outside/precious"), "{conf}: the content of a bind mount was deleted");
+            assert_eq!(std::fs::read_to_string(format!("{root}/outside/precious")).unwrap(), "keep me");
+            for n in 0..10 {
+                assert!(!ex(&format!("/keep/file-{n:02}")) && !ex(&format!("/keep/plain-{n:02}")), "{conf}: an entry that could not go stopped the others (round {n})");
+                assert!(ex(&format!("/keep/stuck-{n:02}/mnt")), "the mount point itself stays");
+            }
+            assert!(!ex("/keep/sub/f"), "{conf}: the file beside the mount in sub");
+            // What stands in the way is reported, not hidden.
+            if conf.starts_with('D') {
+                // (`R`, like `r`, takes "not empty" for the end of its job.)
+                assert!(!errors.is_empty(), "{conf}: a mount point left behind went unreported");
+            }
+            let _ = sys::umount2(format!("{root}/keep/sub/mnt").as_bytes(), 0);
+            for n in 0..10 {
+                let _ = sys::umount2(format!("{root}/keep/stuck-{n:02}/mnt").as_bytes(), 0);
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn fixing_modes_never_crosses_into_a_bind_mount_of_the_same_file_system() {
+        use std::os::unix::fs::PermissionsExt;
+        if !sys::private_mount_ns() {
+            eprintln!("skipped: needs root (a mount namespace of its own)");
+            return;
+        }
+        let root = tmp("bind-fix");
+        std::fs::create_dir_all(format!("{root}/data/sub")).unwrap();
+        std::fs::write(format!("{root}/data/sub/f"), "").unwrap();
+        assert!(bind_outside(&root, "/data/sub/mnt"), "mounting a bind mount");
+        std::fs::set_permissions(format!("{root}/outside/precious"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let errors = apply("Z /data 0600 - - -\n", &root, true, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mode = |p: &str| std::fs::metadata(format!("{root}{p}")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode("/data/sub/f"), 0o600, "the tree itself is fixed");
+        assert_eq!(mode("/outside/precious"), 0o666, "a bind mounted tree was changed");
+        let _ = sys::umount2(format!("{root}/data/sub/mnt").as_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn deep(root: &str, levels: usize, leaf: &str) -> String {
+        let mut p = format!("{root}/data");
+        for _ in 0..levels {
+            p.push_str("/d");
+        }
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(format!("{p}/{leaf}"), "x").unwrap();
+        p
+    }
+
+    #[test]
+    fn a_deep_tree_is_removed_and_fixed_to_the_bottom() {
+        use std::os::unix::fs::PermissionsExt;
+        // Past the 32 levels the recursion used to stop at (and fail with).
+        let root = tmp("deep");
+        let bottom = deep(&root, 100, "leaf");
+        std::fs::set_permissions(format!("{bottom}/leaf"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let errors = apply("Z /data 0640 - - -\n", &root, true, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(std::fs::metadata(format!("{bottom}/leaf")).unwrap().permissions().mode() & 0o777, 0o640, "Z stopped before the bottom");
+        let errors = apply("R /data - - - -\n", &root, false, true);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!std::path::Path::new(&format!("{root}/data")).exists(), "R left the deep tree behind");
+
+        let bottom = deep(&root, 150, "leaf");
+        std::fs::write(format!("{root}/data/top"), "").unwrap();
+        let errors = apply("D /data 0755 - - -\n", &root, false, true);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(std::path::Path::new(&format!("{root}/data")).is_dir());
+        assert_eq!(std::fs::read_dir(format!("{root}/data")).unwrap().count(), 0, "D left something below {bottom}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wide_directory_is_emptied_in_batches_and_the_depth_limit_is_an_error() {
+        let root = tmp("wide");
+        std::fs::create_dir_all(format!("{root}/data")).unwrap();
+        // Many more names than one getdents batch (8 KiB) holds.
+        for n in 0..6000 {
+            std::fs::write(format!("{root}/data/a-rather-long-file-name-to-fill-the-batches-{n:05}"), "").unwrap();
+        }
+        for n in 0..50 {
+            std::fs::create_dir_all(format!("{root}/data/dir-{n:02}/inner")).unwrap();
+            std::fs::write(format!("{root}/data/dir-{n:02}/inner/f"), "").unwrap();
+        }
+        let errors = apply("D /data 0755 - - -\n", &root, false, true);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(std::fs::read_dir(format!("{root}/data")).unwrap().count(), 0);
+        // `Z` stops at its bound with an error, not with a silent skip.
+        let _ = deep(&root, MAX_FIX_DEPTH as usize + 8, "leaf");
+        let errors = apply("Z /data 0640 - - -\n", &root, true, false);
+        assert!(!errors.is_empty(), "a tree deeper than Z's bound went unreported");
         let _ = std::fs::remove_dir_all(&root);
     }
 
