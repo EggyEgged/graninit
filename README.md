@@ -2,7 +2,7 @@
 
 An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for **Granola Linux** and other minimal systems: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units. It has booted minimal Alpine, Debian and Arch images built from their stock packages in QEMU (see the [Tested matrix](#tested-matrix)), but it is **not yet a drop-in replacement for systemd, OpenRC, runit, s6 or dinit on a desktop**: there is no logind and no journal.
 
-- **331 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~253 KiB of it, the client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
+- **530 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~365 KiB of it (297 KiB of code, 68 KiB of read-only data); the ~163 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
 - **344–420 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
 - **1.77 ms** boot to 10 running services; **2.80–3.53 ms** boot to 50 running services (32-way zero-COW multi-core `CLONE_VM` parallel spawning)
 - **0.000 ms/s** idle CPU and **0 runtime heap allocations** in steady-state supervision
