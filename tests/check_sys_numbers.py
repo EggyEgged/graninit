@@ -29,6 +29,7 @@ C_EXPR = {
     "UNIX_PATH_MAX": "sizeof(((struct sockaddr_un*)0)->sun_path)",
     "SIZEOF_SOCKADDR_UN": "sizeof(struct sockaddr_un)",
     "SIZEOF_UCRED": "sizeof(struct ucred)",
+    "LINUX_CAPABILITY_VERSION_3": "_LINUX_CAPABILITY_VERSION_3",
     "SIZEOF_SOCKADDR_IN": "sizeof(struct sockaddr_in)",
     "SIZEOF_SOCKADDR_IN6": "sizeof(struct sockaddr_in6)",
     "IPV6_V6ONLY": "IPV6_V6ONLY",
@@ -64,6 +65,11 @@ LIVE_FS = {
 # present); they come straight from the cited kernel source and are exercised
 # by the integration tests. Every entry must name its kernel source.
 UNVERIFIED = {
+    # linux/include/uapi/linux/mount.h, include/uapi/linux/fcntl.h (kernel 5.12):
+    # newer than the headers of many build machines.
+    "MOUNT_ATTR_RDONLY": (0x1,),
+    "AT_RECURSIVE": (0x8000,),
+    "SIZEOF_MOUNT_ATTR": (32,),
     # linux/include/linux/magic.h
     "DEVTMPFS_MAGIC": (0x9FA2,),
     # linux/include/linux/proc_ns.h (also visible as `readlink /proc/1/ns/pid`
@@ -109,6 +115,8 @@ C_HEADERS = r"""
 #include <stdio.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include <linux/capability.h>
+#include <linux/watchdog.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>

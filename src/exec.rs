@@ -115,6 +115,8 @@ pub enum Stage {
     SetUid,
     Chdir,
     Cgroup,
+    /// Mount namespace, capabilities or `no_new_privs` could not be set up.
+    Sandbox,
     Exec,
     /// The child never reached `execve` within [`SPAWN_TIMEOUT_NS`] (stopped,
     /// or stuck on a hung filesystem): it was killed.
@@ -133,6 +135,7 @@ impl Stage {
             5 => Stage::Exec,
             6 => Stage::Cgroup,
             7 => Stage::Timeout,
+            8 => Stage::Sandbox,
             _ => Stage::Internal,
         }
     }
@@ -145,6 +148,7 @@ impl Stage {
             Stage::Exec => 5,
             Stage::Cgroup => 6,
             Stage::Timeout => 7,
+            Stage::Sandbox => 8,
             _ => 0,
         }
     }
@@ -179,6 +183,8 @@ pub struct EnvBlock {
     ptrs: Box<[*const u8]>,
     /// Where the digits of `LISTEN_PID` go, if the block has that variable.
     listen_pid_off: Option<usize>,
+    /// The same for `WATCHDOG_PID`.
+    watchdog_pid_off: Option<usize>,
 }
 
 /// Room for the digits of a pid and the NUL after them.
@@ -186,7 +192,7 @@ const LISTEN_PID_SPACE: usize = 12;
 
 impl EnvBlock {
     pub fn new(envp: &[(String, String)]) -> Result<Rc<EnvBlock>, String> {
-        Self::build(envp, false)
+        Self::build(envp, false, false)
     }
 
     /// Like [`EnvBlock::new`], plus a `LISTEN_PID` that each child sets to its
@@ -195,10 +201,16 @@ impl EnvBlock {
     /// made and the child must not allocate, so the variable is a fixed-size
     /// area the child writes into.
     pub fn new_with_listen_pid(envp: &[(String, String)]) -> Result<Rc<EnvBlock>, String> {
-        Self::build(envp, true)
+        Self::build(envp, true, false)
     }
 
-    fn build(envp: &[(String, String)], listen_pid: bool) -> Result<Rc<EnvBlock>, String> {
+    /// [`EnvBlock::new_with_listen_pid`] for either or both of `LISTEN_PID`
+    /// and `WATCHDOG_PID` (sd_watchdog_enabled(3) wants its own pid too).
+    pub fn new_with_pids(envp: &[(String, String)], listen: bool, watchdog: bool) -> Result<Rc<EnvBlock>, String> {
+        Self::build(envp, listen, watchdog)
+    }
+
+    fn build(envp: &[(String, String)], listen_pid: bool, watchdog_pid: bool) -> Result<Rc<EnvBlock>, String> {
         let mut total = 0usize;
         for (k, v) in envp {
             if k.contains('\0') || v.contains('\0') {
@@ -223,6 +235,14 @@ impl EnvBlock {
             buf.extend_from_slice(&[b'0'; LISTEN_PID_SPACE - 1]);
             buf.push(0);
         }
+        let mut watchdog_pid_off = None;
+        if watchdog_pid {
+            offsets.push(buf.len());
+            buf.extend_from_slice(b"WATCHDOG_PID=");
+            watchdog_pid_off = Some(buf.len());
+            buf.extend_from_slice(&[b'0'; LISTEN_PID_SPACE - 1]);
+            buf.push(0);
+        }
         let boxed: Box<[AtomicU8]> = buf.iter().map(|&b| AtomicU8::new(b)).collect();
         let base = boxed.as_ptr() as *const u8;
         let mut ptrs = Vec::with_capacity(offsets.len() + 1);
@@ -230,13 +250,18 @@ impl EnvBlock {
             ptrs.push(unsafe { base.add(off) });
         }
         ptrs.push(core::ptr::null());
-        Ok(Rc::new(EnvBlock { buf: boxed, ptrs: ptrs.into_boxed_slice(), listen_pid_off }))
+        Ok(Rc::new(EnvBlock { buf: boxed, ptrs: ptrs.into_boxed_slice(), listen_pid_off, watchdog_pid_off }))
     }
 
     /// Writes `pid` into the `LISTEN_PID` variable, if there is one. Called
     /// by the child; allocation-free.
     fn set_listen_pid(&self, pid: i32) {
-        let Some(off) = self.listen_pid_off else { return };
+        for off in [self.listen_pid_off, self.watchdog_pid_off].into_iter().flatten() {
+            self.write_pid(off, pid);
+        }
+    }
+
+    fn write_pid(&self, off: usize, pid: i32) {
         let mut digits = [0u8; 10];
         let mut n = 0;
         let mut v = pid.max(0) as u32;
@@ -295,6 +320,8 @@ pub struct ExecSetup {
     pub rlimits: Vec<(usize, u64)>,
     /// NUL-terminated path to the unit's `cgroup.procs` file, joined before `setuid`.
     pub cgroup_procs: Option<Box<[u8]>>,
+    /// What the process is restricted to (`sandbox` keys), if anything.
+    pub sandbox: Option<Box<crate::sandbox::SandboxSetup>>,
 }
 
 fn pack_cstrings(items: &[String], what: &str) -> Result<(Box<[u8]>, Box<[*const u8]>, usize), String> {
@@ -344,6 +371,7 @@ impl ExecSetup {
             umask: None,
             rlimits: Vec::new(),
             cgroup_procs: None,
+            sandbox: None,
         })
     }
 
@@ -372,6 +400,12 @@ impl ExecSetup {
             0 => None,
             e => Some(Errno(e as i32)),
         }
+    }
+
+    /// Whether the process gets a mount namespace of its own: it is not
+    /// started in the boot pool.
+    pub fn needs_private_mounts(&self) -> bool {
+        self.sandbox.as_ref().map_or(false, |s| s.needs_mount_ns())
     }
 
     /// The program path without NUL.
@@ -936,15 +970,28 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
     for &(res, lim) in &c.setup.rlimits {
         let _ = sys::setrlimit(res, lim, lim);
     }
+    // The sandbox, while the child is still root: mounts first (they need
+    // CAP_SYS_ADMIN), the bounding set, then the user switch with the
+    // capabilities that must survive it.
+    if let Some(sb) = c.setup.sandbox.as_deref() {
+        sb.mounts().map_err(at(Stage::Sandbox))?;
+        sb.caps_before_user_switch(c.setup.user.is_some());
+    }
     if let Some((uid, gid, groups)) = &c.setup.user {
         sys::setgroups(groups).map_err(at(Stage::SetGroups))?;
         sys::setgid(*gid).map_err(at(Stage::SetGid))?;
         sys::setuid(*uid).map_err(at(Stage::SetUid))?;
     }
+    if let Some(sb) = c.setup.sandbox.as_deref() {
+        sb.caps_after_user_switch(c.setup.user.is_some()).map_err(at(Stage::Sandbox))?;
+    }
     if let Some(nice) = c.setup.nice {
         let _ = sys::setpriority(nice);
     }
     c.setup.env.set_listen_pid(sys::getpid());
+    if let Some(sb) = c.setup.sandbox.as_deref() {
+        sb.finish().map_err(at(Stage::Sandbox))?;
+    }
     // SAFETY: argv[0] is a NUL-terminated path and both arrays are
     // NUL-terminated vectors of NUL-terminated strings.
     unsafe { sys::execve(c.argv, c.envp) }.map_err(at(Stage::Exec))

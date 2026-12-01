@@ -112,6 +112,8 @@ class Machine:
         # A private tmpfs on /dev keeps graninit away from the host console;
         # /dev/null and /dev/console are bind mounts of the host's /dev/null.
         setup = (
+            # The root is a mount's root, as PID 1's is on a real machine.
+            f"mount --bind {d} {d} && "
             f"mount -t tmpfs tmpfs {d}/dev && "
             f": > {d}/dev/null && mount --bind /dev/null {d}/dev/null && "
             f": > {d}/dev/console && mount --bind /dev/null {d}/dev/console && "
@@ -2225,6 +2227,185 @@ def admin_cli_and_live_logs(t):
     check("chatty.log.1" in logs and "chatty.log.2" in logs, f"it never rotated while followed: {sorted(logs)}")
 
 
+def process_sandboxing(t):
+    """no_new_privs, capabilities, private_tmp, protect_system, read_only/read_write paths."""
+    def run(label, conf):
+        scripts = []
+
+        def probe_script(name, body, script):
+            scripts.append((name, script))
+            return unit(name, 'exec = ["/bin/sh", "/%s.sh"]\ntype = "oneshot"\nafter = ["prep"]\n%s' % (name, body))
+
+        report = """
+/bin/busybox grep -E 'NoNewPrivs|CapBnd|CapAmb|CapEff|CapPrm' /proc/self/status > /marks/NAME-caps
+echo x > /tmp/private-file 2> /dev/null; echo $? > /marks/NAME-tmp
+{ echo x > /etc/forbidden; } 2> /marks/NAME-etc-err; echo $? > /marks/NAME-etc
+echo x > /marks/NAME-rw-ok; echo $? > /marks/NAME-rw
+echo x > /sub/file 2> /dev/null; echo $? > /marks/NAME-sub
+echo x > /ro/file 2> /dev/null; echo $? > /marks/NAME-ro
+echo x > /root/file 2> /dev/null; echo $? > /marks/NAME-root
+"""
+        units = {
+            "prep.gran": unit("prep", 'exec = ["/bin/sh", "-c", "/bin/busybox mount -t tmpfs tmpfs /sub"]\ntype = "oneshot"'),
+            "strict.gran": probe_script("strict", 'protect_system = "strict"\nprivate_tmp = true\nread_write_paths = ["/marks"]\ncap_bounding = []\n', report.replace("NAME", "strict")),
+            "holes.gran": probe_script("holes", 'protect_system = "strict"\nread_write_paths = ["/marks", "/sub"]\nread_only_paths = ["/ro"]\n', report.replace("NAME", "holes")),
+            "full.gran": probe_script("full", 'protect_system = "full"\n', report.replace("NAME", "full")),
+            "plain.gran": probe_script("plain", "", report.replace("NAME", "plain")),
+            "caps.gran": probe_script("caps", 'user = "svc"\ncap_bounding = ["CAP_NET_BIND_SERVICE"]\ncap_ambient = ["CAP_NET_BIND_SERVICE"]\n', report.replace("NAME", "caps")),
+            "nnp.gran": probe_script("nnp", "no_new_privs = true\n", report.replace("NAME", "nnp")),
+        }
+        rfs = Rootfs("sandbox-" + label, conf, units)
+        for d in ("sub", "ro"):
+            os.makedirs(rfs.path(d), exist_ok=True)
+        for name, script in scripts:
+            write(rfs.path(name + ".sh"), "#!/bin/sh\n" + script.strip("\n") + "\n", 0o755)
+        m = Machine(rfs)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and m.ctl("ping").returncode != 0:
+            time.sleep(0.02)
+        done = ["strict", "holes", "full", "plain", "caps", "nnp"]
+        for n in done:
+            m.wait_state(n, ("done", "failed"), timeout=10)
+        for n in done:
+            check(m.status(n)["state"] == "done", f"{label}: {n}: {m.status(n)}")
+        text = lambda f: open(rfs.mark(f)).read()
+        code = lambda f: int(text(f).strip())
+
+        def caps(n):
+            return dict((l.split(":")[0], l.split(":")[1].strip()) for l in text(n + "-caps").splitlines())
+
+        # An unsandboxed unit is unaffected.
+        c = caps("plain")
+        check(c["NoNewPrivs"] == "0" and c["CapBnd"].endswith("ffffffff") and code("plain-etc") == 0 and code("plain-tmp") == 0, f"{label}: plain: {c}")
+        check(os.path.exists(rfs.path("tmp/private-file")), f"{label}: plain /tmp is the real one")
+        os.unlink(rfs.path("tmp/private-file"))
+        check(code("plain-ro") == 0 and code("plain-sub") == 0, f"{label}: plain /ro, /sub")
+        # strict + private_tmp + no capabilities.
+        c = caps("strict")
+        check(c["NoNewPrivs"] == "1" and c["CapBnd"] == "0000000000000000", f"{label}: strict caps {c}")
+        check(code("strict-etc") != 0 and "Read-only" in text("strict-etc-err"), f"{label}: /etc writable in strict: {text('strict-etc-err')!r}")
+        check(code("strict-rw") == 0, f"{label}: /marks (read_write_paths) not writable")
+        check(code("strict-sub") != 0, f"{label}: a submount (/sub) stayed writable under strict")
+        check(code("strict-ro") != 0 and code("strict-root") != 0, f"{label}: / writable in strict")
+        check(code("strict-tmp") == 0 and not os.path.exists(rfs.path("tmp/private-file")), f"{label}: private_tmp: the file reached the real /tmp or /tmp is read-only")
+        # Holes: /sub writable again, /ro read-only by itself.
+        check(code("holes-sub") == 0 and code("holes-rw") == 0, f"{label}: holes: /sub {text('holes-sub')} /marks {text('holes-rw')}")
+        check(code("holes-ro") != 0, f"{label}: read_only_paths")
+        # protect_system = full: /etc read-only, the rest as before.
+        check(code("full-etc") != 0 and code("full-root") == 0 and code("full-sub") == 0, f"{label}: full")
+        # Capabilities: only CAP_NET_BIND_SERVICE (bit 10), as ambient too.
+        c = caps("caps")
+        check(c["CapBnd"] == "0000000000000400" and c["CapAmb"] == "0000000000000400" and c["CapEff"] == "0000000000000400", f"{label}: caps {c}")
+        check(caps("nnp")["NoNewPrivs"] == "1", f"{label}: no_new_privs")
+        s = m.stats()
+        check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"{label}: PID 1 allocated for sandboxing: {s}")
+        m.stop()
+
+    run("setattr", CONF)
+    run("mountinfo", CONF.replace("debug = true", "debug = true\nsandbox_mount_setattr = false"))
+
+
+def watchdog_restart(t):
+    """watchdog_ms: WATCHDOG_USEC/WATCHDOG_PID, WATCHDOG=1 keeps a unit, silence or =trigger restarts it."""
+    notify = '/bin/graninit bench sdnotify \\"$NOTIFY_SOCKET\\"'
+    units = {
+        # Pets twice, then goes silent.
+        "quiet.gran": unit("quiet", 'exec = ["/bin/sh", "-c", "echo \\"$WATCHDOG_USEC $WATCHDOG_PID $$\\" >> /marks/quiet-env; %s WATCHDOG=1; /bin/busybox sleep 0.15; %s WATCHDOG=1; exec /bin/busybox sleep 300"]\nwatchdog_ms = 400\nrestart = "always"' % (notify, notify)),
+        # Keeps petting: never restarted.
+        "pets.gran": unit("pets", 'exec = ["/bin/sh", "-c", "echo up >> /marks/pets-up; while :; do %s WATCHDOG=1; /bin/busybox sleep 0.1; done"]\nwatchdog_ms = 400\nrestart = "always"' % notify),
+        # Asks for it.
+        "trigger.gran": unit("trigger", 'exec = ["/bin/sh", "-c", "echo up >> /marks/trigger-up; %s WATCHDOG=trigger; exec /bin/busybox sleep 300"]\nwatchdog_ms = 60000\nrestart = "always"' % notify),
+        # A watchdog on a unit that must stay down once it is stopped.
+        "never.gran": unit("never", 'exec = ["/bin/sh", "-c", "echo up >> /marks/never-up; exec /bin/busybox sleep 300"]\nwatchdog_ms = 300\nrestart = "never"'),
+    }
+    rfs = Rootfs("watchdog", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["quiet-env", "pets-up", "trigger-up", "never-up"])
+    deadline = time.monotonic() + 8
+    count = lambda f: len(open(rfs.mark(f)).read().split("\n")) - 1 if os.path.exists(rfs.mark(f)) else 0
+    while time.monotonic() < deadline and not (count("quiet-env") >= 2 and count("trigger-up") >= 2):
+        time.sleep(0.05)
+    env = open(rfs.mark("quiet-env")).read().splitlines()
+    usec, wpid, shell = env[0].split()
+    check(usec == "400000" and wpid == shell, f"WATCHDOG_USEC / WATCHDOG_PID: {env}")
+    check(count("quiet-env") >= 2, "a silent unit was not restarted")
+    check(m.status("quiet")["restarts"] >= 1, f"restarts not counted: {m.status('quiet')}")
+    check(count("trigger-up") >= 2, "WATCHDOG=trigger did not restart")
+    # pets keeps running: one start, and still up after everything above.
+    check(count("pets-up") == 1 and m.status("pets")["restarts"] == 0, f"a unit that pets was restarted: {count('pets-up')} {m.status('pets')}")
+    check(m.status("pets")["state"] == "running", "pets")
+    # restart = "never": stopped for good, not started again.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and m.status("never")["state"] == "running":
+        time.sleep(0.05)
+    time.sleep(0.5)
+    check(m.status("never")["state"] in ("stopped", "failed") and count("never-up") == 1, f"never: {m.status('never')} starts={count('never-up')}")
+    log = open(rfs.path("var/log/graninit/graninit.log")).read()
+    check("quiet: watchdog timeout (400 ms); restarting" in log, f"no log line: {log[-600:]}")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for the watchdog: {s}")
+
+
+def tzif_and_persistent_timer(t):
+    """persistent = true: missed cron runs happen at boot, stamps are atomic and symlink-safe; local time zone parses."""
+    sched = lambda n, extra="": unit(n, f'exec = ["/bin/graninit", "bench", "oneshot", "{n}", "/marks"]\ntype = "oneshot"\ncron = "0 3 * * *"\n{extra}')
+    units = {
+        "missed.gran": sched("missed", "persistent = true"),
+        "fresh.gran": sched("fresh", "persistent = true"),
+        "future.gran": sched("future", "persistent = true"),
+        "nostamp.gran": sched("nostamp", "persistent = true"),
+        "plain.gran": sched("plain"),
+        "utc.gran": sched("utc", 'timezone = "utc"'),
+        "hold.gran": daemon("hold"),
+    }
+    rfs = Rootfs("persistent", CONF, units)
+    zone = next((z for z in ("/usr/share/zoneinfo/America/New_York", "/usr/share/zoneinfo/Europe/Berlin") if os.path.exists(z)), None)
+    if zone:
+        shutil.copy(zone, rfs.path("etc/localtime"))
+    stamps = rfs.path("var/lib/graninit/timers")
+    os.makedirs(stamps)
+    now = int(time.time())
+    for name, value in (("missed", 1_700_000_000), ("fresh", now - 60), ("future", now + 10_000_000)):
+        write(os.path.join(stamps, name), f"{value}\n")
+    m = Machine(rfs)
+    rfs.marks(["missed", "hold"])
+    time.sleep(0.4)
+    for n in ("fresh", "future", "nostamp", "plain", "utc"):
+        check(not os.path.exists(rfs.mark(n)), f"{n} ran: nothing was missed")
+    stamp = int(open(os.path.join(stamps, "missed")).read())
+    check(abs(stamp - int(time.time())) < 30, f"the stamp of the run just made: {stamp}")
+    check(int(open(os.path.join(stamps, "fresh")).read()) == now - 60, "a stamp of a job that did not run was rewritten")
+    leftovers = [f for f in os.listdir(stamps) if f.startswith(".")]
+    check(not leftovers and oct(os.stat(os.path.join(stamps, "missed")).st_mode & 0o777) == "0o644", f"stamp files: {os.listdir(stamps)}")
+    check(m.status("missed")["state"] in ("scheduled", "done"), f"missed: {m.status('missed')}")
+    log = open(rfs.path("var/log/graninit/graninit.log")).read()
+    check("a scheduled run was missed" in log and "missed:" in log, f"no catch-up in the log: {log[-500:]}")
+    check("cannot" not in log, f"errors at boot: {log}")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for timers: {s}")
+    m.stop()
+
+    # The stamp says it just ran: a second boot does not run it again.
+    os.unlink(rfs.mark("missed"))
+    m = Machine(rfs)
+    rfs.marks(["hold"])
+    time.sleep(0.5)
+    check(not os.path.exists(rfs.mark("missed")), "a run that was made was made again")
+    m.stop()
+
+    # A symlink where the stamp directory should be is not followed.
+    victim = os.path.join(WORK, "persistent-victim")
+    os.makedirs(victim, exist_ok=True)
+    shutil.rmtree(stamps)
+    os.symlink(victim, stamps)
+    os.unlink(rfs.mark("hold"))
+    m = Machine(rfs)
+    rfs.marks(["hold"])
+    time.sleep(0.4)
+    check(os.listdir(victim) == [], f"something was written through a symlink: {os.listdir(victim)}")
+    check("persistent timers" in open(rfs.path("var/log/graninit/graninit.log")).read(), "the refused directory was not reported")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -2264,6 +2445,9 @@ SCENARIOS = [
     socket_activation,
     user_supervisor_session,
     admin_cli_and_live_logs,
+    process_sandboxing,
+    watchdog_restart,
+    tzif_and_persistent_timer,
 ]
 
 

@@ -64,6 +64,9 @@ impl RunPaths {
 pub const MAX_IMPORTED: usize = 64;
 pub const MAX_IMPORTED_VALUE: usize = 4096;
 
+/// A clock before this (2020-09-13) has not been set: no catch-up, no stamps.
+const SANE_CLOCK_S: i64 = 1_600_000_000;
+
 /// Set in a `PidMap` value when the process is a unit's helper command
 /// (`exec_pre`, `exec_post`, `exec_reload`), not the unit's own.
 pub const HOOK_BIT: u32 = 1 << 31;
@@ -277,6 +280,15 @@ const ARENA_TOTAL: usize = ARENA_REPLY_OFF + ARENA_REPLY_LEN; // 516 KiB
 pub struct Manager {
     pub(crate) cfg: GlobalCfg,
     pub(crate) rt: RunPaths,
+    /// `/dev/watchdog` (or -1), how often it is petted, when next, and how
+    /// long its absence is tolerated (a driver loaded after boot).
+    /// `/etc/localtime`, read when a unit's `cron` needs it (UTC otherwise).
+    pub(crate) tz: crate::tzif::TzRules,
+    /// Where `persistent` timers keep the time of their last run.
+    pub(crate) stamp_dir: String,
+    pub(crate) wd_fd: RawFd,
+    pub(crate) wd_next_ns: u64,
+    pub(crate) wd_retry_until: u64,
     /// Variables added with `import-env`; they outlive a reload.
     pub(crate) imported_env: Vec<(String, String)>,
     /// Detected when a unit has `condition_virtualization`.
@@ -472,6 +484,11 @@ impl Manager {
         let mut m = Manager {
             cfg,
             rt,
+            tz: crate::tzif::TzRules::utc(),
+            stamp_dir: String::new(),
+            wd_fd: -1,
+            wd_next_ns: 0,
+            wd_retry_until: 0,
             imported_env: Vec::new(),
             units: Vec::new(),
             order: Vec::new(),
@@ -756,6 +773,7 @@ impl Manager {
         }
         self.units = units;
         self.prepare_sockets();
+        self.prepare_timers();
         self.detect_virt_if_needed();
         self.order = order;
         for e in &errors {
@@ -785,7 +803,8 @@ impl Manager {
         }
 
         let has_sockets = !u.cfg.sockets().is_empty();
-        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify || has_sockets;
+        let wd_ms = u.cfg.watchdog_ms();
+        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify || has_sockets || wd_ms > 0;
         // What the helper commands get: the same, minus LISTEN_*: they are not
         // handed the sockets, so they must not think they have them.
         let mut hook_env: Option<Rc<EnvBlock>> = None;
@@ -804,18 +823,24 @@ impl Manager {
             if !env.iter().any(|(k, _)| k == "PATH") {
                 env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
             }
-            if u.cfg.ready == Ready::Notify {
+            if u.cfg.ready == Ready::Notify || wd_ms > 0 {
                 let path = format!("{}/{name}", self.rt.notify);
                 env.push(("NOTIFY_SOCKET".to_string(), path.clone()));
                 u.notify_path = Some(path.into_bytes());
             }
-            if has_sockets {
+            if has_sockets || wd_ms > 0 {
                 hook_env = Some(EnvBlock::new(&env).map_err(|e| format!("{name}: {e}"))?);
-                // sd_listen_fds(3): LISTEN_PID is filled in by each child.
-                env.push(("LISTEN_FDS".to_string(), u.cfg.sockets().len().to_string()));
-                let names: Vec<&str> = u.cfg.sockets().iter().map(|s| s.name.as_str()).collect();
-                env.push(("LISTEN_FDNAMES".to_string(), names.join(":")));
-                EnvBlock::new_with_listen_pid(&env).map_err(|e| format!("{name}: {e}"))?
+                // sd_listen_fds(3) and sd_watchdog_enabled(3): the pids are
+                // filled in by each child.
+                if has_sockets {
+                    env.push(("LISTEN_FDS".to_string(), u.cfg.sockets().len().to_string()));
+                    let names: Vec<&str> = u.cfg.sockets().iter().map(|s| s.name.as_str()).collect();
+                    env.push(("LISTEN_FDNAMES".to_string(), names.join(":")));
+                }
+                if wd_ms > 0 {
+                    env.push(("WATCHDOG_USEC".to_string(), (wd_ms * 1000).to_string()));
+                }
+                EnvBlock::new_with_pids(&env, has_sockets, wd_ms > 0).map_err(|e| format!("{name}: {e}"))?
             } else {
                 EnvBlock::new(&env).map_err(|e| format!("{name}: {e}"))?
             }
@@ -877,6 +902,16 @@ impl Manager {
             setup.rlimits = u.cfg.rlimits.clone();
             setup.set_chdir(u.cfg.chdir.as_deref()).map_err(|e| format!("{name}: {e}"))?;
         }
+        let use_setattr = self.cfg.sandbox_mount_setattr;
+        let make_sandbox = |cfg: &UnitCfg| -> Result<Option<alloc::boxed::Box<crate::sandbox::SandboxSetup>>, String> {
+            match cfg.sandbox() {
+                Some(sb) => Ok(Some(alloc::boxed::Box::new(crate::sandbox::SandboxSetup::new(sb, cfg.create_dirs(), use_setattr).map_err(|e| format!("{}: {e}", cfg.name))?))),
+                None => Ok(None),
+            }
+        };
+        if let Some(setup) = u.setup.as_mut() {
+            setup.sandbox = make_sandbox(&u.cfg)?;
+        }
         // Helper commands run as the service does: same environment, user,
         // limits and directory.
         if !u.cfg.exec_pre().is_empty() || !u.cfg.exec_post().is_empty() || u.cfg.exec_reload().is_some() {
@@ -901,6 +936,7 @@ impl Manager {
                 s.umask = umask;
                 s.rlimits = rlimits.clone();
                 s.chdir = chdir.clone();
+                s.sandbox = make_sandbox(&u.cfg)?;
                 Ok((s, ignore))
             };
             let mut hooks = Hooks::default();
@@ -967,11 +1003,98 @@ impl Manager {
     /// has one that fires again.
     fn next_trigger(&self, idx: u32, now_boot: u64) -> Option<(Timer, u64)> {
         let u = &self.units[idx as usize];
-        if let Some(spec) = u.cfg.cron {
-            spec.next_after(time::realtime_ns()).map(|next_real| (Timer::Cron, next_real as u64))
+        if u.cfg.cron.is_some() {
+            self.cron_after(idx, time::realtime_ns()).map(|next_real| (Timer::Cron, next_real as u64))
         } else {
             u.cfg.every_ns.map(|interval| (Timer::Scheduled, now_boot.saturating_add(interval)))
         }
+    }
+
+    /// The next moment after `after_ns` (UTC nanoseconds) that unit `idx`'s
+    /// `cron` matches, in local time unless it says `timezone = "utc"`.
+    fn cron_after(&self, idx: u32, after_ns: i64) -> Option<i64> {
+        let u = &self.units[idx as usize];
+        let spec = u.cfg.cron?;
+        if u.cfg.timezone_utc() || self.tz.is_utc() {
+            spec.next_after(after_ns)
+        } else {
+            spec.next_after_tz(after_ns, &self.tz)
+        }
+    }
+
+    /// Time zone and `persistent` stamp directory, for the units that use
+    /// them (boot and reload; allocates).
+    pub(crate) fn prepare_timers(&mut self) {
+        let any_local = self.units.iter().any(|u| u.cfg.cron.is_some() && !u.cfg.timezone_utc());
+        self.tz = if any_local { crate::tzif::load_localtime() } else { crate::tzif::TzRules::utc() };
+        let any_persistent = self.units.iter().any(|u| u.cfg.persistent());
+        if any_persistent && !self.silent {
+            self.stamp_dir = if self.rt.user { format!("{}/timers", self.rt.state_dir) } else { "/var/lib/graninit/timers".to_string() };
+            if let Err(e) = sys::mkdirs_nofollow(self.stamp_dir.as_bytes(), 0o755, None) {
+                let dir = self.stamp_dir.clone();
+                self.error(format!("cannot make {dir} for persistent timers: {e}").as_bytes());
+                self.stamp_dir.clear();
+            }
+        }
+    }
+
+    /// When the persistent job of `idx` last started, from its stamp.
+    fn read_stamp(&self, idx: u32) -> Option<i64> {
+        if self.stamp_dir.is_empty() {
+            return None;
+        }
+        let path = format!("{}/{}", self.stamp_dir, self.units[idx as usize].cfg.name);
+        let text = sys::read_file(path.as_bytes(), 64).ok()?;
+        core::str::from_utf8(&text).ok()?.trim().parse::<i64>().ok()
+    }
+
+    /// A `persistent` job whose scheduled time has passed since it last ran
+    /// (the machine was off): it runs now. Not on a clock that has not been
+    /// set yet (an RTC-less board before NTP), and not on a stamp from the
+    /// future.
+    fn catch_up_due(&self, idx: u32) -> bool {
+        if !self.units[idx as usize].cfg.persistent() {
+            return false;
+        }
+        let now = time::realtime_ns();
+        if now < SANE_CLOCK_S * 1_000_000_000 {
+            return false;
+        }
+        match self.read_stamp(idx) {
+            Some(last) if last * 1_000_000_000 <= now => self.cron_after(idx, last * 1_000_000_000).map_or(false, |next| next <= now),
+            _ => false,
+        }
+    }
+
+    /// Records that a `persistent` job starts now: written next to its place
+    /// and renamed, through descriptors, never through a symlink; nothing
+    /// is allocated (it runs after boot).
+    pub(crate) fn write_stamp(&self, idx: u32) {
+        let u = &self.units[idx as usize];
+        let now = time::realtime_ns().div_euclid(1_000_000_000);
+        if !u.cfg.persistent() || self.stamp_dir.is_empty() || now < SANE_CLOCK_S || u.cfg.name.len() > 64 {
+            return;
+        }
+        let mut tmp = [0u8; 80];
+        let mut t = Out::new(&mut tmp);
+        t.byte(b'.');
+        t.push_str(&u.cfg.name);
+        t.push_str(".tmp");
+        let tmp_len = t.len();
+        let mut digits = [0u8; 24];
+        let mut d = Out::new(&mut digits);
+        d.uint(now as u64);
+        d.byte(b'\n');
+        let Ok(dfd) = sys::open(self.stamp_dir.as_bytes(), sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW | sys::o::CLOEXEC, 0) else { return };
+        let tmp = &tmp[..tmp_len];
+        if let Ok(fd) = sys::openat(dfd, tmp, sys::o::WRONLY | sys::o::CREAT | sys::o::TRUNC | sys::o::NOFOLLOW, 0o644) {
+            let ok = sys::write_all(fd, d.as_bytes()).and_then(|_| sys::fsync(fd)).is_ok();
+            sys::close_quiet(fd);
+            if !ok || sys::renameat(dfd, tmp, dfd, u.cfg.name.as_bytes()).is_err() {
+                let _ = sys::unlinkat(dfd, tmp, 0);
+            }
+        }
+        sys::close_quiet(dfd);
     }
 
     /// Arms the next scheduled trigger (`cron` or `every`) for unit `idx`,
@@ -1030,7 +1153,12 @@ impl Manager {
             };
             if wanted {
                 any = true;
-                if scheduled_deferred {
+                if scheduled_deferred && self.catch_up_due(idx) {
+                    // Due while the machine was off: it runs now, and goes on from there.
+                    say!(self, info, "{}: a scheduled run was missed; running it now", self.units[idx as usize].cfg.name);
+                    self.write_stamp(idx);
+                    self.request_start(idx);
+                } else if scheduled_deferred {
                     self.units[idx as usize].want = true;
                     self.units[idx as usize].last = Last::None;
                     self.arm_schedule(idx, boot_now);
@@ -1126,6 +1254,13 @@ impl Manager {
             {
                 self.set_state(idx, State::Listening);
                 return;
+            }
+        }
+        // A service with a watchdog has to say so again before this runs out.
+        if state == State::Active && self.units[idx as usize].pid != 0 {
+            let wd = self.units[idx as usize].cfg.watchdog_ms();
+            if wd > 0 {
+                self.units[idx as usize].timer = Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000));
             }
         }
         // `binds_to`: what is bound to a unit goes down with it.
@@ -1372,7 +1507,10 @@ impl Manager {
             self.run_builtin(idx);
         } else {
             let u = &self.units[idx as usize];
-            let can_pool = u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || u.cfg.ready == Ready::Notify;
+            // A process with a mount namespace of its own takes longer to set
+            // up than a pool slot should be held: spawned on its own.
+            let can_pool = (u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || u.cfg.ready == Ready::Notify)
+                && !u.setup.as_ref().map_or(false, |s| s.needs_private_mounts());
             self.spawn_unit(idx, pool, can_pool);
         }
     }
@@ -1668,8 +1806,10 @@ impl Manager {
         // Readiness: a pipe as fd 3 in the service (a pipe, not a socket, so
         // that the service closing it shows up as end-of-file), plus a bound
         // socket for sd_notify-style clients.
-        if failure.is_none() && has_socks && self.units[idx as usize].cfg.ready == Ready::Notify {
-            // Fd 3 is the first socket: NOTIFY_SOCKET is the only channel.
+        let wants_socket = self.units[idx as usize].cfg.ready == Ready::Notify || self.units[idx as usize].cfg.watchdog_ms() > 0;
+        if failure.is_none() && wants_socket && (has_socks || self.units[idx as usize].cfg.ready != Ready::Notify) {
+            // NOTIFY_SOCKET only: fd 3 is the first socket (or the unit is not
+            // ready-gated, and only the watchdog listens).
             if let Some(path) = self.units[idx as usize].notify_path.as_deref() {
                 let _ = sys::unlink(path);
                 if let Ok(bound) = sys::socket(sys::SOCK_DGRAM) {
@@ -1735,7 +1875,7 @@ impl Manager {
                         if let Some(bp) = pool_for_drain {
                             // Pool children are still in our memory: one with
                             // its own oom_score_adj would leak it into them.
-                            if setup.oom_score_adj != crate::exec::DEFAULT_OOM_SCORE_ADJ {
+                            if setup.oom_score_adj != crate::exec::DEFAULT_OOM_SCORE_ADJ || setup.needs_private_mounts() {
                                 bp.pool.drain(&mut |u, pid, e| bp.fails.push((u, pid, e)));
                             }
                         }
@@ -2122,6 +2262,7 @@ impl Manager {
         }
         self.units = new_units;
         self.prepare_sockets();
+        self.prepare_timers();
         for idx in 0..self.units.len() as u32 {
             if self.units[idx as usize].state == State::Listening {
                 self.watch_socks(idx, true);

@@ -622,6 +622,8 @@ impl Manager {
     fn finalize(&mut self) -> ! {
         // The last line graninit.log gets: it is closed next.
         say!(self, info, "syncing disks");
+        // The hardware watchdog stops counting: what follows can take a while.
+        self.watchdog_disarm();
         let swaps = read_proc_file(b"/proc/swaps");
         let mounts = read_proc_file(b"/proc/self/mounts");
         let root = teardown(&mut LiveTeardown { mgr: self }, proc_text(&swaps), proc_text(&mounts));

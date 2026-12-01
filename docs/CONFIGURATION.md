@@ -23,6 +23,8 @@ The syntax is a strict subset of TOML (`[section]`, `key = value`, basic/literal
 | `cgroup2` | bool | `true` | Mount unified cgroup v2 on `/sys/fs/cgroup` if absent |
 | `services_dir` | string \| array | `["/etc/graninit/services.d"]` | Directories containing `*.gran` unit files |
 | `quiet` | bool | `false` | Suppress routine boot/shutdown progress on `/dev/console` |
+| `watchdog_sec` | int | `0` (off) | Keep the hardware watchdog `watchdog_device` (default `/dev/watchdog`) armed with this timeout and pet it every half of it. A driver that loads after boot is waited for a minute. Disarmed (the magic close) at an orderly shutdown; not in a `--user` session |
+| `sandbox_mount_setattr` | bool | `true` | Make mount trees read-only with `mount_setattr(2)` (Linux 5.12); `false` (or an older kernel) uses `/proc/self/mountinfo`, mount by mount |
 | `default_target` | string | — | A [target](#targets-hooks-conditions-and-sockets) started at boot, with what it needs and wants, in addition to the units marked `boot` (not in rescue mode). `graninit.unit=NAME` on the kernel command line overrides it |
 | `debug` | bool | `false` | Record every spawn, exit, timer, and shutdown transition in `graninit.log` |
 
@@ -80,6 +82,15 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `condition_virtualization` | string | — | `"true"` (any VM or container), `"false"` (real hardware), `"vm"` or `"container"`; otherwise skipped |
 | `sockets` | array of tables | `[]` | Sockets PID 1 binds and passes to the unit (see below) |
 | `on_demand` | bool | `true` | With `sockets`: start the unit when something connects, not at boot |
+| `no_new_privs` | bool | on with any key below | `PR_SET_NO_NEW_PRIVS`: the process and its children can never gain privileges (setuid files, file capabilities) |
+| `cap_bounding` | array | — | Capabilities (`"CAP_NET_BIND_SERVICE"`) the process and its children can ever have; `[]` drops all. Unset: unchanged |
+| `cap_ambient` | array | `[]` | Capabilities kept across the switch to `user` (a service that is not root and binds port 443); must be in `cap_bounding` |
+| `private_tmp` | bool | `false` | A private `tmpfs` on `/tmp` (and `/var/tmp`, if that is a directory) |
+| `protect_system` | bool \| string | `false` | `true`: `/usr`, `/boot`, `/efi` read-only; `"full"`: also `/etc`; `"strict"`: everything except `/dev`, `/proc`, `/sys`, `/run`, `create_dirs`, `read_write_paths` (and `/tmp` with `private_tmp`) |
+| `read_only_paths`, `read_write_paths` | array | `[]` | Read-only trees, and writable ones inside what `protect_system` made read-only. A path that does not exist is skipped |
+| `watchdog_ms` | int | — | The service must send `WATCHDOG=1` to `$NOTIFY_SOCKET` at least this often (100 ms or more); it gets `WATCHDOG_USEC` and `WATCHDOG_PID`. Silence, or `WATCHDOG=trigger`, stops it and, unless `restart = "never"`, starts it again |
+| `persistent` | bool | `false` | With `cron`: a run missed while the machine was off happens at boot (the time of the last run is kept in `/var/lib/graninit/timers/NAME`, or `$XDG_STATE_HOME/graninit/timers/` in a user session). Not on a clock that was never set (before 2020-09-13), and not for a unit with no stamp yet |
+| `timezone` | string | `"local"` | `cron` is read in the time of `/etc/localtime` (TZif v1-v3 with the POSIX rule for later years; UTC if there is none) or, with `"utc"`, UTC. A time the clocks skip is not run that day; one they repeat runs once, the first time |
 | `after` | string \| array | `[]` | Soft ordering: wait until listed units settle (active, stopped, or failed) |
 | `before` | string \| array | `[]` | Inverse of `after` |
 | `restart` | string | `"always"` | `"always"`, `"on-failure"`, or `"never"` |
@@ -132,6 +143,14 @@ sockets = [
 ```
 
 `listen` is `unix:`, `unixgram:`, `unixseq:`, `fifo:` plus an absolute path, or `tcp:`, `udp:` plus `a.b.c.d:port`, or `tcp6:`, `udp6:` plus `[addr]:port`; `mode` (octal string, default `"0666"`) applies to socket and FIFO files; `name` (default: the unit name) is what `LISTEN_FDNAMES` says. At most 13 per unit. PID 1 creates them (and the directories, never through a symlink) at boot, shows the unit as `listening`, and starts it when something connects or writes. The process gets them as fds 3, 4, ... with `LISTEN_PID`, `LISTEN_FDS` and `LISTEN_FDNAMES` set. PID 1 keeps the sockets while the service is down or restarting, so clients queue instead of being refused. A unit that stops listens again (`mask` it to keep it down). With `on_demand = false` the unit starts at boot as usual and only the sockets outlive it. `ready = "notify"` together with `sockets` uses `NOTIFY_SOCKET` only: fd 3 is the first socket, not the readiness pipe. A socket that cannot be bound (the address is in use, a file is in the way) fails the unit; a reload tries again. One process per connection (`socket_accept = true`) is not supported. `graninit import` does not turn `.socket` units into `sockets` yet.
+
+---
+
+## Sandboxing, watchdogs and timers
+
+A unit with `no_new_privs`, capabilities, `private_tmp`, `protect_system` or `read_only_paths` is started in a mount namespace of its own, made a slave of the host's before anything is mounted, outside the boot pool. `protect_system = "strict"` makes the whole tree read-only with `mount_setattr(2)` and `AT_RECURSIVE` (a bind mount remounted read-only would leave submounts writable), then binds the writable holes over themselves. It needs PID 1's privileges: a `--user` supervisor cannot start such a unit, and the unit fails with "cannot set up its sandbox". `/` must be a mount's root, as it is for PID 1; in a chroot the unit refuses to start rather than risk mounting through a shared parent.
+
+`graninit import` maps `NoNewPrivileges=`, `CapabilityBoundingSet=` (including `~`), `AmbientCapabilities=`, `PrivateTmp=`, `ProtectSystem=`, `ReadOnlyPaths=`, `ReadWritePaths=`, `WatchdogSec=` and, for timers, `Persistent=` and local time (`OnCalendar=... UTC` becomes `timezone = "utc"`). Services whose unit files had `ProtectSystem=strict` really are strict now: what they write must be in `StateDirectory=`/`RuntimeDirectory=`/`ReadWritePaths=`.
 
 ---
 

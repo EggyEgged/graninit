@@ -135,6 +135,18 @@ assemble() {
     log "running graninit import $* inside the image"
     uchroot "$root" /usr/local/sbin/graninit import "$@"
     uchroot "$root" /usr/local/libexec/graninit-vm-probe install
+    # The hardware watchdog QEMU gives every VM (-device i6300esb): its driver
+    # is loaded at boot and PID 1 pets /dev/watchdog (see the probe).
+    uns sh -eu -c '
+        r=$1
+        mkdir -p "$r/etc/modules-load.d"
+        printf "i6300esb\n" > "$r/etc/modules-load.d/graninit-vm-watchdog.conf"
+        if grep -q "^\[graninit\]" "$r/etc/graninit/graninit.conf"; then
+            sed -i "s/^\[graninit\]\$/[graninit]\nwatchdog_sec = 6/" "$r/etc/graninit/graninit.conf"
+        else
+            printf "\n[graninit]\nwatchdog_sec = 6\n" >> "$r/etc/graninit/graninit.conf"
+        fi
+    ' watchdog "$root"
     # Size: the tree plus a third, at least 256 MiB of free space.
     used=$(uns du -sxm "$root" | cut -f1)
     size=$(( used + used / 3 + 256 ))

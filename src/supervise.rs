@@ -70,6 +70,7 @@ impl Manager {
                 self.handle_event(fd, kind, bits);
             }
             let mut now = time::now_ns();
+            self.watchdog_tick(now);
             self.fire_timers(now);
             if self.shutdown.is_some() {
                 // Run the shutdown as far as it can go before blocking again.
@@ -347,6 +348,10 @@ impl Manager {
             let ms_left = at.saturating_sub(now) / 1_000_000;
             earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
         }
+        if self.wd_next_ns != 0 {
+            let ms_left = self.wd_next_ns.saturating_sub(now) / 1_000_000;
+            earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+        }
         if let Some(s) = &self.shutdown {
             let mut consider = |at: u64| {
                 let ms_left = at.saturating_sub(now) / 1_000_000;
@@ -389,8 +394,12 @@ impl Manager {
             dbg!(self, "timer {kind:?} for {}", self.units[idx as usize].cfg.name);
             match kind {
                 Timer::Restart => self.pending.push(idx),
+                Timer::Watchdog => self.watchdog_expired(idx),
                 Timer::Scheduled | Timer::Cron => {
                     if self.units[idx as usize].pid == 0 && self.units[idx as usize].want {
+                        if kind == Timer::Cron {
+                            self.write_stamp(idx);
+                        }
                         self.set_state(idx, State::Waiting);
                         self.pending.push(idx);
                     } else if self.units[idx as usize].want {
@@ -437,6 +446,7 @@ impl Manager {
         let mut buf = [0u8; 4096];
         let mut at_eof = false;
         let mut ready = false;
+        let (mut pet, mut trigger) = (false, false);
         // Level-triggered: whatever is left is reported again next tick.
         for _ in 0..NOTIFY_READS_PER_TICK {
             match sys::read(fd, &mut buf) {
@@ -445,7 +455,13 @@ impl Manager {
                     at_eof = true;
                     break;
                 }
-                Ok(n) => ready |= from_pipe || sd_notify_ready(&buf[..n]),
+                Ok(n) => {
+                    ready |= from_pipe || sd_notify_ready(&buf[..n]);
+                    if !from_pipe {
+                        pet |= sd_notify_has(&buf[..n], b"WATCHDOG=1");
+                        trigger |= sd_notify_has(&buf[..n], b"WATCHDOG=trigger");
+                    }
+                }
                 // EAGAIN: the peer is still there, there is just nothing to
                 // read right now. Everything else means the channel is gone.
                 Err(sys::Errno::AGAIN) => break,
@@ -473,6 +489,105 @@ impl Manager {
             self.units[idx as usize].timer = None;
             self.become_ready(idx);
         }
+        let wd = self.units[idx as usize].cfg.watchdog_ms();
+        if wd > 0 && self.units[idx as usize].pid != 0 {
+            if trigger {
+                self.watchdog_expired(idx);
+            } else if pet {
+                // Only the watchdog's own timer is moved: not a stop's deadline.
+                if matches!(self.units[idx as usize].timer, None | Some((Timer::Watchdog, _))) && self.units[idx as usize].state == State::Active {
+                    self.units[idx as usize].timer = Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000));
+                }
+            }
+        }
+    }
+
+    /// The service did not say `WATCHDOG=1` in time (or said `WATCHDOG=trigger`):
+    /// it is stopped and, unless it must stay down, started again.
+    pub(crate) fn watchdog_expired(&mut self, idx: u32) {
+        let u = &self.units[idx as usize];
+        if u.pid == 0 || !matches!(u.state, State::Active | State::Starting) {
+            return;
+        }
+        let again = u.cfg.restart != Restart::Never;
+        let mut buf = [0u8; 160];
+        let mut out = Out::new(&mut buf);
+        out.push_str(&u.cfg.name);
+        out.push_str(": watchdog timeout (");
+        out.uint(u.cfg.watchdog_ms());
+        out.push_str(" ms); ");
+        out.push_str(if again { "restarting" } else { "stopping" });
+        self.error(out.as_bytes());
+        let u = &mut self.units[idx as usize];
+        u.last = Last::Watchdog;
+        u.restarts += 1;
+        self.request_stop(idx, again);
+    }
+
+    // -------------------------------------------------------- hardware watchdog
+
+    /// Opens `/dev/watchdog` and arms it (boot; a driver that loads later is
+    /// waited for a minute).
+    pub fn watchdog_start(&mut self) {
+        if self.cfg.watchdog_sec == 0 || self.rt.user || self.silent {
+            return;
+        }
+        let now = time::now_ns();
+        self.wd_retry_until = now + 60_000_000_000;
+        self.watchdog_try_open(now);
+    }
+
+    fn watchdog_try_open(&mut self, now: u64) {
+        let dev = self.cfg.watchdog_device.clone();
+        match sys::open(dev.as_bytes(), sys::o::WRONLY | sys::o::CLOEXEC, 0) {
+            Ok(fd) => {
+                let mut secs = self.cfg.watchdog_sec as i32;
+                if sys::ioctl_us(fd, sys::WDIOC_SETTIMEOUT, &mut secs as *mut i32 as usize).is_err() {
+                    say!(self, error, "watchdog {dev}: cannot set the timeout to {} s; the device's own is used", self.cfg.watchdog_sec);
+                }
+                self.wd_fd = fd;
+                say!(self, info, "watchdog {dev} armed: {} s, petted every {} s", secs, (self.cfg.watchdog_sec / 2).max(1));
+                self.watchdog_pet(now);
+            }
+            Err(sys::Errno::NOENT) | Err(sys::Errno::NXIO) if now < self.wd_retry_until => {
+                self.wd_next_ns = now + 1_000_000_000;
+            }
+            Err(e) => {
+                self.wd_retry_until = 0;
+                say!(self, error, "watchdog {dev}: {e}; none is used");
+            }
+        }
+    }
+
+    pub(crate) fn watchdog_pet(&mut self, now: u64) {
+        if sys::ioctl_us(self.wd_fd, sys::WDIOC_KEEPALIVE, 0).is_err() {
+            // Not every driver has the ioctl; any byte but 'V' also pets.
+            let _ = sys::write(self.wd_fd, &[0]);
+        }
+        self.wd_next_ns = now + (self.cfg.watchdog_sec as u64 / 2).max(1) * 1_000_000_000;
+    }
+
+    /// Called every time the loop wakes.
+    pub(crate) fn watchdog_tick(&mut self, now: u64) {
+        if self.cfg.watchdog_sec == 0 || self.wd_next_ns == 0 || now < self.wd_next_ns {
+            return;
+        }
+        if self.wd_fd >= 0 {
+            self.watchdog_pet(now);
+        } else if now < self.wd_retry_until {
+            self.watchdog_try_open(now);
+        }
+    }
+
+    /// The magic close: the hardware stops counting, so that an orderly
+    /// shutdown is not answered by a reset.
+    pub(crate) fn watchdog_disarm(&mut self) {
+        if self.wd_fd >= 0 {
+            let _ = sys::write(self.wd_fd, b"V");
+            sys::close_quiet(self.wd_fd);
+            self.wd_fd = -1;
+        }
+        self.wd_next_ns = 0;
     }
 
     // ----------------------------------------------------------------- output
@@ -935,19 +1050,24 @@ pub(crate) fn rotate_files(base: &[u8], keep: u8) {
     }
 }
 
-/// Whether an sd_notify(3) datagram says the service is ready: one of its
-/// newline-separated assignments is exactly `READY=1`.
-pub(crate) fn sd_notify_ready(msg: &[u8]) -> bool {
+/// Whether an sd_notify(3) datagram has `line` as one of its
+/// newline-separated assignments, exactly.
+pub(crate) fn sd_notify_has(msg: &[u8], line: &[u8]) -> bool {
     let mut start = 0;
     for i in 0..=msg.len() {
         if i == msg.len() || msg[i] == b'\n' {
-            if &msg[start..i] == b"READY=1" {
+            if &msg[start..i] == line {
                 return true;
             }
             start = i + 1;
         }
     }
     false
+}
+
+/// Whether the datagram says the service is ready (`READY=1`).
+pub(crate) fn sd_notify_ready(msg: &[u8]) -> bool {
+    sd_notify_has(msg, b"READY=1")
 }
 
 #[cfg(test)]
@@ -1065,6 +1185,17 @@ mod tests {
                 sys::close_quiet(fd);
             }
         }
+    }
+
+    #[test]
+    fn watchdog_messages_are_exact_lines() {
+        assert!(sd_notify_has(b"WATCHDOG=1", b"WATCHDOG=1"));
+        assert!(sd_notify_has(b"STATUS=ok\nWATCHDOG=1\n", b"WATCHDOG=1"));
+        assert!(sd_notify_has(b"WATCHDOG=trigger", b"WATCHDOG=trigger"));
+        for no in [&b""[..], b"WATCHDOG=10", b"XWATCHDOG=1", b"WATCHDOG_USEC=1", b"WATCHDOG=0", b" WATCHDOG=1", b"STATUS=WATCHDOG=1"] {
+            assert!(!sd_notify_has(no, b"WATCHDOG=1"), "{:?}", core::str::from_utf8(no));
+        }
+        assert!(!sd_notify_has(b"WATCHDOG=trigger", b"WATCHDOG=1"));
     }
 
     #[test]

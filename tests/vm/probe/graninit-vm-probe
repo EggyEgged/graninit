@@ -160,6 +160,23 @@ run_probe() {
         check multi_user_target core $? "multi-user.target ${tstate:-?}"
     fi
 
+    # 4d. The hardware watchdog (QEMU's i6300esb, watchdog_sec = 6): held open and
+    # petted by PID 1. Waiting longer than its timeout shows it: unpetted, the
+    # VM would have been reset (and QEMU, run with -no-reboot, would have exited).
+    if grep -q '^watchdog_sec' /etc/graninit/graninit.conf 2>/dev/null; then
+        # The driver loads in the background after boot.
+        for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/watchdog ] && break; sleep 1; done
+        if [ -e /dev/watchdog ]; then
+            sleep 9
+            wstate=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)
+            held=$(ls -l /proc/1/fd 2>/dev/null | grep -c '/dev/watchdog')
+            [ "$wstate" = active ] && [ "$held" -ge 1 ]
+            check watchdog_hw core $? "state=${wstate:-?} held_by_pid1=$held (survived 9 s with a 6 s timeout)"
+        else
+            say "INFO watchdog_hw no /dev/watchdog: this kernel has no i6300esb driver"
+        fi
+    fi
+
     # 5. What graninit supervises
     status=$($G status --tsv 2>&1)
     sst=$?

@@ -90,6 +90,7 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
     if let Err(e) = mgr.ctl_open() {
         say!(mgr, error, "cannot create the control socket: {e}");
     }
+    mgr.watchdog_start();
     mgr.start_boot_set();
     if !mgr.cfg.quiet {
         if let Some(done) = mgr.boot_done {

@@ -27,6 +27,9 @@ pub mod nr {
     pub const MUNMAP: usize = 11;
     pub const MADVISE: usize = 28;
     pub const FSYNC: usize = 74;
+    pub const UNSHARE: usize = 272;
+    pub const CAPSET: usize = 126;
+    pub const MOUNT_SETATTR: usize = 442;
     pub const INOTIFY_ADD_WATCH: usize = 254;
     pub const INOTIFY_INIT1: usize = 294;
     pub const IOCTL: usize = 16;
@@ -1176,6 +1179,96 @@ pub fn mmap_anon(len: usize) -> Res<usize> {
 }
 
 pub const MADV_DONTNEED: usize = 4;
+
+pub const CLONE_NEWNS: usize = 0x20000;
+pub const MS_REC: usize = 0x4000;
+pub const MS_PRIVATE: usize = 0x40000;
+pub const MS_SLAVE: usize = 0x80000;
+pub const PR_SET_KEEPCAPS: i32 = 8;
+pub const PR_CAPBSET_DROP: i32 = 24;
+pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
+pub const PR_CAP_AMBIENT: i32 = 47;
+pub const PR_CAP_AMBIENT_RAISE: usize = 2;
+pub const PR_CAP_AMBIENT_CLEAR_ALL: usize = 4;
+pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+/// `mount_setattr(2)`: apply to the whole mount tree below the path.
+pub const AT_RECURSIVE: usize = 0x8000;
+pub const MOUNT_ATTR_RDONLY: u64 = 0x1;
+pub const SIZEOF_MOUNT_ATTR: usize = 32;
+/// `ioctl` requests of the watchdog drivers (`linux/watchdog.h`).
+pub const WDIOC_KEEPALIVE: usize = 0x8004_5705;
+pub const WDIOC_SETTIMEOUT: usize = 0xc004_5706;
+
+/// `struct mount_attr` of mount_setattr(2).
+#[repr(C)]
+pub struct MountAttr {
+    pub attr_set: u64,
+    pub attr_clr: u64,
+    pub propagation: u64,
+    pub userns_fd: u64,
+}
+
+/// `struct __user_cap_header_struct` and `__user_cap_data_struct`.
+#[repr(C)]
+pub struct CapHeader {
+    pub version: u32,
+    pub pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CapData {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
+}
+
+/// `prctl(2)` with all four arguments.
+pub fn prctl4(option: i32, a2: usize, a3: usize, a4: usize, a5: usize) -> Res<usize> {
+    unsafe { ck(sc5(nr::PRCTL, option as usize, a2, a3, a4, a5)) }
+}
+
+pub fn unshare(flags: usize) -> Res<()> {
+    unsafe { ck(sc1(nr::UNSHARE, flags)) }.map(|_| ())
+}
+
+/// `capset(2)` for the calling thread, version 3: `data[0]` holds capabilities
+/// 0-31, `data[1]` 32-63.
+pub fn capset(data: &[CapData; 2]) -> Res<()> {
+    let hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    unsafe { ck(sc2(nr::CAPSET, &hdr as *const CapHeader as usize, data.as_ptr() as usize)) }.map(|_| ())
+}
+
+/// `mount(2)` on NUL-terminated strings the caller holds (a null pointer
+/// for "none"). No stack buffers and no allocation: for the child between
+/// `clone` and `execve`, whose stack is a few KiB.
+///
+/// # Safety
+/// Every non-null pointer must point at a NUL-terminated string.
+pub unsafe fn mount_c(src: *const u8, target: *const u8, fstype: *const u8, flags: usize, data: *const u8) -> Res<()> {
+    unsafe { ck(sc6(nr::MOUNT, src as usize, target as usize, fstype as usize, flags, data as usize, 0)) }.map(|_| ())
+}
+
+/// `mount_setattr(2)` on `path` (NUL-terminated).
+///
+/// # Safety
+/// `path` must point at a NUL-terminated string.
+pub unsafe fn mount_setattr_c(dirfd: RawFd, path: *const u8, flags: usize, attr: &MountAttr) -> Res<()> {
+    unsafe { ck(sc5(nr::MOUNT_SETATTR, dirfd as usize, path as usize, flags, attr as *const MountAttr as usize, SIZEOF_MOUNT_ATTR)) }.map(|_| ())
+}
+
+/// `openat(2)` on a NUL-terminated path, no stack buffer.
+///
+/// # Safety
+/// `path` must point at a NUL-terminated string.
+pub unsafe fn openat_c(dirfd: RawFd, path: *const u8, flags: i32) -> Res<RawFd> {
+    unsafe { ck(sc4(nr::OPENAT, dirfd as usize, path as usize, flags as usize, 0)) }.map(|fd| fd as RawFd)
+}
+
+/// `renameat(2)`.
+pub fn renameat(olddir: RawFd, old: &[u8], newdir: RawFd, new: &[u8]) -> Res<()> {
+    with_path(old, |a| with_path(new, |b| unsafe { ck(sc4(nr::RENAMEAT, olddir as usize, a as usize, newdir as usize, b as usize)) })).map(|_| ())
+}
 
 pub const IN_MODIFY: u32 = 0x2;
 pub const IN_MOVED_TO: u32 = 0x80;

@@ -740,6 +740,10 @@ pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
     }
 }
 
+fn sandbox_mut(u: &mut UnitCfg) -> &mut SandboxCfg {
+    u.extra_mut().sandbox.get_or_insert_with(Default::default)
+}
+
 fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec>> {
     let shape = || format!("{where_}: 'sockets' must be an array of tables, e.g. [{{ listen = \"unix:/run/x.sock\" }}]");
     let Value::Array(items) = v else { return Err(shape()) };
@@ -777,6 +781,91 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
             return Err(format!("{where_}: sockets: the same address twice"));
         }
         out.push(SocketSpec { kind, addr, mode: mode.unwrap_or(0o666), name: name.unwrap_or_else(|| unit.to_string()), ipv6_only: v6only });
+    }
+    Ok(out)
+}
+
+/// Linux capability names, by number (`linux/capability.h`).
+const CAP_NAMES: [&str; 41] = [
+    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE", "NET_BIND_SERVICE",
+    "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN",
+    "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE",
+    "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE",
+];
+
+/// Every capability name this kernel interface knows, `CAP_`-prefixed.
+pub fn capability_names() -> Vec<String> {
+    CAP_NAMES.iter().map(|n| format!("CAP_{n}")).collect()
+}
+
+/// The number of a capability named `CAP_NET_ADMIN` or `net_admin`.
+pub fn capability_bit(name: &str) -> Option<u8> {
+    let n = name.strip_prefix("CAP_").or_else(|| name.strip_prefix("cap_")).unwrap_or(name);
+    CAP_NAMES.iter().position(|c| c.eq_ignore_ascii_case(n)).map(|i| i as u8)
+}
+
+/// `protect_system`: how much of the file system a service cannot write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtectSystem {
+    #[default]
+    Off,
+    /// `/usr`, `/boot` and `/efi` read-only.
+    Yes,
+    /// Also `/etc`.
+    Full,
+    /// Everything but `/dev`, `/proc`, `/sys`, `/run` and what the unit
+    /// names (`read_write_paths`, `create_dirs`).
+    Strict,
+}
+
+/// What `sandbox` keys of a unit ask for (see `exec::SandboxSetup`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SandboxCfg {
+    /// `None`: on when anything else here is set.
+    pub no_new_privs: Option<bool>,
+    /// Capabilities kept in the bounding set; `None`: left alone.
+    pub cap_bounding: Option<u64>,
+    /// Capabilities the process has after switching user.
+    pub cap_ambient: u64,
+    pub private_tmp: bool,
+    pub protect_system: ProtectSystem,
+    pub read_only: Vec<String>,
+    pub read_write: Vec<String>,
+}
+
+impl SandboxCfg {
+    /// A private mount namespace is needed.
+    pub fn needs_mount_ns(&self) -> bool {
+        self.private_tmp || self.protect_system != ProtectSystem::Off || !self.read_only.is_empty()
+    }
+
+    /// `no_new_privs`: explicit, or on whenever any sandbox option is.
+    pub fn no_new_privs(&self) -> bool {
+        self.no_new_privs.unwrap_or(true)
+    }
+}
+
+fn want_caps(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
+    let names = want_names(key, v, where_)?;
+    let mut mask = 0u64;
+    for n in &names {
+        match capability_bit(n) {
+            Some(b) => mask |= 1 << b,
+            None => return Err(format!("{where_}: '{key}': unknown capability '{n}' (like CAP_NET_BIND_SERVICE)")),
+        }
+    }
+    Ok(mask)
+}
+
+fn want_abs_paths(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
+    let mut out = Vec::new();
+    for p in want_names(key, v, where_)? {
+        // systemd's `-` ("fine if missing") is what happens anyway.
+        let p = p.strip_prefix('-').unwrap_or(&p).to_string();
+        if !p.starts_with('/') || p.len() > 1000 || p.contains('\0') {
+            return Err(format!("{where_}: '{key}': '{p}' is not an absolute path"));
+        }
+        out.push(p);
     }
     Ok(out)
 }
@@ -829,6 +918,15 @@ pub struct UnitExtra {
     pub sockets: Vec<SocketSpec>,
     /// Start the unit when something connects (default), not at boot.
     pub on_demand: Option<bool>,
+    /// Restrictions applied to the process (see [`SandboxCfg`]).
+    pub sandbox: Option<alloc::boxed::Box<SandboxCfg>>,
+    /// A `NOTIFY_SOCKET` message `WATCHDOG=1` is due at least this often
+    /// (milliseconds) or the unit is restarted.
+    pub watchdog_ms: Option<u64>,
+    /// `cron` runs missed while the machine was off run at the next boot.
+    pub persistent: bool,
+    /// `timezone = "utc"`: `cron` is read in UTC, not local time.
+    pub timezone_utc: bool,
 }
 
 impl UnitCfg {
@@ -888,6 +986,22 @@ impl UnitCfg {
 
     pub fn on_demand(&self) -> bool {
         self.extra.as_ref().and_then(|e| e.on_demand).unwrap_or(true)
+    }
+
+    pub fn sandbox(&self) -> Option<&SandboxCfg> {
+        self.extra.as_ref().and_then(|e| e.sandbox.as_deref())
+    }
+
+    pub fn watchdog_ms(&self) -> u64 {
+        self.extra.as_ref().and_then(|e| e.watchdog_ms).unwrap_or(0)
+    }
+
+    pub fn persistent(&self) -> bool {
+        self.extra.as_ref().map_or(false, |e| e.persistent)
+    }
+
+    pub fn timezone_utc(&self) -> bool {
+        self.extra.as_ref().map_or(false, |e| e.timezone_utc)
     }
 
     pub fn has_conditions(&self) -> bool {
@@ -982,6 +1096,11 @@ pub struct GlobalCfg {
     pub log_keep: u8,
     /// Target started at boot besides the units marked `boot` (unset: only those).
     pub default_target: Option<String>,
+    /// Hardware watchdog PID 1 keeps petting (`/dev/watchdog`); 0: none.
+    pub watchdog_sec: u32,
+    pub watchdog_device: String,
+    /// Use mount_setattr(2) to make mount trees read-only (else mountinfo).
+    pub sandbox_mount_setattr: bool,
     pub ctrl_alt_del: CtrlAltDel,
     pub shutdown_timeout_ms: u32,
     pub final_timeout_ms: u32,
@@ -1003,6 +1122,9 @@ impl Default for GlobalCfg {
             log_max_bytes: 8 << 20,
             log_keep: 1,
             default_target: None,
+            watchdog_sec: 0,
+            watchdog_device: "/dev/watchdog".to_string(),
+            sandbox_mount_setattr: true,
             ctrl_alt_del: CtrlAltDel::Reboot,
             shutdown_timeout_ms: 5_000,
             final_timeout_ms: 1_000,
@@ -1301,6 +1423,18 @@ impl GlobalCfg {
                                 Value::Int(i) if (4096..=1 << 40).contains(&i) => cfg.log_max_bytes = i as u64,
                                 _ => return Err(format!("{w}: 'log_max_bytes' must be an integer number of bytes")),
                             },
+                            "watchdog_sec" => match v {
+                                Value::Int(i) if (0..=3600).contains(&i) => cfg.watchdog_sec = i as u32,
+                                _ => return Err(format!("{w}: 'watchdog_sec' must be an integer 0..=3600")),
+                            },
+                            "watchdog_device" => {
+                                let d = want_str(&key, &v, &w)?;
+                                if !d.starts_with("/dev/") {
+                                    return Err(format!("{w}: 'watchdog_device' must be a path under /dev"));
+                                }
+                                cfg.watchdog_device = d.to_string();
+                            }
+                            "sandbox_mount_setattr" => cfg.sandbox_mount_setattr = want_bool(&key, &v, &w)?,
                             "default_target" => {
                                 let n = want_str(&key, &v, &w)?;
                                 if !is_valid_name(n) {
@@ -1432,6 +1566,45 @@ impl UnitCfg {
                 "user" => u.user = Some(want_str(&key, &v, &w())?.to_string()),
                 "group" => u.group = Some(want_str(&key, &v, &w())?.to_string()),
                 "needs" => u.needs = want_names(&key, &v, &w())?,
+                "no_new_privs" => match v {
+                    Value::Bool(b) => sandbox_mut(&mut u).no_new_privs = Some(b),
+                    _ => return Err(format!("{}: 'no_new_privs' must be true or false", w())),
+                },
+                "cap_bounding" => sandbox_mut(&mut u).cap_bounding = Some(want_caps(&key, &v, &w())?),
+                "cap_ambient" => sandbox_mut(&mut u).cap_ambient = want_caps(&key, &v, &w())?,
+                "private_tmp" => match v {
+                    Value::Bool(b) => sandbox_mut(&mut u).private_tmp = b,
+                    _ => return Err(format!("{}: 'private_tmp' must be true or false", w())),
+                },
+                "protect_system" => {
+                    sandbox_mut(&mut u).protect_system = match &v {
+                        Value::Bool(false) => ProtectSystem::Off,
+                        Value::Bool(true) => ProtectSystem::Yes,
+                        Value::Str(s) => match s.as_str() {
+                            "false" | "no" => ProtectSystem::Off,
+                            "true" | "yes" => ProtectSystem::Yes,
+                            "full" => ProtectSystem::Full,
+                            "strict" => ProtectSystem::Strict,
+                            _ => return Err(format!("{}: 'protect_system' must be false, true, \"full\" or \"strict\"", w())),
+                        },
+                        _ => return Err(format!("{}: 'protect_system' must be false, true, \"full\" or \"strict\"", w())),
+                    }
+                }
+                "read_only_paths" => sandbox_mut(&mut u).read_only = want_abs_paths(&key, &v, &w())?,
+                "read_write_paths" => sandbox_mut(&mut u).read_write = want_abs_paths(&key, &v, &w())?,
+                "watchdog_ms" => match v {
+                    Value::Int(i) if (100..=86_400_000).contains(&i) => u.extra_mut().watchdog_ms = Some(i as u64),
+                    _ => return Err(format!("{}: 'watchdog_ms' must be an integer between 100 and 86400000", w())),
+                },
+                "persistent" => match v {
+                    Value::Bool(b) => u.extra_mut().persistent = b,
+                    _ => return Err(format!("{}: 'persistent' must be true or false", w())),
+                },
+                "timezone" => match want_str(&key, &v, &w())? {
+                    "local" => {}
+                    "utc" | "UTC" => u.extra_mut().timezone_utc = true,
+                    _ => return Err(format!("{}: 'timezone' must be \"local\" or \"utc\"", w())),
+                },
                 "sockets" => u.extra_mut().sockets = want_sockets(name, &v, &w())?,
                 "on_demand" => match v {
                     Value::Bool(b) => u.extra_mut().on_demand = Some(b),
@@ -1615,6 +1788,22 @@ impl UnitCfg {
         }
         if let Some(c) = u.conflicts().iter().find(|c| u.needs.contains(c) || u.binds_to().contains(c)) {
             return Err(format!("{}: 'conflicts' names '{c}', which it also needs", w()));
+        }
+        if let Some(sb) = u.sandbox() {
+            if let Some(b) = sb.cap_bounding {
+                if sb.cap_ambient & !b != 0 {
+                    return Err(format!("{}: 'cap_ambient' names capabilities that 'cap_bounding' drops", w()));
+                }
+            }
+            if u.kind == Kind::Target {
+                return Err(format!("{}: a target has no process: sandbox keys do not apply", w()));
+            }
+        }
+        if u.persistent() && u.cron.is_none() {
+            return Err(format!("{}: 'persistent' needs 'cron'", w()));
+        }
+        if u.timezone_utc() && u.cron.is_none() {
+            return Err(format!("{}: 'timezone' applies to 'cron' only", w()));
         }
         if u.kind == Kind::Target && !u.sockets().is_empty() {
             return Err(format!("{}: a target has no process: 'sockets' do not apply", w()));
@@ -1998,6 +2187,49 @@ cgroup_delegate = true
         assert_eq!(parse_ipv6("2001:db8::8:800:200c:417a"), Some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 8, 8, 0, 0x20, 0x0c, 0x41, 0x7a]));
         assert_eq!(parse_ipv6("::"), Some([0; 16]));
         assert!(parse_ipv6("1:2:3:4:5:6:7").is_none() && parse_ipv6("::g").is_none() && parse_ipv6("1::2::3").is_none());
+    }
+
+    #[test]
+    fn sandbox_watchdog_and_timer_keys() {
+        let u = one_unit(
+            b"[w]\nexec = [\"/bin/w\"]\nno_new_privs = true\ncap_bounding = [\"CAP_NET_BIND_SERVICE\", \"chown\"]\ncap_ambient = \"CAP_NET_BIND_SERVICE\"\nprivate_tmp = true\nprotect_system = \"strict\"\nread_only_paths = [\"/srv/a\", \"-/srv/b\"]\nread_write_paths = [\"/var/lib/w\"]\nwatchdog_ms = 5000\n",
+        )
+        .unwrap();
+        let sb = u.sandbox().unwrap();
+        assert_eq!(sb.cap_bounding, Some(1 << 10 | 1));
+        assert_eq!(sb.cap_ambient, 1 << 10);
+        assert!(sb.private_tmp && sb.needs_mount_ns() && sb.no_new_privs());
+        assert_eq!(sb.protect_system, ProtectSystem::Strict);
+        assert_eq!(sb.read_only, ["/srv/a", "/srv/b"], "a leading '-' (missing is fine) is accepted");
+        assert_eq!(u.watchdog_ms(), 5000);
+        // Ordinary units pay nothing.
+        assert!(one_unit(b"[p]\nexec = [\"/bin/p\"]\n").unwrap().extra.is_none());
+        // protect_system spellings.
+        for (v, want) in [("true", ProtectSystem::Yes), ("\"yes\"", ProtectSystem::Yes), ("\"full\"", ProtectSystem::Full), ("false", ProtectSystem::Off)] {
+            let u = one_unit(format!("[p]\nexec = [\"/bin/p\"]\nprotect_system = {v}\n").as_bytes()).unwrap();
+            assert_eq!(u.sandbox().unwrap().protect_system, want, "{v}");
+        }
+        for (src, err) in [
+            ("cap_bounding = [\"CAP_NOPE\"]", "unknown capability"),
+            ("cap_bounding = [\"CAP_CHOWN\"]\ncap_ambient = [\"CAP_KILL\"]", "drops"),
+            ("protect_system = \"sometimes\"", "protect_system"),
+            ("read_only_paths = [\"relative\"]", "absolute"),
+            ("no_new_privs = 1", "true or false"),
+            ("watchdog_ms = 10", "between"),
+            ("persistent = true", "needs 'cron'"),
+            ("timezone = \"utc\"", "applies to 'cron'"),
+            ("cron = \"0 3 * * *\"\ntimezone = \"mars\"", "local"),
+        ] {
+            let e = one_unit(format!("[p]\nexec = [\"/bin/p\"]\n{src}\n").as_bytes()).unwrap_err();
+            assert!(e.contains(err), "{src}: {e}");
+        }
+        let c = one_unit(b"[j]\nexec = [\"/bin/j\"]\ncron = \"0 3 * * *\"\ntimezone = \"utc\"\npersistent = true\n").unwrap();
+        assert!(c.persistent() && c.timezone_utc());
+        assert!(!one_unit(b"[j]\nexec = [\"/bin/j\"]\ncron = \"0 3 * * *\"\n").unwrap().timezone_utc());
+        let g = GlobalCfg::from_table(parse(b"[graninit]\nwatchdog_sec = 30\nwatchdog_device = \"/dev/watchdog0\"\nsandbox_mount_setattr = false\n").unwrap(), "c").unwrap();
+        assert_eq!((g.watchdog_sec, g.watchdog_device.as_str(), g.sandbox_mount_setattr), (30, "/dev/watchdog0", false));
+        assert!(GlobalCfg::from_table(parse(b"[graninit]\nwatchdog_device = \"/tmp/x\"\n").unwrap(), "c").is_err());
+        assert_eq!(GlobalCfg::default().watchdog_sec, 0);
     }
 
     #[test]

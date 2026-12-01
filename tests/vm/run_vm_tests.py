@@ -240,6 +240,9 @@ def boot(distro, img, timeout, kvm, verbose=False):
         "-kernel", str(img["kernel"]), "-initrd", str(img["initrd"]), "-append", cmdline,
         "-drive", f"file={img['disk']},if=virtio,format=raw", "-snapshot",
         "-nic", "user,model=virtio-net-pci",
+        # A hardware watchdog: PID 1 must keep petting it (or the VM resets,
+        # which -no-reboot turns into QEMU exiting) and disarm it at poweroff.
+        "-device", "i6300esb",
     ]
     if img.get("data"):
         cmd += ["-drive", f"file={img['data']},if=virtio,format=raw"]

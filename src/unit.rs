@@ -70,6 +70,8 @@ pub enum Timer {
     Scheduled,
     /// Wall-clock cron trigger (`CLOCK_REALTIME` UTC deadline).
     Cron,
+    /// The service has not sent `WATCHDOG=1` in time.
+    Watchdog,
 }
 
 /// How a unit last ended or why it is not up. Structured rather than a
@@ -95,6 +97,8 @@ pub enum Last {
     ConditionSkipped,
     /// Its sockets could not be bound.
     Socket(sys::Errno),
+    /// It stopped sending `WATCHDOG=1` and was restarted.
+    Watchdog,
     Builtin(sys::Errno),
 }
 
@@ -129,6 +133,7 @@ impl Last {
             Last::Invalid => out.push_str("invalid configuration"),
             Last::Masked => out.push_str("masked"),
             Last::ConditionSkipped => out.push_str("skipped: condition not met"),
+            Last::Watchdog => out.push_str("watchdog timeout"),
             Last::Socket(e) => {
                 out.push_str("cannot listen: ");
                 out.push_str(e.name());
@@ -168,6 +173,7 @@ pub fn write_spawn_error(e: &SpawnError, unit: &Unit, out: &mut Out) {
             out.push_str(unit.cfg.user.as_deref().unwrap_or("?"));
         }
         Stage::Cgroup => out.push_str("cannot attach cgroup"),
+        Stage::Sandbox => out.push_str("cannot set up its sandbox"),
         Stage::Clone => out.push_str("cannot fork"),
         Stage::Timeout => out.push_str("stuck before execve, killed"),
         Stage::Internal => out.push_str("internal spawn error"),

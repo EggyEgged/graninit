@@ -920,6 +920,68 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                     }
                 }
             }
+            ("Service", "NoNewPrivileges") => {
+                if matches!(v, "yes" | "true" | "1" | "on") {
+                    spec.extras.push("no_new_privs = true".into());
+                }
+            }
+            ("Service", "PrivateTmp") => {
+                if matches!(v, "yes" | "true" | "1" | "on") {
+                    spec.extras.push("private_tmp = true".into());
+                }
+            }
+            ("Service", "ProtectSystem") => match v {
+                "yes" | "true" | "1" | "on" => spec.extras.push("protect_system = true".into()),
+                "full" => spec.extras.push("protect_system = \"full\"".into()),
+                "strict" => spec.extras.push("protect_system = \"strict\"".into()),
+                _ => {}
+            },
+            ("Service", k @ ("ReadOnlyPaths" | "ReadWritePaths")) => {
+                let mut paths: Vec<String> = Vec::new();
+                for p in v.split_ascii_whitespace() {
+                    let p = p.trim_start_matches(['-', '+']);
+                    if p.starts_with('/') && !p.contains('%') && !p.contains('$') {
+                        push_unique(&mut paths, p);
+                    } else {
+                        push_unique(&mut ignored, k);
+                    }
+                }
+                if !paths.is_empty() {
+                    let key = if k == "ReadOnlyPaths" { "read_only_paths" } else { "read_write_paths" };
+                    spec.extras.push(format!("{key} = {}", toml_array(&paths)));
+                }
+            }
+            ("Service", k @ ("CapabilityBoundingSet" | "AmbientCapabilities")) => {
+                // A leading `~` means every capability but these.
+                let (invert, list) = match v.trim().strip_prefix('~') {
+                    Some(rest) => (true, rest),
+                    None => (false, v.trim()),
+                };
+                let mut named: Vec<String> = Vec::new();
+                for c in list.split_ascii_whitespace() {
+                    if crate::config::capability_bit(c).is_some() {
+                        push_unique(&mut named, &c.to_ascii_uppercase());
+                    } else {
+                        push_unique(&mut ignored, k);
+                    }
+                }
+                let caps: Vec<String> = if invert {
+                    crate::config::capability_names().into_iter().filter(|n| !named.iter().any(|x| x.trim_start_matches("CAP_") == n.trim_start_matches("CAP_"))).collect()
+                } else {
+                    named
+                };
+                let key = if k == "CapabilityBoundingSet" { "cap_bounding" } else { "cap_ambient" };
+                // An empty value (`CapabilityBoundingSet=`) resets the list in systemd:
+                // here it is an empty list, which drops everything.
+                if !v.trim().is_empty() || key == "cap_bounding" {
+                    spec.extras.push(format!("{key} = {}", toml_array(&caps)));
+                }
+            }
+            ("Service", "WatchdogSec") => match crate::config::parse_duration_ns(v) {
+                Some(ns) if ns >= 100_000_000 => spec.extras.push(format!("watchdog_ms = {}", ns / 1_000_000)),
+                Some(0) => {}
+                _ => push_unique(&mut ignored, "WatchdogSec"),
+            },
             ("Service", k) => push_unique(&mut ignored, k),
             _ => {}
         }
@@ -928,6 +990,7 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
     // Timers become `cron`/`every` on the service itself.
     if let Some(timer) = timer {
         let mut scheduled = false;
+        let mut persistent = false;
         for (section, k, v) in ini_entries(timer) {
             if section != "Timer" {
                 continue;
@@ -943,20 +1006,24 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                 "OnCalendar" if !scheduled => match map_on_calendar(&v) {
                     Some(c) => {
                         spec.extras.push(format!("cron = {}", toml_quote(&c)));
-                        if !c.starts_with('@') && !v.trim().to_ascii_lowercase().ends_with("utc") {
-                            notes.push(format!("timer OnCalendar={v}: graninit's cron runs in UTC, systemd's in local time"));
+                        // Local time, as in systemd, unless the timer says UTC.
+                        if v.trim().to_ascii_lowercase().ends_with("utc") {
+                            spec.extras.push("timezone = \"utc\"".into());
                         }
                         scheduled = true;
                     }
                     None => notes.push(format!("timer OnCalendar={v} has no 5-field cron equivalent")),
                 },
                 "OnBootSec" | "OnStartupSec" => spec.extras.push("on_boot = true".into()),
+                "Persistent" if matches!(v.as_str(), "yes" | "true" | "1" | "on") => persistent = true,
                 _ => {}
             }
         }
         if !scheduled {
             spec.no_boot = true;
             notes.push("its timer could not be translated; start it by hand".into());
+        } else if persistent && spec.extras.iter().any(|e| e.starts_with("cron =")) {
+            spec.extras.push("persistent = true".into());
         }
         spec.extras.dedup();
     }
@@ -2216,6 +2283,40 @@ mod tests {
     }
 
     #[test]
+    fn sandboxing_watchdog_and_persistent_timers_are_imported() {
+        let t = arch();
+        t.exe("usr/bin/daemon");
+        let svc = "[Service]\nExecStart=/usr/bin/daemon\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=full\n\
+                   ReadWritePaths=/var/lib/d -/var/cache/d %t/x\nReadOnlyPaths=/srv\n\
+                   CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nWatchdogSec=30\n";
+        let timer = "[Timer]\nOnCalendar=*-*-* 03:00:00\nPersistent=true\n";
+        let spec = parse_systemd("d.service", svc, Some(timer), &t.root, "/bin/sh");
+        let text = render(&spec, &|_| true);
+        let u = &units_of(&text)[0];
+        let sb = u.sandbox().unwrap_or_else(|| panic!("no sandbox in:\n{text}"));
+        assert!(sb.private_tmp && sb.no_new_privs() && sb.protect_system == crate::config::ProtectSystem::Full, "{text}");
+        assert_eq!(sb.read_write, ["/var/lib/d", "/var/cache/d", "/run/x"], "{text}");
+        assert_eq!(sb.read_only, ["/srv"]);
+        assert_eq!(sb.cap_bounding, Some(1 << 10 | 1 << 0));
+        assert_eq!(sb.cap_ambient, 1 << 10);
+        assert_eq!(u.watchdog_ms(), 30_000);
+        assert!(u.persistent() && !u.timezone_utc() && u.cron.is_some(), "{text}");
+        // `~` is every capability but these; an explicit UTC stays UTC.
+        let spec = parse_systemd(
+            "e.service",
+            "[Service]\nExecStart=/usr/bin/daemon\nCapabilityBoundingSet=~CAP_SYS_ADMIN CAP_SYS_MODULE\n",
+            Some("[Timer]\nOnCalendar=*-*-* 04:00:00 UTC\n"),
+            &t.root,
+            "/bin/sh",
+        );
+        let u = &units_of(&render(&spec, &|_| true))[0];
+        let bound = u.sandbox().unwrap().cap_bounding.unwrap();
+        assert_eq!(bound & (1 << 21 | 1 << 16), 0, "SYS_ADMIN and SYS_MODULE are dropped");
+        assert_eq!(bound & 1 << 10, 1 << 10, "the others stay");
+        assert!(u.timezone_utc());
+    }
+
+    #[test]
     fn network_online_target_becomes_a_wait_online_oneshot() {
         let t = arch();
         t.exe("usr/local/sbin/graninit");
@@ -2363,7 +2464,8 @@ mod tests {
         assert!(spec.skipped_deps.contains(&"network.target".to_string()));
         let text = render(&spec, &|n| n == "fstab");
         assert!(text.contains("# dependencies with no graninit unit here: network.target, auditd"), "{text}");
-        assert!(text.contains("not applied: ExecReload, RuntimeDirectoryMode, ProtectSystem"), "{text}");
+        assert!(text.contains("not applied: ExecReload, RuntimeDirectoryMode"), "{text}");
+        assert!(text.contains("protect_system = \"strict\""), "{text}");
         let u = &units_of(&text)[0];
         assert_eq!((u.name.as_str(), u.after.clone(), u.restart), ("ssh", vec!["fstab".to_string()], crate::config::Restart::OnFailure));
         assert_eq!(u.kill_mode, crate::config::KillMode::Process);

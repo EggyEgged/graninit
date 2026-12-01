@@ -31,6 +31,17 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// (year, month, day) to days since 1970-01-01 (the inverse of [`civil_from_days`]).
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64; // March = 0
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe as i64 - 719_468
+}
+
 fn two(out: &mut Out, v: u64) {
     out.byte(b'0' + (v / 10) as u8);
     out.byte(b'0' + (v % 10) as u8);
@@ -253,6 +264,30 @@ impl CronSpec {
     }
 }
 
+impl CronSpec {
+    /// [`CronSpec::next_after`] for a schedule read in the local time of `tz`:
+    /// the next matching moment strictly after `now_realtime_ns`, as UTC
+    /// nanoseconds. A time the clocks skip (the hour that goes forward) does
+    /// not happen that day; a time they repeat (the hour that goes back)
+    /// happens once, the first time.
+    pub fn next_after_tz(&self, now_realtime_ns: i64, tz: &crate::tzif::TzRules) -> Option<i64> {
+        let off = tz.utc_offset_at(now_realtime_ns.div_euclid(1_000_000_000)) as i64;
+        // The schedule's own reading of the clock: UTC arithmetic on local time.
+        let mut naive = now_realtime_ns + off * 1_000_000_000;
+        // A bounded search: a gap can only skip one candidate in a row per day.
+        for _ in 0..400 {
+            let cand = self.next_after(naive)?;
+            if let Some(utc) = tz.local_to_utc(cand / 1_000_000_000) {
+                if utc * 1_000_000_000 > now_realtime_ns {
+                    return Some(utc * 1_000_000_000);
+                }
+            }
+            naive = cand;
+        }
+        None
+    }
+}
+
 /// Human duration for status output: `31us`, `42ms`, `1s`, `3h2m1s`.
 pub fn format_duration(ns: u64, out: &mut Out) {
     // Boundaries sit half a unit below the next unit, so 999 999 ns is 1 ms.
@@ -283,6 +318,31 @@ mod tests {
     use super::*;
 
     // Anchors computed independently with Python's datetime module.
+    #[test]
+    fn cron_in_local_time_across_clock_changes() {
+        let ny = crate::tzif::TzRules::from_posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let utc = |y: i64, mo: u32, d: u32, h: i64, mi: i64| (super::days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60) * 1_000_000_000;
+        let at = |expr: &str, now: i64| CronSpec::parse(expr).unwrap().next_after_tz(now, &ny);
+        // An ordinary day, winter and summer: 03:00 local is 08:00 / 07:00 UTC.
+        assert_eq!(at("0 3 * * *", utc(2024, 1, 15, 12, 0)), Some(utc(2024, 1, 16, 8, 0)));
+        assert_eq!(at("0 3 * * *", utc(2024, 7, 15, 12, 0)), Some(utc(2024, 7, 16, 7, 0)));
+        // Spring forward (2024-03-10): 02:30 does not exist that day; the job waits for the next.
+        assert_eq!(at("30 2 * * *", utc(2024, 3, 9, 12, 0)), Some(utc(2024, 3, 11, 6, 30)));
+        // Fall back (2024-11-03): 01:30 happens twice and fires on the first (EDT) ...
+        assert_eq!(at("30 1 * * *", utc(2024, 11, 2, 12, 0)), Some(utc(2024, 11, 3, 5, 30)));
+        // ... and, once it has fired, not again at the second one: next day, EST.
+        assert_eq!(at("30 1 * * *", utc(2024, 11, 3, 5, 31)), Some(utc(2024, 11, 4, 6, 30)));
+        assert_eq!(at("30 1 * * *", utc(2024, 11, 3, 6, 10)), Some(utc(2024, 11, 4, 6, 30)));
+        // UTC rules give the UTC answer.
+        let u = crate::tzif::TzRules::utc();
+        let spec = CronSpec::parse("15 4 * * *").unwrap();
+        for now in [utc(2024, 1, 1, 0, 0), utc(2024, 6, 30, 23, 59), 0] {
+            assert_eq!(spec.next_after_tz(now, &u), spec.next_after(now));
+        }
+        // Never matching stays None (Feb 30).
+        assert_eq!(at("0 0 30 2 *", utc(2024, 1, 1, 0, 0)), None);
+    }
+
     #[test]
     fn civil_from_days_anchors() {
         for (days, y, m, d) in [
