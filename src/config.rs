@@ -775,7 +775,7 @@ fn sandbox_mut(u: &mut UnitCfg) -> &mut SandboxCfg {
     u.extra_mut().sandbox.get_or_insert_with(Default::default)
 }
 
-fn want_sockets(unit: &str, v: Value, where_: &str) -> CfgResult<Vec<SocketSpec>> {
+fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec>> {
     let shape = || format!("{where_}: 'sockets' must be an array of tables, e.g. [{{ listen = \"unix:/run/x.sock\" }}]");
     let Value::Array(items) = v else { return Err(shape()) };
     if items.len() > MAX_SOCKETS {
@@ -786,19 +786,19 @@ fn want_sockets(unit: &str, v: Value, where_: &str) -> CfgResult<Vec<SocketSpec>
         let Value::Table(t) = item else { return Err(shape()) };
         let mut listen = None;
         let (mut mode, mut name, mut v6only) = (None, None, false);
-        for (k, val) in t.entries {
+        for (k, val) in &t.entries {
             match (k.as_str(), val) {
-                ("listen", Value::Str(s)) => listen = Some(parse_listen(&s).map_err(|e| format!("{where_}: sockets: {e}"))?),
+                ("listen", Value::Str(s)) => listen = Some(parse_listen(s).map_err(|e| format!("{where_}: sockets: {e}"))?),
                 ("mode", Value::Str(m)) => {
-                    mode = Some(u32::from_str_radix(&m, 8).ok().filter(|&m| m <= 0o7777).ok_or_else(|| format!("{where_}: sockets: bad mode '{m}' (octal, like \"0660\")"))?)
+                    mode = Some(u32::from_str_radix(m, 8).ok().filter(|&m| m <= 0o7777).ok_or_else(|| format!("{where_}: sockets: bad mode '{m}' (octal, like \"0660\")"))?)
                 }
                 ("name", Value::Str(n)) => {
                     if n.is_empty() || n.len() > 255 || !n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
                         return Err(format!("{where_}: sockets: bad name '{n}' (letters, digits, '.', '_' and '-')"));
                     }
-                    name = Some(n);
+                    name = Some(n.clone());
                 }
-                ("ipv6_only", Value::Bool(b)) => v6only = b,
+                ("ipv6_only", Value::Bool(b)) => v6only = *b,
                 (other, _) => return Err(format!("{where_}: sockets: unknown or mistyped key '{other}' (listen, mode, name, ipv6_only)")),
             }
         }
@@ -876,7 +876,7 @@ impl SandboxCfg {
     }
 }
 
-fn want_caps(key: &str, v: Value, where_: &str) -> CfgResult<u64> {
+fn want_caps(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
     let names = want_names(key, v, where_)?;
     let mut mask = 0u64;
     for n in &names {
@@ -888,16 +888,15 @@ fn want_caps(key: &str, v: Value, where_: &str) -> CfgResult<u64> {
     Ok(mask)
 }
 
-fn want_abs_paths(key: &str, v: Value, where_: &str) -> CfgResult<Vec<String>> {
-    let mut out = want_names(key, v, where_)?;
-    for p in &mut out {
+fn want_abs_paths(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
+    let mut out = Vec::new();
+    for p in want_names(key, v, where_)? {
         // systemd's `-` ("fine if missing") is what happens anyway.
-        if p.starts_with('-') {
-            p.remove(0);
-        }
+        let p = p.strip_prefix('-').unwrap_or(&p).to_string();
         if !p.starts_with('/') || p.len() > 1000 || p.contains('\0') {
             return Err(format!("{where_}: '{key}': '{p}' is not an absolute path"));
         }
+        out.push(p);
     }
     Ok(out)
 }
@@ -1055,13 +1054,9 @@ impl UnitCfg {
     }
 
     pub fn new(name: &str, file: &str) -> Self {
-        Self::new_owned(name.to_string(), file.to_string())
-    }
-
-    pub(crate) fn new_owned(name: String, file: String) -> Self {
         UnitCfg {
-            name,
-            file,
+            name: name.to_string(),
+            file: file.to_string(),
             kind: Kind::Daemon,
             exec: Vec::new(),
             exec_stop: None,
@@ -1191,13 +1186,6 @@ fn want_str<'a>(key: &str, v: &'a Value, where_: &str) -> CfgResult<&'a str> {
     }
 }
 
-fn into_str(key: &str, v: Value, where_: &str) -> CfgResult<String> {
-    match v {
-        Value::Str(s) => Ok(s),
-        _ => Err(format!("{where_}: '{key}' must be a string")),
-    }
-}
-
 fn want_ms(key: &str, v: &Value, where_: &str) -> CfgResult<u32> {
     match v {
         Value::Int(i) if (0..=86_400_000).contains(i) => Ok(*i as u32),
@@ -1213,32 +1201,27 @@ fn want_bool(key: &str, v: &Value, where_: &str) -> CfgResult<bool> {
 }
 
 /// A string or an array of strings.
-fn want_names(key: &str, v: Value, where_: &str) -> CfgResult<Vec<String>> {
+fn want_names(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
+    let one = |x: &Value| match x {
+        Value::Str(s) => Ok(s.clone()),
+        _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
+    };
     match v {
-        Value::Str(s) => Ok(vec![s]),
-        Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for x in items {
-                match x {
-                    Value::Str(s) => out.push(s),
-                    _ => return Err(format!("{where_}: '{key}' must be a string or an array of strings")),
-                }
-            }
-            Ok(out)
-        }
+        Value::Str(_) => Ok(vec![one(v)?]),
+        Value::Array(items) => items.iter().map(one).collect(),
         _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
     }
 }
 
 /// `[["prog", "arg"], ["prog2"]]`, or one command `["prog", "arg"]`.
-fn want_commands(key: &str, v: Value, where_: &str) -> CfgResult<Vec<Vec<String>>> {
+fn want_commands(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<Vec<String>>> {
     let bad = || format!("{where_}: '{key}' must be an array of commands, each an array of strings, e.g. [[\"/bin/true\"]]");
     let Value::Array(items) = v else { return Err(bad()) };
     if items.is_empty() {
         return Ok(Vec::new());
     }
     if items.iter().all(|i| matches!(i, Value::Str(_))) {
-        return want_str_array(key, Value::Array(items), where_).map(|c| vec![c]);
+        return want_str_array(key, v, where_).map(|c| vec![c]);
     }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -1250,15 +1233,12 @@ fn want_commands(key: &str, v: Value, where_: &str) -> CfgResult<Vec<Vec<String>
     Ok(out)
 }
 
-fn want_str_array(key: &str, v: Value, where_: &str) -> CfgResult<Vec<String>> {
+fn want_str_array(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
     match v {
-        Value::Array(items) if !items.is_empty() => {
-            let mut out = Vec::with_capacity(items.len());
-            for x in items {
-                out.push(into_str(key, x, where_)?);
-            }
-            Ok(out)
-        }
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|x| want_str(key, x, where_).map(|s| s.to_string()))
+            .collect(),
         _ => Err(format!("{where_}: '{key}' must be a non-empty array of strings")),
     }
 }
@@ -1283,16 +1263,13 @@ fn want_umask(v: &Value, where_: &str) -> CfgResult<u32> {
     Ok(mask & 0o777)
 }
 
-fn want_env(v: Value, where_: &str) -> CfgResult<Vec<(String, String)>> {
+fn want_env(v: &Value, where_: &str) -> CfgResult<Vec<(String, String)>> {
     match v {
-        Value::Table(t) => {
-            let mut out = Vec::with_capacity(t.entries.len());
-            for (k, x) in t.entries {
-                let val = into_str(&k, x, where_)?;
-                out.push((k, val));
-            }
-            Ok(out)
-        }
+        Value::Table(t) => t
+            .entries
+            .iter()
+            .map(|(k, x)| Ok((k.clone(), want_str(k, x, where_)?.to_string())))
+            .collect(),
         _ => Err(format!("{where_}: 'env' must be an inline table of strings")),
     }
 }
@@ -1476,7 +1453,7 @@ impl GlobalCfg {
                     while let Some((key, v)) = t.entries.pop() {
                         let w = where_();
                         match key.as_str() {
-                            "log_dir" => cfg.log_dir = into_str(&key, v, &w)?,
+                            "log_dir" => cfg.log_dir = want_str(&key, &v, &w)?.to_string(),
                             "log_max_bytes" => match v {
                                 Value::Int(i) if (4096..=1 << 40).contains(&i) => cfg.log_max_bytes = i as u64,
                                 _ => return Err(format!("{w}: 'log_max_bytes' must be an integer number of bytes")),
@@ -1486,20 +1463,20 @@ impl GlobalCfg {
                                 _ => return Err(format!("{w}: 'watchdog_sec' must be an integer 0..=3600")),
                             },
                             "watchdog_device" => {
-                                let d = into_str(&key, v, &w)?;
+                                let d = want_str(&key, &v, &w)?;
                                 if !d.starts_with("/dev/") {
                                     return Err(format!("{w}: 'watchdog_device' must be a path under /dev"));
                                 }
-                                cfg.watchdog_device = d;
+                                cfg.watchdog_device = d.to_string();
                             }
                             "sandbox_mount_setattr" => cfg.sandbox_mount_setattr = want_bool(&key, &v, &w)?,
                             "sandbox_openat2" => cfg.sandbox_openat2 = want_bool(&key, &v, &w)?,
                             "default_target" => {
-                                let n = into_str(&key, v, &w)?;
-                                if !is_valid_name(&n) {
+                                let n = want_str(&key, &v, &w)?;
+                                if !is_valid_name(n) {
                                     return Err(format!("{w}: 'default_target' is not a valid unit name"));
                                 }
-                                cfg.default_target = Some(n);
+                                cfg.default_target = Some(n.to_string());
                             }
                             "log_keep" => match v {
                                 Value::Int(i) if (0..=32).contains(&i) => cfg.log_keep = i as u8,
@@ -1520,7 +1497,7 @@ impl GlobalCfg {
                             "debug" => cfg.debug = want_bool(&key, &v, &w)?,
                             "cgroup2" => cfg.cgroup2 = want_bool(&key, &v, &w)?,
                             "mounts" => cfg.mounts = want_bool(&key, &v, &w)?,
-                            "services_dir" => cfg.services_dirs = want_names(&key, v, &w)?,
+                            "services_dir" => cfg.services_dirs = want_names(&key, &v, &w)?,
                             _ => return Err(format!("{w}: unknown key '{key}'")),
                         }
                     }
@@ -1529,21 +1506,21 @@ impl GlobalCfg {
                     while let Some((key, v)) = t.entries.pop() {
                         let w = where_();
                         match key.as_str() {
-                            "ttys" => cfg.getty.ttys = want_names(&key, v, &w)?,
-                            "serial" => cfg.getty.serial = want_names(&key, v, &w)?,
-                            "command" => cfg.getty.command = want_str_array(&key, v, &w)?,
+                            "ttys" => cfg.getty.ttys = want_names(&key, &v, &w)?,
+                            "serial" => cfg.getty.serial = want_names(&key, &v, &w)?,
+                            "command" => cfg.getty.command = want_str_array(&key, &v, &w)?,
                             "program" => {
-                                let p = into_str(&key, v, &w)?;
+                                let p = want_str(&key, &v, &w)?;
                                 if !p.starts_with('/') {
                                     return Err(format!("{w}: 'program' must be an absolute path"));
                                 }
-                                cfg.getty.program = Some(p);
+                                cfg.getty.program = Some(p.to_string());
                             }
                             _ => return Err(format!("{w}: unknown key '{key}'")),
                         }
                     }
                 }
-                "env" => cfg.env = want_env(Value::Table(t), file)?,
+                "env" => cfg.env = want_env(&Value::Table(t), file)?,
                 _ => return Err(format!("{file}: unknown section [{section}]; units belong in services.d/*.gran")),
             }
         }
@@ -1555,14 +1532,10 @@ impl UnitCfg {
     /// Validates one unit's table. Unknown keys are errors so that a typo
     /// cannot silently leave a setting at its default.
     pub fn from_table(name: &str, t: Table, file: &str) -> CfgResult<UnitCfg> {
-        Self::from_table_owned(name.to_string(), t, file)
-    }
-
-    pub(crate) fn from_table_owned(name: String, t: Table, file: &str) -> CfgResult<UnitCfg> {
-        if !is_valid_name(&name) {
+        if !is_valid_name(name) {
             return Err(format!("{file}: invalid unit name '{name}'"));
         }
-        let mut u = UnitCfg::new_owned(name, file.to_string());
+        let mut u = UnitCfg::new(name, file);
         let mut t = t;
         // Keys are processed in reverse order of appearance, so related keys
         // are collected first and combined afterwards.
@@ -1571,7 +1544,7 @@ impl UnitCfg {
         let mut explicit_cgroup: Option<bool> = None;
         let mut explicit_on_boot: Option<bool> = None;
         while let Some((key, v)) = t.entries.pop() {
-            let w = || format!("{file}:[{}]", u.name);
+            let w = || format!("{file}:[{name}]");
             match key.as_str() {
                 "type" => {
                     explicit_kind = true;
@@ -1582,8 +1555,8 @@ impl UnitCfg {
                         _ => return Err(format!("{}: 'type' must be daemon, oneshot or target", w())),
                     }
                 }
-                "exec" => u.exec = want_str_array(&key, v, &w())?,
-                "exec_stop" => u.exec_stop = Some(want_str_array(&key, v, &w())?),
+                "exec" => u.exec = want_str_array(&key, &v, &w())?,
+                "exec_stop" => u.exec_stop = Some(want_str_array(&key, &v, &w())?),
                 "builtin" => {
                     u.builtin = Some(match want_str(&key, &v, &w())? {
                         "hostname" => Builtin::Hostname,
@@ -1598,16 +1571,16 @@ impl UnitCfg {
                         other => return Err(format!("{}: unknown builtin '{other}'", w())),
                     })
                 }
-                "device" => device = Some(into_str(&key, v, &w())?),
+                "device" => device = Some(want_str(&key, &v, &w())?.to_string()),
                 "program" => {
-                    let p = into_str(&key, v, &w())?;
+                    let p = want_str(&key, &v, &w())?;
                     if p.is_empty() || p.contains('\0') {
                         return Err(format!("{}: invalid 'program'", w()));
                     }
-                    u.extra_mut().program = Some(p);
+                    u.extra_mut().program = Some(p.to_string());
                 }
                 "create_dirs" => {
-                    let dirs = want_names(&key, v, &w())?;
+                    let dirs = want_names(&key, &v, &w())?;
                     for d in &dirs {
                         if !d.starts_with('/') || d.split('/').any(|c| c == "..") || d.contains('\0') || d == "/" {
                             return Err(format!("{}: 'create_dirs' entries must be absolute paths without '..': {d}", w()));
@@ -1623,18 +1596,18 @@ impl UnitCfg {
                     Value::Int(i) if (0..=32).contains(&i) => u.extra_mut().log_keep = Some(i as u8),
                     _ => return Err(format!("{}: 'log_keep' must be an integer 0..=32", w())),
                 },
-                "env" => u.env = want_env(v, &w())?,
-                "env_file" => u.env_file = want_names(&key, v, &w())?,
-                "chdir" => u.chdir = Some(into_str(&key, v, &w())?),
-                "user" => u.user = Some(into_str(&key, v, &w())?),
-                "group" => u.group = Some(into_str(&key, v, &w())?),
-                "needs" => u.needs = want_names(&key, v, &w())?,
+                "env" => u.env = want_env(&v, &w())?,
+                "env_file" => u.env_file = want_names(&key, &v, &w())?,
+                "chdir" => u.chdir = Some(want_str(&key, &v, &w())?.to_string()),
+                "user" => u.user = Some(want_str(&key, &v, &w())?.to_string()),
+                "group" => u.group = Some(want_str(&key, &v, &w())?.to_string()),
+                "needs" => u.needs = want_names(&key, &v, &w())?,
                 "no_new_privs" => match v {
                     Value::Bool(b) => sandbox_mut(&mut u).no_new_privs = Some(b),
                     _ => return Err(format!("{}: 'no_new_privs' must be true or false", w())),
                 },
-                "cap_bounding" => sandbox_mut(&mut u).cap_bounding = Some(want_caps(&key, v, &w())?),
-                "cap_ambient" => sandbox_mut(&mut u).cap_ambient = want_caps(&key, v, &w())?,
+                "cap_bounding" => sandbox_mut(&mut u).cap_bounding = Some(want_caps(&key, &v, &w())?),
+                "cap_ambient" => sandbox_mut(&mut u).cap_ambient = want_caps(&key, &v, &w())?,
                 "private_tmp" => match v {
                     Value::Bool(b) => sandbox_mut(&mut u).private_tmp = b,
                     _ => return Err(format!("{}: 'private_tmp' must be true or false", w())),
@@ -1653,8 +1626,8 @@ impl UnitCfg {
                         _ => return Err(format!("{}: 'protect_system' must be false, true, \"full\" or \"strict\"", w())),
                     }
                 }
-                "read_only_paths" => sandbox_mut(&mut u).read_only = want_abs_paths(&key, v, &w())?,
-                "read_write_paths" => sandbox_mut(&mut u).read_write = want_abs_paths(&key, v, &w())?,
+                "read_only_paths" => sandbox_mut(&mut u).read_only = want_abs_paths(&key, &v, &w())?,
+                "read_write_paths" => sandbox_mut(&mut u).read_write = want_abs_paths(&key, &v, &w())?,
                 "watchdog_ms" => match v {
                     Value::Int(i) if (100..=86_400_000).contains(&i) => u.extra_mut().watchdog_ms = Some(i as u64),
                     _ => return Err(format!("{}: 'watchdog_ms' must be an integer between 100 and 86400000", w())),
@@ -1668,7 +1641,7 @@ impl UnitCfg {
                     "utc" | "UTC" => u.extra_mut().timezone_utc = true,
                     _ => return Err(format!("{}: 'timezone' must be \"local\" or \"utc\"", w())),
                 },
-                "sockets" => u.extra_mut().sockets = want_sockets(&u.name, v, &w())?,
+                "sockets" => u.extra_mut().sockets = want_sockets(name, &v, &w())?,
                 "on_demand" => match v {
                     Value::Bool(b) => u.extra_mut().on_demand = Some(b),
                     _ => return Err(format!("{}: 'on_demand' must be true or false", w())),
@@ -1677,12 +1650,12 @@ impl UnitCfg {
                     Value::Bool(false) => {}
                     _ => return Err(format!("{}: 'socket_accept = true' (one process per connection) is not supported; the daemon accepts on the passed socket", w())),
                 },
-                "exec_pre" => u.extra_mut().exec_pre = want_commands(&key, v, &w())?,
-                "exec_post" => u.extra_mut().exec_post = want_commands(&key, v, &w())?,
-                "exec_reload" => u.extra_mut().exec_reload = Some(want_str_array(&key, v, &w())?),
-                "binds_to" => u.extra_mut().binds_to = want_names(&key, v, &w())?,
-                "conflicts" => u.extra_mut().conflicts = want_names(&key, v, &w())?,
-                "condition_path_exists" => u.extra_mut().condition_path_exists = want_names(&key, v, &w())?,
+                "exec_pre" => u.extra_mut().exec_pre = want_commands(&key, &v, &w())?,
+                "exec_post" => u.extra_mut().exec_post = want_commands(&key, &v, &w())?,
+                "exec_reload" => u.extra_mut().exec_reload = Some(want_str_array(&key, &v, &w())?),
+                "binds_to" => u.extra_mut().binds_to = want_names(&key, &v, &w())?,
+                "conflicts" => u.extra_mut().conflicts = want_names(&key, &v, &w())?,
+                "condition_path_exists" => u.extra_mut().condition_path_exists = want_names(&key, &v, &w())?,
                 "condition_virtualization" => {
                     u.extra_mut().condition_virtualization = Some(match &v {
                         Value::Bool(true) => VirtCond::Any,
@@ -1697,10 +1670,10 @@ impl UnitCfg {
                         _ => return Err(format!("{}: 'condition_virtualization' must be \"true\", \"false\", \"vm\" or \"container\"", w())),
                     })
                 }
-                "wants" => u.extra_mut().wants = want_names(&key, v, &w())?,
-                "wanted_by" => u.extra_mut().wanted_by = want_names(&key, v, &w())?,
-                "after" => u.after = want_names(&key, v, &w())?,
-                "before" => u.before = want_names(&key, v, &w())?,
+                "wants" => u.extra_mut().wants = want_names(&key, &v, &w())?,
+                "wanted_by" => u.extra_mut().wanted_by = want_names(&key, &v, &w())?,
+                "after" => u.after = want_names(&key, &v, &w())?,
+                "before" => u.before = want_names(&key, &v, &w())?,
                 "restart" => {
                     u.restart = match want_str(&key, &v, &w())? {
                         "always" => Restart::Always,
@@ -1756,7 +1729,7 @@ impl UnitCfg {
                         _ => return Err(format!("{}: 'output' must be log, console, null or inherit", w())),
                     }
                 }
-                "tty" => u.tty = Some(into_str(&key, v, &w())?),
+                "tty" => u.tty = Some(want_str(&key, &v, &w())?.to_string()),
                 "oom_score_adj" => match v {
                     Value::Int(i) if (-1000..=1000).contains(&i) => u.oom_score_adj = Some(i as i32),
                     _ => return Err(format!("{}: 'oom_score_adj' must be an integer -1000..=1000", w())),
@@ -1804,7 +1777,7 @@ impl UnitCfg {
                 _ => return Err(format!("{}: unknown key '{key}'", w())),
             }
         }
-        let w = || format!("{file}:[{}]", u.name);
+        let w = || format!("{file}:[{name}]");
 
         if u.builtin == Some(Builtin::LinkUp(String::new())) {
             match device {
@@ -1846,7 +1819,7 @@ impl UnitCfg {
         // A unit cannot be bound to, or in conflict with, itself, and cannot
         // both need and exclude the same unit.
         for (key, list) in [("binds_to", u.binds_to()), ("conflicts", u.conflicts())] {
-            if list.iter().any(|n| n == &u.name) {
+            if list.iter().any(|n| n == name) {
                 return Err(format!("{}: '{key}' names the unit itself", w()));
             }
         }
