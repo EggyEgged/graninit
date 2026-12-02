@@ -45,6 +45,7 @@ use crate::sys::{self, Errno, RawFd};
 pub const DEFAULT_OOM_SCORE_ADJ: i32 = 0;
 
 const OOM_SCORE_ADJ: &[u8] = b"/proc/self/oom_score_adj";
+const OOM_SCORE_ADJ_C: &[u8] = b"/proc/self/oom_score_adj\0";
 
 /// The calling process's `oom_score_adj`, or `None` if `/proc` is unavailable.
 pub fn own_oom_score_adj() -> Option<i32> {
@@ -103,7 +104,16 @@ fn restore_parent_oom(want: i32, child: i32) {
 /// also used by `CLONE_VM` children.
 pub fn set_own_oom_score_adj(value: i32) -> sys::Res<()> {
     let mut tmp = [0u8; 20];
-    sys::write_attr(OOM_SCORE_ADJ, crate::fmt::int_bytes(&mut tmp, value as i64))
+    let data = if value == 0 {
+        b"0"
+    } else {
+        crate::fmt::int_bytes(&mut tmp, value as i64)
+    };
+    // SAFETY: `OOM_SCORE_ADJ_C` is a static NUL-terminated literal.
+    let fd = unsafe { sys::openat_c(sys::AT_FDCWD, OOM_SCORE_ADJ_C.as_ptr(), sys::o::WRONLY | sys::o::CLOEXEC) }?;
+    let res = sys::write_all(fd, data);
+    sys::close_quiet(fd);
+    res
 }
 
 /// Where a failed spawn failed, for error messages.
@@ -218,10 +228,24 @@ impl EnvBlock {
             }
             total += k.len() + 1 + v.len() + 1;
         }
-        let mut buf = Vec::with_capacity(total);
-        let mut offsets = Vec::with_capacity(envp.len());
+        if listen_pid {
+            total += 11 + LISTEN_PID_SPACE;
+        }
+        if watchdog_pid {
+            total += 13 + LISTEN_PID_SPACE;
+        }
+        let n_vars = envp.len() + usize::from(listen_pid) + usize::from(watchdog_pid);
+        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        let mut stack_offs = [0usize; 32];
+        let mut heap_offs = if n_vars > stack_offs.len() { Vec::with_capacity(n_vars) } else { Vec::new() };
+        let mut n_offs = 0usize;
         for (k, v) in envp {
-            offsets.push(buf.len());
+            if let Some(slot) = stack_offs.get_mut(n_offs) {
+                *slot = buf.len();
+            } else {
+                heap_offs.push(buf.len());
+            }
+            n_offs += 1;
             buf.extend_from_slice(k.as_bytes());
             buf.push(b'=');
             buf.extend_from_slice(v.as_bytes());
@@ -229,7 +253,12 @@ impl EnvBlock {
         }
         let mut listen_pid_off = None;
         if listen_pid {
-            offsets.push(buf.len());
+            if let Some(slot) = stack_offs.get_mut(n_offs) {
+                *slot = buf.len();
+            } else {
+                heap_offs.push(buf.len());
+            }
+            n_offs += 1;
             buf.extend_from_slice(b"LISTEN_PID=");
             listen_pid_off = Some(buf.len());
             buf.extend_from_slice(&[b'0'; LISTEN_PID_SPACE - 1]);
@@ -237,20 +266,35 @@ impl EnvBlock {
         }
         let mut watchdog_pid_off = None;
         if watchdog_pid {
-            offsets.push(buf.len());
+            if let Some(slot) = stack_offs.get_mut(n_offs) {
+                *slot = buf.len();
+            } else {
+                heap_offs.push(buf.len());
+            }
+            n_offs += 1;
             buf.extend_from_slice(b"WATCHDOG_PID=");
             watchdog_pid_off = Some(buf.len());
             buf.extend_from_slice(&[b'0'; LISTEN_PID_SPACE - 1]);
             buf.push(0);
         }
-        let boxed: Box<[AtomicU8]> = buf.iter().map(|&b| AtomicU8::new(b)).collect();
+        let raw = Box::into_raw(buf.into_boxed_slice()) as *mut [AtomicU8];
+        // SAFETY: `AtomicU8` is `#[repr(transparent)]` over `u8` with identical
+        // size, alignment, and initialization invariants; `raw` was just
+        // allocated by the global allocator via `Box<[u8]>`.
+        let boxed: Box<[AtomicU8]> = unsafe { Box::from_raw(raw) };
         let base = boxed.as_ptr() as *const u8;
-        let mut ptrs = Vec::with_capacity(offsets.len() + 1);
-        for off in offsets {
+        let mut ptrs = Vec::with_capacity(n_offs + 1);
+        let offs: &[usize] = if n_offs <= stack_offs.len() { &stack_offs[..n_offs] } else { &heap_offs };
+        for &off in offs {
             ptrs.push(unsafe { base.add(off) });
         }
         ptrs.push(core::ptr::null());
         Ok(Rc::new(EnvBlock { buf: boxed, ptrs: ptrs.into_boxed_slice(), listen_pid_off, watchdog_pid_off }))
+    }
+
+    #[inline]
+    fn needs_pid(&self) -> bool {
+        self.listen_pid_off.is_some() || self.watchdog_pid_off.is_some()
     }
 
     /// Writes `pid` into the `LISTEN_PID` variable, if there is one. Called
@@ -274,9 +318,13 @@ impl EnvBlock {
             }
         }
         for i in 0..n {
-            self.buf[off + i].store(digits[n - 1 - i], Ordering::Relaxed);
+            if let Some(cell) = self.buf.get(off + i) {
+                cell.store(digits[n - 1 - i], Ordering::Relaxed);
+            }
         }
-        self.buf[off + n].store(0, Ordering::Relaxed);
+        if let Some(cell) = self.buf.get(off + n) {
+            cell.store(0, Ordering::Relaxed);
+        }
     }
 
     /// The text of `LISTEN_PID`, for tests.
@@ -333,9 +381,14 @@ fn pack_cstrings(items: &[String], what: &str) -> Result<(Box<[u8]>, Box<[*const
         total += s.len() + 1;
     }
     let mut buf = Vec::with_capacity(total);
-    let mut offsets = Vec::with_capacity(items.len());
-    for s in items {
-        offsets.push(buf.len());
+    let mut stack_offs = [0usize; 16];
+    let mut heap_offs = if items.len() > stack_offs.len() { Vec::with_capacity(items.len()) } else { Vec::new() };
+    for (idx, s) in items.iter().enumerate() {
+        if let Some(slot) = stack_offs.get_mut(idx) {
+            *slot = buf.len();
+        } else {
+            heap_offs.push(buf.len());
+        }
         buf.extend_from_slice(s.as_bytes());
         buf.push(0);
     }
@@ -343,7 +396,8 @@ fn pack_cstrings(items: &[String], what: &str) -> Result<(Box<[u8]>, Box<[*const
     let boxed = buf.into_boxed_slice();
     let base = boxed.as_ptr();
     let mut ptrs = Vec::with_capacity(items.len() + 1);
-    for off in offsets {
+    let offs: &[usize] = if items.len() <= stack_offs.len() { &stack_offs[..items.len()] } else { &heap_offs };
+    for &off in offs {
         ptrs.push(unsafe { base.add(off) });
     }
     ptrs.push(core::ptr::null());
@@ -410,7 +464,7 @@ impl ExecSetup {
 
     /// The program path without NUL.
     pub fn program_bytes(&self) -> &[u8] {
-        &self.argv_buf[..self.prog_len]
+        self.argv_buf.get(..self.prog_len).unwrap_or(&[])
     }
 
     pub fn program(&self) -> &str {
@@ -447,7 +501,10 @@ impl ExecSetup {
         #[cfg(test)]
         let _serial = oom_guard();
         let clone_err = |errno| SpawnError { stage: Stage::Clone, errno };
-        let base = sys::mmap_anon(SPAWN_MAP).map_err(clone_err)?;
+        let base = match REUSABLE_SPAWN_MAP.swap(0, Ordering::AcqRel) {
+            0 => sys::mmap_anon(SPAWN_MAP).map_err(clone_err)?,
+            cached => cached,
+        };
         let slot = unsafe { &mut *(base as *mut PoolSlot) };
         *slot = PoolSlot::empty();
         slot.fill(self, fds, ctty, new_session);
@@ -460,7 +517,7 @@ impl ExecSetup {
         let pid = match unsafe { sys::clone_vm_async(stack_top, pool_child_entry, slot_ptr, slot.ctid.as_ptr()) } {
             Ok(pid) => pid,
             Err(errno) => {
-                let _ = sys::munmap(base, SPAWN_MAP);
+                release_spawn_map(base);
                 return Err(clone_err(errno));
             }
         };
@@ -471,12 +528,12 @@ impl ExecSetup {
             Err(SpawnError { stage: Stage::Timeout, errno: Errno::TIMEDOUT })
         } else {
             let code = slot.err_code.load(Ordering::Acquire);
-            if restore_oom.is_some() {
+            if matches!(restore_oom, Some(want) if want != self.oom_score_adj) {
                 wait_left_our_mm(pid);
             }
-            // The child has left our memory (exec'd or exiting): its
-            // mapping can go.
-            let _ = sys::munmap(base, SPAWN_MAP);
+            // The child has left our memory (exec'd or exiting): drop its
+            // physical pages and recycle the mapping for the next spawn.
+            release_spawn_map(base);
             if code != 0 {
                 let _ = sys::wait_pid(pid);
                 Err(SpawnError::unpack(code))
@@ -494,9 +551,23 @@ impl ExecSetup {
 /// How long PID 1 waits for a child to reach `execve` before giving up on it.
 pub const SPAWN_TIMEOUT_NS: u64 = 5_000_000_000;
 
-/// One spawn's own mapping: a [`PoolSlot`] page, then the child's stack.
-/// Demand-paged, and unmapped as soon as the child has exec'd.
-const SPAWN_MAP: usize = POOL_SLOTS_PAGE + 3 * 4096;
+/// One spawn's own mapping: a [`PoolSlot`] plus the child's stack.
+/// Demand-paged, and its pages are dropped via `MADV_DONTNEED` as soon as
+/// the child has exec'd so steady-state RSS stays 0 KiB without VMA churn.
+const SPAWN_MAP: usize = 4 * 4096;
+
+static REUSABLE_SPAWN_MAP: AtomicUsize = AtomicUsize::new(0);
+
+/// Drops physical pages of a completed `SPAWN_MAP` and keeps the VMA for the
+/// next synchronous spawn (falling back to `munmap` if another slot exists).
+fn release_spawn_map(base: usize) {
+    if sys::madvise(base, SPAWN_MAP, sys::MADV_DONTNEED).is_ok()
+        && REUSABLE_SPAWN_MAP.compare_exchange(0, base, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    {
+        return;
+    }
+    let _ = sys::munmap(base, SPAWN_MAP);
+}
 
 /// Waits until the kernel clears `ctid` (the child exec'd or exited) or the
 /// boot clock reaches `deadline`. Returns whether it was cleared.
@@ -518,10 +589,21 @@ pub(crate) fn wait_released(ctid: &AtomicU32, deadline: u64) -> bool {
 /// new mm: a write to our own `oom_score_adj` in between would still be
 /// copied to the child, which would then run with PID 1's value.
 fn wait_left_our_mm(pid: i32) {
-    let me = sys::getpid();
-    for _ in 0..200 {
+    wait_left_our_mm_pid(sys::getpid(), pid);
+}
+
+fn wait_left_our_mm_pid(me: i32, pid: i32) {
+    for attempt in 0..200 {
         match sys::same_vm(me, pid) {
-            Ok(true) => sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 20_000),
+            Ok(true) => {
+                // `mm_release()` -> `tsk->mm = mm` in `exec_mmap()` takes
+                // ~100 ns; spin briefly before paying a 20 us+ timer sleep.
+                if attempt < 16 {
+                    core::hint::spin_loop();
+                } else {
+                    sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 20_000);
+                }
+            }
             Ok(false) => return,
             // Cannot tell (no kcmp): the switch takes microseconds.
             Err(_) => {
@@ -624,31 +706,31 @@ pub fn quarantined(pid: i32) -> Option<usize> {
 
 // ------------------------------------------------ zero-COW parallel SpawnPool
 
-const POOL_SLOTS: usize = 32;
+const POOL_SLOTS: usize = 64;
 const POOL_STACK: usize = 8192;
-const POOL_SLOTS_PAGE: usize = 8192;
+const POOL_SLOTS_PAGE: usize = 3 * 4096;
 /// Descriptor pairs a child sets up: stdin, stdout, stderr, and up to
 /// `config::MAX_SOCKETS` passed sockets (fds 3 and up).
 pub const MAX_SPAWN_FDS: usize = 16;
 
 struct PoolSlot {
+    /// Boot clock at clone time, for the spawn timeout.
+    started: u64,
+    setup: *const ExecSetup,
+    argv: *const *const u8,
+    envp: *const *const u8,
+    fds: [(RawFd, RawFd); MAX_SPAWN_FDS],
     /// Set to `1` before `clone_vm_async`; atomically cleared to `0` by Linux
     /// `mm_release` (+ `futex_wake`) when the child enters `execve` or exits.
     ctid: AtomicU32,
     err_code: AtomicU32,
     pid: i32,
     unit_idx: u32,
-    /// Boot clock at clone time, for the spawn timeout.
-    started: u64,
+    ctty: Option<RawFd>,
+    nfds: u8,
     /// Its child timed out and may still be using this slot and its stack:
     /// never to be used again.
     poisoned: bool,
-    setup: *const ExecSetup,
-    argv: *const *const u8,
-    envp: *const *const u8,
-    fds: [(RawFd, RawFd); MAX_SPAWN_FDS],
-    nfds: u8,
-    ctty: Option<RawFd>,
     new_session: bool,
 }
 
@@ -657,18 +739,18 @@ const _: () = assert!(POOL_SLOTS * core::mem::size_of::<PoolSlot>() <= POOL_SLOT
 impl PoolSlot {
     fn empty() -> Self {
         PoolSlot {
-            ctid: AtomicU32::new(0),
-            err_code: AtomicU32::new(0),
-            pid: 0,
-            unit_idx: 0,
             started: 0,
-            poisoned: false,
             setup: core::ptr::null(),
             argv: core::ptr::null(),
             envp: core::ptr::null(),
             fds: [(0, 0); MAX_SPAWN_FDS],
-            nfds: 0,
+            ctid: AtomicU32::new(0),
+            err_code: AtomicU32::new(0),
+            pid: 0,
+            unit_idx: 0,
             ctty: None,
+            nfds: 0,
+            poisoned: false,
             new_session: true,
         }
     }
@@ -687,18 +769,20 @@ impl PoolSlot {
     }
 }
 
-/// Temporary pool of 32 `CLONE_VM` child stacks + slot metadata in a single
+/// Temporary pool of `CLONE_VM` child stacks + slot metadata in a single
 /// `MmapBuf` for parallel multi-core boot.
 ///
-/// Uses zero heap allocations and is dropped (`munmap`ped) immediately after
+/// Slots and stacks are demand-paged lazily (`inited` tracks the high-water
+/// slot index) and the entire mapping is dropped (`munmap`ped) immediately after
 /// `start_boot_set()` completes so it consumes zero steady-state RSS, unless
 /// a child timed out: then the whole mapping is kept for good (a stuck child
 /// may still use its slot and stack).
 pub struct SpawnPool {
-    /// Layout: `[0..4096)` holds `[PoolSlot; POOL_SLOTS]`, followed by
-    /// `POOL_SLOTS` × `POOL_STACK`-byte child stacks (demand-paged).
+    /// Layout: `[0..POOL_SLOTS_PAGE)` holds `[PoolSlot; POOL_SLOTS]`, followed
+    /// by `POOL_SLOTS` × `POOL_STACK`-byte child stacks (demand-paged).
     mem: MmapBuf,
     cursor: usize,
+    inited: usize,
     /// The parent's own `oom_score_adj` when the pool was made. A pool
     /// child's write also lands on its parent unless that is the global init
     /// (see the module docs), so `drain` puts it back.
@@ -719,14 +803,11 @@ impl SpawnPool {
     pub fn with_timeout(timeout_ns: u64) -> sys::Res<Self> {
         #[cfg(test)]
         let serial = oom_guard();
-        let mut mem = MmapBuf::new(POOL_SLOTS_PAGE + POOL_SLOTS * POOL_STACK)?;
-        let base = mem.as_mut_ptr() as *mut PoolSlot;
-        for i in 0..POOL_SLOTS {
-            unsafe { base.add(i).write(PoolSlot::empty()) };
-        }
+        let mem = MmapBuf::new(POOL_SLOTS_PAGE + POOL_SLOTS * POOL_STACK)?;
         Ok(SpawnPool {
             mem,
             cursor: 0,
+            inited: 0,
             parent_oom: parent_oom_before_spawn(),
             timeout_ns,
             tainted: false,
@@ -776,17 +857,29 @@ impl SpawnPool {
         }
     }
 
-    /// Acquires an idle slot (waiting via `futex` only if every slot is
-    /// concurrently inside `execve`), recycling any completed slot's error.
+    /// Acquires an idle slot (preferring already-faulted slots in `0..inited`,
+    /// then lazily opening a fresh slot up to `POOL_SLOTS`, waiting via `futex`
+    /// only if all `POOL_SLOTS` are concurrently inside `execve`).
     /// `None` if every slot is poisoned.
     fn acquire(&mut self, on_fail: &mut dyn FnMut(u32, i32, SpawnError)) -> Option<usize> {
-        for off in 0..POOL_SLOTS {
-            let i = (self.cursor + off) % POOL_SLOTS;
-            if !self.slot(i).poisoned && self.slot(i).ctid.load(Ordering::Acquire) == 0 {
-                self.finish_slot(i, on_fail);
-                self.cursor = (i + 1) % POOL_SLOTS;
-                return Some(i);
+        let n = self.inited;
+        if n > 0 {
+            let start = self.cursor % n;
+            for off in 0..n {
+                let i = (start + off) % n;
+                if !self.slot(i).poisoned && self.slot(i).ctid.load(Ordering::Acquire) == 0 {
+                    self.finish_slot(i, on_fail);
+                    self.cursor = i + 1;
+                    return Some(i);
+                }
             }
+        }
+        if n < POOL_SLOTS {
+            let i = n;
+            unsafe { (self.mem.as_mut_ptr() as *mut PoolSlot).add(i).write(PoolSlot::empty()) };
+            self.inited = n + 1;
+            self.cursor = i + 1;
+            return Some(i);
         }
         // Every usable slot is mid-execve: wait for the oldest.
         for off in 0..POOL_SLOTS {
@@ -854,18 +947,19 @@ impl SpawnPool {
     /// or exit), at most until its spawn deadline, and reports any failed
     /// spawns via `on_fail`.
     pub fn drain(&mut self, on_fail: &mut dyn FnMut(u32, i32, SpawnError)) {
-        let restore = self.parent_oom.is_some();
-        for i in 0..POOL_SLOTS {
+        let restore_want = self.parent_oom.filter(|&w| w != DEFAULT_OOM_SCORE_ADJ);
+        let me = if restore_want.is_some() { sys::getpid() } else { 0 };
+        for i in 0..self.inited {
             self.settle(i, on_fail);
             let s = self.slot(i);
-            if restore && s.pid != 0 && !s.poisoned {
-                wait_left_our_mm(s.pid);
+            if restore_want.is_some() && s.pid != 0 && !s.poisoned {
+                wait_left_our_mm_pid(me, s.pid);
             }
             self.finish_slot(i, on_fail);
         }
         // Every child that is not stuck has left the shared `mm`, so this
         // write reaches only us.
-        if let Some(want) = self.parent_oom {
+        if let Some(want) = restore_want {
             // Pool children all write the default (others never go in).
             restore_parent_oom(want, DEFAULT_OOM_SCORE_ADJ);
         }
@@ -887,11 +981,12 @@ impl Drop for SpawnPool {
 #[inline(never)]
 unsafe extern "C" fn pool_child_entry(ctx: *mut core::ffi::c_void) -> ! {
     let slot = &*(ctx as *const PoolSlot);
+    let nfds = (slot.nfds as usize).min(MAX_SPAWN_FDS);
     let c = Child {
         setup: &*slot.setup,
         argv: slot.argv,
         envp: slot.envp,
-        fds: &slot.fds[..slot.nfds as usize],
+        fds: &slot.fds[..nfds],
         ctty: slot.ctty,
         new_session: slot.new_session,
     };
@@ -992,7 +1087,9 @@ fn child_exec(c: &Child) -> Result<(), (Stage, Errno)> {
     if let Some(nice) = c.setup.nice {
         let _ = sys::setpriority(nice);
     }
-    c.setup.env.set_listen_pid(sys::getpid());
+    if c.setup.env.needs_pid() {
+        c.setup.env.set_listen_pid(sys::getpid());
+    }
     if let Some(sb) = c.setup.sandbox.as_deref() {
         sb.finish().map_err(at(Stage::Sandbox))?;
     }

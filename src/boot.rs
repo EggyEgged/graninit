@@ -13,11 +13,17 @@ pub const CONF_PATH: &[u8] = b"/etc/graninit/graninit.conf";
 /// dup-ing onto exactly these numbers, so PID 1 must never have one of them
 /// free: a later `open()` could land there and be overwritten.
 pub fn ensure_stdio() -> sys::Res<()> {
-    let is_open = |fd: RawFd| sys::fcntl(fd, sys::F_GETFD).is_ok();
     let mut filler: Option<RawFd> = None;
     let mut extra_close: Option<RawFd> = None;
+    // Bitmask of descriptors 0..3 that need FD_CLOEXEC cleared: either an
+    // existing fd that had FD_CLOEXEC set, or one filled directly by open/pipe2
+    // (dup3 clears O_CLOEXEC automatically when src != fd).
+    let mut clear_cloexec: u8 = 0;
     for fd in 0..3 {
-        if is_open(fd) {
+        if let Ok(flags) = sys::fcntl(fd, sys::F_GETFD) {
+            if (flags & sys::FD_CLOEXEC) != 0 {
+                clear_cloexec |= 1 << fd;
+            }
             continue;
         }
         let src = match filler {
@@ -38,6 +44,8 @@ pub fn ensure_stdio() -> sys::Res<()> {
         };
         if src != fd {
             sys::dup3(src, fd)?;
+        } else {
+            clear_cloexec |= 1 << fd;
         }
     }
     if let Some(n) = filler {
@@ -54,7 +62,9 @@ pub fn ensure_stdio() -> sys::Res<()> {
     // the O_CLOEXEC every graninit descriptor gets: services that inherit it
     // (`output = "inherit"`) would then start with it closed.
     for fd in 0..3 {
-        let _ = sys::fcntl_arg(fd, sys::F_SETFD, 0);
+        if (clear_cloexec & (1 << fd)) != 0 {
+            let _ = sys::fcntl_arg(fd, sys::F_SETFD, 0);
+        }
     }
     Ok(())
 }
@@ -156,16 +166,19 @@ impl Default for Cmdline {
 impl Cmdline {
     /// `graninit.unit=NAME`, or `""`.
     pub fn unit(&self) -> &str {
-        core::str::from_utf8(&self.unit[..self.unit_len as usize]).unwrap_or("")
+        let len = (self.unit_len as usize).min(CMDLINE_NAME);
+        self.unit.get(..len).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
     }
 
     pub fn mask_count(&self) -> usize {
-        self.nmasks as usize
+        (self.nmasks as usize).min(CMDLINE_MASKS)
     }
 
     /// The `i`th `graninit.mask=` unit.
     pub fn mask(&self, i: usize) -> &str {
-        core::str::from_utf8(&self.masks[i][..self.mask_len[i] as usize]).unwrap_or("")
+        let Some(m) = self.masks.get(i) else { return "" };
+        let len = self.mask_len.get(i).copied().unwrap_or(0) as usize;
+        m.get(..len.min(CMDLINE_NAME)).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
     }
 
     fn set_unit(&mut self, name: &str) {
