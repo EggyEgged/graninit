@@ -59,9 +59,9 @@ impl Manager {
             };
             self.stats.wakeups += 1;
             for i in 0..n {
-                let data = { self.events[i].data };
-                let bits = { self.events[i].events };
-                let fd = data as RawFd;
+                let Some(ev) = self.events.get(i).copied() else { break };
+                let fd = ev.data as RawFd;
+                let bits = ev.events;
                 let kind = self.fd_kind(fd);
                 if kind.kind == FD_FREE {
                     continue; // closed since this batch was fetched
@@ -69,14 +69,22 @@ impl Manager {
                 self.stats.events[(kind.kind as usize).min(6)] += 1;
                 self.handle_event(fd, kind, bits);
             }
-            let mut now = time::now_ns();
-            self.watchdog_tick(now);
-            self.fire_timers(now);
-            if self.shutdown.is_some() {
-                // Run the shutdown as far as it can go before blocking again.
-                while self.advance_shutdown(now) {
-                    now = time::now_ns();
+            let has_ctl = self.ctl.as_ref().is_some_and(|c| !c.conns.is_empty());
+            let need_wd = self.cfg.watchdog_sec != 0 && self.wd_next_ns != 0;
+            if need_wd || has_ctl || self.active_timers > 0 || self.active_hooks > 0 || self.shutdown.is_some() {
+                let mut now = time::now_ns();
+                if need_wd {
+                    self.watchdog_tick(now);
                 }
+                self.fire_timers(now);
+                if self.shutdown.is_some() {
+                    // Run the shutdown as far as it can go before blocking again.
+                    while self.advance_shutdown(now) {
+                        now = time::now_ns();
+                    }
+                }
+            } else if !self.pending.is_empty() {
+                self.flush_pending();
             }
         }
     }
@@ -104,24 +112,28 @@ impl Manager {
     // ---------------------------------------------------------------- signals
 
     fn handle_signals(&mut self) {
-        let mut buf = [0u8; 128];
+        let mut buf = [0u8; 512];
         loop {
             match sys::read(self.sigfd, &mut buf) {
-                // signalfd_siginfo starts with ssi_signo.
-                Ok(n) if n >= 4 => match i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) {
-                    sys::SIGCHLD => self.reap(),
-                    // A user session ends on a termination request.
-                    sys::SIGINT | sys::SIGTERM | sys::SIGHUP if self.rt.user => {
-                        say!(self, info, "signal received: ending the session");
-                        let _ = self.begin_shutdown(0);
+                Ok(n) if n >= 128 => {
+                    for rec in buf[..n].chunks_exact(128) {
+                        // signalfd_siginfo starts with ssi_signo.
+                        match i32::from_ne_bytes([rec[0], rec[1], rec[2], rec[3]]) {
+                            sys::SIGCHLD => self.reap(),
+                            // A user session ends on a termination request.
+                            sys::SIGINT | sys::SIGTERM | sys::SIGHUP if self.rt.user => {
+                                say!(self, info, "signal received: ending the session");
+                                let _ = self.begin_shutdown(0);
+                            }
+                            sys::SIGINT => self.ctrl_alt_del(),
+                            sys::SIGPWR => {
+                                say!(self, info, "SIGPWR: powering off");
+                                let _ = self.begin_shutdown(sys::RB_POWER_OFF);
+                            }
+                            _ => {}
+                        }
                     }
-                    sys::SIGINT => self.ctrl_alt_del(),
-                    sys::SIGPWR => {
-                        say!(self, info, "SIGPWR: powering off");
-                        let _ = self.begin_shutdown(sys::RB_POWER_OFF);
-                    }
-                    _ => {}
-                },
+                }
                 _ => return,
             }
         }
@@ -181,10 +193,10 @@ impl Manager {
             let u = &mut self.units[idx as usize];
             let old = (u.pid, u.timer.filter(|(t, _)| *t == Timer::Kill));
             u.pid = 0;
-            u.timer = None;
             u.last = if exited { Last::Code(code) } else { Last::Signal(signal) };
             old
         };
+        self.set_timer(idx, None);
         self.live = self.live.saturating_sub(1);
         dbg!(self, "exit {}: {} ({status:#x}), live -> {}", self.units[idx as usize].cfg.name, StatusText(status), self.live);
         // The writer is gone, so this normally drains the pipe to EOF and
@@ -203,9 +215,12 @@ impl Manager {
                 // the kill deadline SIGKILLs them.
                 let group = self.units[idx as usize].cfg.kill_mode == KillMode::Group;
                 if group && old_pid > 0 && sys::kill_group(old_pid, 0).is_ok() {
-                    let u = &mut self.units[idx as usize];
-                    u.stop_pgid = old_pid;
-                    u.timer = Some(kill_timer.unwrap_or((Timer::Kill, now + ms(u.cfg.stop_timeout_ms))));
+                    let deadline = {
+                        let u = &mut self.units[idx as usize];
+                        u.stop_pgid = old_pid;
+                        kill_timer.unwrap_or((Timer::Kill, now + ms(u.cfg.stop_timeout_ms)))
+                    };
+                    self.set_timer(idx, Some(deadline));
                     self.groups_stopping += 1;
                 } else {
                     self.finish_stop(idx);
@@ -266,7 +281,7 @@ impl Manager {
         for idx in 0..self.units.len() as u32 {
             let pgid = self.units[idx as usize].stop_pgid;
             if pgid != 0 && sys::kill_group(pgid, 0) == Err(sys::Errno::SRCH) {
-                self.units[idx as usize].timer = None;
+                self.set_timer(idx, None);
                 self.finish_stop(idx);
             }
         }
@@ -311,7 +326,7 @@ impl Manager {
         if delay == 0 {
             self.pending.push(idx);
         } else {
-            self.units[idx as usize].timer = Some((Timer::Restart, now + delay));
+            self.set_timer(idx, Some((Timer::Restart, now + delay)));
         }
     }
 
@@ -319,40 +334,51 @@ impl Manager {
 
     /// Milliseconds until the next timer fires, or -1 to block indefinitely.
     fn timer_timeout_ms(&self) -> i32 {
+        let has_ctl = self.ctl.as_ref().is_some_and(|c| !c.conns.is_empty());
+        if self.active_timers == 0
+            && self.active_hooks == 0
+            && !has_ctl
+            && self.wd_next_ns == 0
+            && self.shutdown.is_none()
+        {
+            return -1;
+        }
         let now = time::now_ns();
         let mut real_cache: Option<u64> = None;
         let mut earliest_ms: Option<u64> = None;
-        for u in &self.units {
-            match u.timer {
-                Some((Timer::Cron, at)) => {
-                    let real = *real_cache.get_or_insert_with(|| time::realtime_ns().max(0) as u64);
-                    if at <= real {
-                        return 0;
+        if self.active_timers > 0 || self.active_hooks > 0 {
+            for u in &self.units {
+                match u.timer {
+                    Some((Timer::Cron, at)) => {
+                        let real = *real_cache.get_or_insert_with(|| time::realtime_ns().max(0) as u64);
+                        if at <= real {
+                            return 0;
+                        }
+                        // Cap sleep at 60 s only while a wall-clock cron timer is
+                        // pending so NTP steps are noticed promptly.
+                        let ms_left = ceil_ms(at - real).min(60_000);
+                        earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
                     }
-                    // Cap sleep at 60 s only while a wall-clock cron timer is
-                    // pending so NTP steps are noticed promptly.
-                    let ms_left = ceil_ms(at - real).min(60_000);
+                    Some((_, at)) => {
+                        if at <= now {
+                            return 0;
+                        }
+                        let ms_left = ceil_ms(at - now);
+                        earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+                    }
+                    None => {}
+                }
+                if u.hook_deadline != 0 {
+                    let ms_left = ceil_ms(u.hook_deadline.saturating_sub(now));
                     earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
                 }
-                Some((_, at)) => {
-                    if at <= now {
-                        return 0;
-                    }
-                    let ms_left = ceil_ms(at - now);
-                    earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
-                }
-                None => {}
             }
         }
-        for u in &self.units {
-            if u.hook_deadline != 0 {
-                let ms_left = ceil_ms(u.hook_deadline.saturating_sub(now));
+        if has_ctl {
+            if let Some(at) = self.ctl_deadline() {
+                let ms_left = ceil_ms(at.saturating_sub(now));
                 earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
             }
-        }
-        if let Some(at) = self.ctl_deadline() {
-            let ms_left = ceil_ms(at.saturating_sub(now));
-            earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
         }
         if self.wd_next_ns != 0 {
             let ms_left = ceil_ms(self.wd_next_ns.saturating_sub(now));
@@ -379,77 +405,83 @@ impl Manager {
     }
 
     fn fire_timers(&mut self, now: u64) {
-        self.ctl_expire(now);
-        let mut real_cache: Option<u64> = None;
-        for idx in 0..self.units.len() as u32 {
-            if self.units[idx as usize].hook_deadline != 0 && self.units[idx as usize].hook_deadline <= now {
-                self.hook_expired(idx);
-            }
-            let due = match self.units[idx as usize].timer {
-                Some((Timer::Cron, at)) => {
-                    let real = *real_cache.get_or_insert_with(|| time::realtime_ns().max(0) as u64);
-                    at <= real
+        if self.ctl.as_ref().is_some_and(|c| !c.conns.is_empty()) {
+            self.ctl_expire(now);
+        }
+        if self.active_timers > 0 || self.active_hooks > 0 {
+            let mut real_cache: Option<u64> = None;
+            for idx in 0..self.units.len() as u32 {
+                if self.units[idx as usize].hook_deadline != 0 && self.units[idx as usize].hook_deadline <= now {
+                    self.hook_expired(idx);
                 }
-                Some((_, at)) => at <= now,
-                None => false,
-            };
-            if !due {
-                continue;
-            }
-            let kind = match self.units[idx as usize].timer.take() {
-                Some((kind, _)) => kind,
-                None => continue,
-            };
-            dbg!(self, "timer {kind:?} for {}", self.units[idx as usize].cfg.name);
-            match kind {
-                Timer::Restart => self.pending.push(idx),
-                Timer::Relisten => {
-                    // Still nobody's: listen again (a unit started meanwhile has them).
-                    if self.units[idx as usize].state == State::Listening && self.shutdown.is_none() {
-                        self.watch_socks(idx, true);
+                let due = match self.units[idx as usize].timer {
+                    Some((Timer::Cron, at)) => {
+                        let real = *real_cache.get_or_insert_with(|| time::realtime_ns().max(0) as u64);
+                        at <= real
                     }
+                    Some((_, at)) => at <= now,
+                    None => false,
+                };
+                if !due {
+                    continue;
                 }
-                Timer::Watchdog => self.watchdog_expired(idx),
-                Timer::Scheduled | Timer::Cron => {
-                    if self.units[idx as usize].pid == 0 && self.units[idx as usize].want {
-                        if kind == Timer::Cron {
-                            self.write_stamp(idx);
+                let kind = match self.take_timer(idx) {
+                    Some((kind, _)) => kind,
+                    None => continue,
+                };
+                dbg!(self, "timer {kind:?} for {}", self.units[idx as usize].cfg.name);
+                match kind {
+                    Timer::Restart => self.pending.push(idx),
+                    Timer::Relisten => {
+                        // Still nobody's: listen again (a unit started meanwhile has them).
+                        if self.units[idx as usize].state == State::Listening && self.shutdown.is_none() {
+                            self.watch_socks(idx, true);
                         }
-                        self.set_state(idx, State::Waiting);
-                        self.pending.push(idx);
-                    } else if self.units[idx as usize].want {
-                        // Non-overlapping: skip this trigger while the previous
-                        // run is live. Only the timer moves: the unit stays
-                        // what it is (running), so `stop` still signals it.
-                        self.rearm_schedule(idx, now);
                     }
-                }
-                Timer::Kill => {
-                    let pgid = self.units[idx as usize].stop_pgid;
-                    if pgid != 0 {
-                        // The main process exited; its group outstayed the deadline.
-                        let _ = sys::kill_group(pgid, sys::SIGKILL);
-                        self.finish_stop(idx);
-                    } else {
-                        self.signal_unit(idx, sys::SIGKILL);
+                    Timer::Watchdog => self.watchdog_expired(idx),
+                    Timer::Scheduled | Timer::Cron => {
+                        if self.units[idx as usize].pid == 0 && self.units[idx as usize].want {
+                            if kind == Timer::Cron {
+                                self.write_stamp(idx);
+                            }
+                            self.set_state(idx, State::Waiting);
+                            self.pending.push(idx);
+                        } else if self.units[idx as usize].want {
+                            // Non-overlapping: skip this trigger while the previous
+                            // run is live. Only the timer moves: the unit stays
+                            // what it is (running), so `stop` still signals it.
+                            self.rearm_schedule(idx, now);
+                        }
                     }
-                }
-                Timer::Ready => {
-                    say!(
-                        self,
-                        error,
-                        "{}: not ready after {} ms; treating it as up",
-                        self.units[idx as usize].cfg.name,
-                        self.units[idx as usize].cfg.ready_timeout_ms
-                    );
-                    self.units[idx as usize].last = Last::None;
-                    if self.units[idx as usize].state == State::Starting {
-                        self.become_ready(idx);
+                    Timer::Kill => {
+                        let pgid = self.units[idx as usize].stop_pgid;
+                        if pgid != 0 {
+                            // The main process exited; its group outstayed the deadline.
+                            let _ = sys::kill_group(pgid, sys::SIGKILL);
+                            self.finish_stop(idx);
+                        } else {
+                            self.signal_unit(idx, sys::SIGKILL);
+                        }
+                    }
+                    Timer::Ready => {
+                        say!(
+                            self,
+                            error,
+                            "{}: not ready after {} ms; treating it as up",
+                            self.units[idx as usize].cfg.name,
+                            self.units[idx as usize].cfg.ready_timeout_ms
+                        );
+                        self.units[idx as usize].last = Last::None;
+                        if self.units[idx as usize].state == State::Starting {
+                            self.become_ready(idx);
+                        }
                     }
                 }
             }
         }
-        self.flush_pending();
+        if !self.pending.is_empty() {
+            self.flush_pending();
+        }
     }
 
     // ------------------------------------------------------------ readiness
@@ -501,7 +533,7 @@ impl Manager {
             }
         }
         if ready && waiting {
-            self.units[idx as usize].timer = None;
+            self.set_timer(idx, None);
             self.become_ready(idx);
         }
         let wd = self.units[idx as usize].cfg.watchdog_ms();
@@ -511,7 +543,7 @@ impl Manager {
             } else if pet {
                 // Only the watchdog's own timer is moved: not a stop's deadline.
                 if matches!(self.units[idx as usize].timer, None | Some((Timer::Watchdog, _))) && self.units[idx as usize].state == State::Active {
-                    self.units[idx as usize].timer = Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000));
+                    self.set_timer(idx, Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000)));
                 }
             }
         }
@@ -717,12 +749,18 @@ impl Manager {
     }
 
     /// Appends `<timestamp> <line>\n`, flushing first if the buffer is full.
-    fn emit_log(&mut self, out: &mut Out, now: i64, head: &[u8], line: &[u8], fd: RawFd) {
-        if out.capacity() - out.len() < head.len() + line.len() + 40 {
+    fn emit_log(&mut self, out: &mut Out, ts_buf: &mut [u8; 32], ts_len: &mut usize, head: &[u8], line: &[u8], fd: RawFd) {
+        if *ts_len == 0 {
+            let mut t = Out::new(ts_buf);
+            time::format_iso(time::realtime_ns(), &mut t);
+            t.byte(b' ');
+            *ts_len = t.len();
+        }
+        let ts = &ts_buf[..*ts_len];
+        if out.capacity() - out.len() < ts.len() + head.len() + line.len() + 1 {
             self.flush_log(out, fd);
         }
-        time::format_iso(now, out);
-        out.byte(b' ');
+        out.push_bytes(ts);
         out.push_bytes(head);
         out.push_bytes(line);
         out.byte(b'\n');
@@ -737,7 +775,8 @@ impl Manager {
             self.console_write(chunk);
             return;
         }
-        let now = time::realtime_ns();
+        let mut ts_buf = [0u8; 32];
+        let mut ts_len = 0usize;
         let flushed_before = self.log_flushed;
         let slot = self.units[idx as usize].partial_slot as usize;
         let mut plen = self.units[idx as usize].partial_len as usize;
@@ -753,23 +792,23 @@ impl Manager {
                 } else {
                     b""
                 };
-                self.emit_log(&mut out, now, head, &rest[..p], fd);
+                self.emit_log(&mut out, &mut ts_buf, &mut ts_len, head, &rest[..p], fd);
                 plen = 0;
                 rest = &rest[p + 1..];
             }
             if !rest.is_empty() {
                 if !has_slot {
-                    self.emit_log(&mut out, now, b"", rest, fd);
+                    self.emit_log(&mut out, &mut ts_buf, &mut ts_len, b"", rest, fd);
                 } else {
                     let base = slot * PARTIAL_CAP;
                     if plen + rest.len() > PARTIAL_CAP {
                         // Overlong line: emit what we have as its own record.
                         if plen > 0 {
-                            self.emit_log(&mut out, now, &slab[base..base + plen], b"", fd);
+                            self.emit_log(&mut out, &mut ts_buf, &mut ts_len, &slab[base..base + plen], b"", fd);
                             plen = 0;
                         }
                         if rest.len() > PARTIAL_CAP {
-                            self.emit_log(&mut out, now, b"", rest, fd);
+                            self.emit_log(&mut out, &mut ts_buf, &mut ts_len, b"", rest, fd);
                             rest = b"";
                         }
                     }
@@ -822,13 +861,13 @@ impl Manager {
     /// Abandons the helper command in progress: it is killed and its exit,
     /// when it comes, means nothing.
     pub(crate) fn cancel_hook(&mut self, idx: u32) {
+        self.set_hook_deadline(idx, 0);
         let u = &mut self.units[idx as usize];
         if u.hook_pid > 0 {
             // setsid() made it a group of its own.
             let _ = sys::kill_group(u.hook_pid, sys::SIGKILL);
         }
         u.hook_pid = 0;
-        u.hook_deadline = 0;
         u.hook = Hook::None;
     }
 
@@ -836,8 +875,8 @@ impl Manager {
     /// is killed and it counts as failed (or, for `-` commands, as done). Its
     /// exit, when it is reaped, means nothing.
     fn hook_expired(&mut self, idx: u32) {
+        self.set_hook_deadline(idx, 0);
         let u = &mut self.units[idx as usize];
-        u.hook_deadline = 0;
         let hook = u.hook;
         if u.hook_pid <= 0 || hook == Hook::None {
             return;
@@ -932,25 +971,31 @@ impl Manager {
         self.pids.insert(pid, idx | crate::manager::HOOK_BIT);
         self.live += 1;
         let limit = self.units[idx as usize].cfg.hook_timeout_ms as u64;
-        let u = &mut self.units[idx as usize];
-        u.hook = hook;
-        u.hook_pid = pid;
-        u.hook_deadline = if limit == 0 { 0 } else { time::now_ns() + limit * 1_000_000 };
+        let deadline = if limit == 0 { 0 } else { time::now_ns() + limit * 1_000_000 };
+        {
+            let u = &mut self.units[idx as usize];
+            u.hook = hook;
+            u.hook_pid = pid;
+        }
+        self.set_hook_deadline(idx, deadline);
         dbg!(self, "hook {} of {} as pid {pid}", hook_name(hook), self.units[idx as usize].cfg.name);
         Ok(())
     }
 
     pub(crate) fn on_hook_exit(&mut self, idx: u32, pid: i32, status: i32) {
         self.live = self.live.saturating_sub(1);
-        let u = &mut self.units[idx as usize];
-        // An abandoned command (stopped meanwhile, or replaced): nothing follows.
-        if u.hook_pid != pid || u.hook == Hook::None {
-            return;
-        }
-        u.hook_pid = 0;
-        u.hook_deadline = 0;
-        let hook = u.hook;
-        u.hook = Hook::None;
+        let hook = {
+            let u = &mut self.units[idx as usize];
+            // An abandoned command (stopped meanwhile, or replaced): nothing follows.
+            if u.hook_pid != pid || u.hook == Hook::None {
+                return;
+            }
+            u.hook_pid = 0;
+            let hook = u.hook;
+            u.hook = Hook::None;
+            hook
+        };
+        self.set_hook_deadline(idx, 0);
         let signal = status & 0x7f;
         let ok = signal == 0 && (status >> 8) == 0;
         if ok || self.hook_ignores(idx, hook) {
@@ -1147,7 +1192,7 @@ mod tests {
         u.want = true;
         m.units.push(u);
         m.set_state(0, State::Starting);
-        m.units[0].timer = Some((Timer::Scheduled, 0));
+        m.set_timer(0, Some((Timer::Scheduled, 0)));
         m.fire_timers(1);
         assert_eq!(m.units[0].state, State::Starting, "a running job's state was overwritten by its timer");
         assert!(matches!(m.units[0].timer, Some((Timer::Scheduled, _))), "next trigger not armed");
@@ -1239,18 +1284,18 @@ mod tests {
         // Nothing pending (and nothing else that wakes it): blocks for ever.
         assert_eq!(m.timer_timeout_ms(), -1);
         // 300 us ahead: 1 ms, not 0 (which would spin until it is due).
-        m.units[0].timer = Some((Timer::Restart, time::now_ns() + 300_000));
+        m.set_timer(0, Some((Timer::Restart, time::now_ns() + 300_000)));
         assert_eq!(m.timer_timeout_ms(), 1);
         // 5.5 ms ahead: waited for 5 or 6 ms (the clock moves between the two
         // readings), never fewer than the truncated 5 followed by a spin.
-        m.units[0].timer = Some((Timer::Restart, time::now_ns() + 5_500_000));
+        m.set_timer(0, Some((Timer::Restart, time::now_ns() + 5_500_000)));
         assert!((5..=6).contains(&m.timer_timeout_ms()));
         // Due already: 0.
-        m.units[0].timer = Some((Timer::Restart, 1));
+        m.set_timer(0, Some((Timer::Restart, 1)));
         assert_eq!(m.timer_timeout_ms(), 0);
         // A hook deadline obeys the same rule.
-        m.units[0].timer = None;
-        m.units[0].hook_deadline = time::now_ns() + 200_000;
+        m.set_timer(0, None);
+        m.set_hook_deadline(0, time::now_ns() + 200_000);
         assert_eq!(m.timer_timeout_ms(), 1);
         for fd in [m.sigfd, m.epfd, m.devnull] {
             sys::close_quiet(fd);
@@ -1315,7 +1360,7 @@ mod tests {
         m.units[0].pid = 1 << 22; // never a real child: nothing here signals it
         m.units[0].want = true;
         m.set_state(0, State::Starting);
-        m.units[0].timer = Some((Timer::Ready, u64::MAX));
+        m.set_timer(0, Some((Timer::Ready, u64::MAX)));
         m.units[1].want = true;
         m.set_state(1, State::Waiting);
         (m, w, sender)
@@ -1421,5 +1466,45 @@ mod tests {
         assert_eq!(m.units[0].state, State::Active);
         assert_eq!(m.pending, alloc::vec![1], "woken twice");
         teardown(m, &[]);
+    }
+
+    #[test]
+    fn active_timer_and_hook_counts_stay_exact() {
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("a", "t")));
+        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("b", "t")));
+        assert_eq!(m.active_timers, 0);
+        assert_eq!(m.active_hooks, 0);
+        assert_eq!(m.timer_timeout_ms(), -1);
+
+        // Overwriting an armed timer must not double-count.
+        m.set_timer(0, Some((Timer::Restart, u64::MAX)));
+        m.set_timer(0, Some((Timer::Restart, u64::MAX - 1)));
+        assert_eq!(m.active_timers, 1);
+        m.set_timer(1, Some((Timer::Ready, 1)));
+        assert_eq!(m.active_timers, 2);
+        assert_eq!(m.timer_timeout_ms(), 0);
+
+        // Firing unit 1's due timer decrements active_timers to 1.
+        m.fire_timers(10);
+        assert_eq!(m.active_timers, 1);
+
+        // Hook deadlines track independently and clear cleanly.
+        m.set_hook_deadline(0, u64::MAX);
+        m.set_hook_deadline(0, u64::MAX - 1);
+        assert_eq!(m.active_hooks, 1);
+        m.cancel_hook(0);
+        assert_eq!(m.active_hooks, 0);
+
+        assert_eq!(m.take_timer(0).map(|(k, _)| k), Some(Timer::Restart));
+        assert_eq!(m.active_timers, 0);
+        assert_eq!(m.timer_timeout_ms(), -1);
+
+        for fd in [m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
     }
 }

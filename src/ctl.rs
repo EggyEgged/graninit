@@ -180,7 +180,10 @@ impl Manager {
             // Who it is decides whether there is room for it.
             let uid = sys::peer_cred(fd).map(|c| c.uid).unwrap_or(u32::MAX);
             let privileged = uid == 0 || uid == self.owner;
-            let Some(ctl) = self.ctl.as_ref() else { return };
+            let Some(ctl) = self.ctl.as_ref() else {
+                sys::close_quiet(fd);
+                return;
+            };
             match admit(&ctl.conns, uid, privileged) {
                 Admit::Refuse => {
                     sys::close_quiet(fd);
@@ -191,6 +194,21 @@ impl Manager {
                     self.ctl_disconnect(old);
                 }
                 Admit::Accept => {}
+            }
+            // Fast path: clients (e.g. `graninit status`) normally send their
+            // request packet immediately after connect. Answer and close here
+            // to skip epoll_ctl ADD/DEL, idle-clock read, and an epoll_wait.
+            match self.ctl_recv_and_reply(fd, uid) {
+                Ok(()) => {
+                    self.stats.events[(FD_CONN as usize).min(6)] += 1;
+                    sys::close_quiet(fd);
+                    continue;
+                }
+                Err(sys::Errno::AGAIN) => {}
+                Err(_) => {
+                    sys::close_quiet(fd);
+                    continue;
+                }
             }
             if self.fd_register(fd, FD_CONN, 0, sys::EPOLIN).is_ok() {
                 let since = time::now_ns();
@@ -228,20 +246,53 @@ impl Manager {
     /// One request per connection: read it, answer, close.
     pub(crate) fn ctl_readable(&mut self, fd: RawFd) {
         let uid = self.ctl.as_ref().and_then(|c| c.conns.iter().find(|c| c.fd == fd)).map_or(u32::MAX, |c| c.uid);
-        let mut request = [0u8; REQUEST_MAX];
-        let n = match sys::recv(fd, &mut request) {
-            Ok(n) if n > 0 => n,
-            Err(sys::Errno::AGAIN) => return, // spurious wakeup
-            _ => {
-                self.ctl_disconnect(fd);
-                return;
-            }
-        };
+        match self.ctl_recv_and_reply(fd, uid) {
+            Err(sys::Errno::AGAIN) => {} // spurious wakeup
+            Ok(()) | Err(_) => self.ctl_disconnect(fd),
+        }
+    }
 
+    fn ctl_recv_and_reply(&mut self, fd: RawFd, uid: u32) -> sys::Res<()> {
+        let mut inbuf = core::mem::replace(&mut self.inbuf, MmapRegion::empty());
+        if inbuf.len() < REQUEST_MAX {
+            self.inbuf = inbuf;
+            return self.ctl_recv_and_reply_stack(fd, uid);
+        }
+        let res = sys::recv(fd, &mut inbuf[..REQUEST_MAX]);
+        match res {
+            Ok(n) if n > 0 => {
+                self.ctl_reply_packet(fd, uid, &inbuf[..n]);
+                self.inbuf = inbuf;
+                Ok(())
+            }
+            Ok(_) => {
+                self.inbuf = inbuf;
+                Err(sys::Errno::PIPE)
+            }
+            Err(e) => {
+                self.inbuf = inbuf;
+                Err(e)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ctl_recv_and_reply_stack(&mut self, fd: RawFd, uid: u32) -> sys::Res<()> {
+        let mut request = [0u8; REQUEST_MAX];
+        let n = sys::recv(fd, &mut request)?;
+        if n == 0 {
+            return Err(sys::Errno::PIPE);
+        }
+        self.ctl_reply_packet(fd, uid, &request[..n]);
+        Ok(())
+    }
+
+    fn ctl_reply_packet(&mut self, fd: RawFd, uid: u32, req: &[u8]) {
         let mut reply = core::mem::replace(&mut self.reply, MmapRegion::empty());
         let (ok, code, len) = {
             let mut out = Out::new(&mut reply);
-            let (ok, code) = self.ctl_dispatch(&request[..n], uid, &mut out);
+            let (ok, code) = self.ctl_dispatch(req, uid, &mut out);
             (ok, code, out.len())
         };
 
@@ -266,7 +317,6 @@ impl Manager {
             let _ = sys::send(fd, b"");
         }
         self.reply = reply;
-        self.ctl_disconnect(fd);
     }
 
     fn ctl_dispatch(&mut self, req: &[u8], uid: u32, out: &mut Out) -> (bool, u32) {
@@ -404,8 +454,7 @@ impl Manager {
         }
     }
 
-    fn write_status(&self, idx: u32, out: &mut Out) {
-        let u = &self.units[idx as usize];
+    fn write_status(&self, u: &crate::unit::Unit, out: &mut Out) {
         out.push_str(&u.cfg.name);
         out.byte(b'\t');
         out.push_str(u.state.name(u.cfg.kind));
@@ -432,16 +481,19 @@ impl Manager {
     fn ctl_status(&self, names: &[&str], out: &mut Out) -> (bool, u32) {
         let mut worst = EXIT_OK;
         if names.is_empty() {
-            for idx in 0..self.units.len() as u32 {
-                let u = &self.units[idx as usize];
+            for u in &self.units {
                 if u.cfg.boot || u.want || u.state != State::Dead {
-                    worst = worst.max(self.status_row(idx, out));
+                    worst = worst.max(self.status_row(u, out));
                 }
             }
         } else {
             for name in names {
                 match self.find(name) {
-                    Some(idx) => worst = worst.max(self.status_row(idx, out)),
+                    Some(idx) => {
+                        if let Some(u) = self.units.get(idx as usize) {
+                            worst = worst.max(self.status_row(u, out));
+                        }
+                    }
                     None => return refuse(out, EXIT_ERROR, "no such unit: ", name, ""),
                 }
             }
@@ -450,9 +502,9 @@ impl Manager {
     }
 
     /// Writes one TSV row and returns the unit's status code.
-    fn status_row(&self, idx: u32, out: &mut Out) -> u32 {
-        self.write_status(idx, out);
-        unit_code(self.units[idx as usize].state)
+    fn status_row(&self, u: &crate::unit::Unit, out: &mut Out) -> u32 {
+        self.write_status(u, out);
+        unit_code(u.state)
     }
 
     fn ctl_change(&mut self, verb: &str, names: &[&str], out: &mut Out) -> (bool, u32) {
@@ -705,5 +757,69 @@ mod tests {
         let mut conns = Vec::new();
         assert_eq!(fill(&mut conns, 0, true, MAX_CONNS), MAX_CONNS);
         assert_eq!(admit(&conns, 0, true), Admit::Refuse);
+    }
+
+    #[test]
+    fn ctl_accept_handles_immediate_and_deferred_requests() {
+        let base = std::env::temp_dir().join(format!("graninit-ctl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.to_string_lossy().into_owned();
+        let control = format!("{dir}/control");
+        let notify = format!("{dir}/notify");
+        let rt = crate::manager::RunPaths {
+            user: true,
+            dir: dir.clone(),
+            control: control.clone().into_bytes(),
+            notify,
+            conf: Vec::new(),
+            overrides: dir.clone(),
+            conf_home: String::new(),
+            state_dir: String::new(),
+            inherited_env: Vec::new(),
+        };
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new_with(cfg, 0, rt).unwrap();
+        m.silent = true;
+        m.ctl_open().unwrap();
+        let sa = sys::SockAddrUn::new(control.as_bytes()).unwrap();
+
+        // Fast path: client sends right after connect; ctl_accept answers and closes without epoll registration.
+        let fast = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET).unwrap();
+        sys::connect(fast, &sa).unwrap();
+        sys::send(fast, b"ping").unwrap();
+        m.ctl_accept();
+        assert!(m.ctl.as_ref().unwrap().conns.is_empty(), "fast-path connection lingered in conns");
+        let mut buf = [0u8; 256];
+        let n1 = sys::recv(fast, &mut buf).unwrap();
+        assert!(core::str::from_utf8(&buf[..n1]).unwrap().starts_with("ok 0 "));
+        let n2 = sys::recv(fast, &mut buf).unwrap();
+        assert!(core::str::from_utf8(&buf[..n2]).unwrap().starts_with("pong "));
+        assert_eq!(sys::recv(fast, &mut buf).unwrap(), 0);
+        sys::close_quiet(fast);
+
+        // Slow path: client connects without sending -> EAGAIN -> tracked in conns -> ctl_readable answers later.
+        let slow = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET).unwrap();
+        sys::connect(slow, &sa).unwrap();
+        m.ctl_accept();
+        assert_eq!(m.ctl.as_ref().unwrap().conns.len(), 1);
+        let server_fd = m.ctl.as_ref().unwrap().conns[0].fd;
+        sys::send(slow, b"ping").unwrap();
+        m.ctl_readable(server_fd);
+        assert!(m.ctl.as_ref().unwrap().conns.is_empty());
+        let n1 = sys::recv(slow, &mut buf).unwrap();
+        assert!(core::str::from_utf8(&buf[..n1]).unwrap().starts_with("ok 0 "));
+        let n2 = sys::recv(slow, &mut buf).unwrap();
+        assert!(core::str::from_utf8(&buf[..n2]).unwrap().starts_with("pong "));
+        assert_eq!(sys::recv(slow, &mut buf).unwrap(), 0);
+        sys::close_quiet(slow);
+
+        if let Some(ctl) = m.ctl.take() {
+            m.fd_close(ctl.fd);
+        }
+        for fd in [m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -329,6 +329,10 @@ pub struct Manager {
     pub starting: u32,
     /// Units stopping until their process group empties (`Unit::stop_pgid`).
     pub groups_stopping: u32,
+    /// Number of units with an armed `Unit::timer`.
+    pub(crate) active_timers: u32,
+    /// Number of units with a non-zero `Unit::hook_deadline`.
+    pub(crate) active_hooks: u32,
     /// CLOCK_BOOTTIME when PID 1 started.
     pub t0: u64,
     /// When the last boot-time start job finished.
@@ -511,6 +515,8 @@ impl Manager {
             live: 0,
             starting: 0,
             groups_stopping: 0,
+            active_timers: 0,
+            active_hooks: 0,
             t0,
             boot_done: None,
             shutdown: None,
@@ -533,7 +539,10 @@ impl Manager {
     #[inline]
     fn set_fd_slot(&mut self, fd: usize, val: FdKind) {
         let bytes = val.pack().to_ne_bytes();
-        self.fds[fd * 4..fd * 4 + 4].copy_from_slice(&bytes);
+        let off = fd * 4;
+        if let Some(slot) = self.fds.get_mut(off..off + 4) {
+            slot.copy_from_slice(&bytes);
+        }
     }
 
     /// Adds `fd` to the epoll set; on failure the descriptor is closed.
@@ -565,8 +574,41 @@ impl Manager {
             return FdKind { kind: FD_FREE, unit: 0 };
         }
         let off = fd as usize * 4;
-        let v = u32::from_ne_bytes([self.fds[off], self.fds[off + 1], self.fds[off + 2], self.fds[off + 3]]);
-        FdKind::unpack(v)
+        if let Some(slot) = self.fds.get(off..off + 4) {
+            let v = u32::from_ne_bytes([slot[0], slot[1], slot[2], slot[3]]);
+            FdKind::unpack(v)
+        } else {
+            FdKind { kind: FD_FREE, unit: 0 }
+        }
+    }
+
+    pub(crate) fn set_timer(&mut self, idx: u32, val: Option<(Timer, u64)>) {
+        let Some(u) = self.units.get_mut(idx as usize) else { return };
+        match (u.timer.is_some(), val.is_some()) {
+            (false, true) => self.active_timers += 1,
+            (true, false) => self.active_timers = self.active_timers.saturating_sub(1),
+            _ => {}
+        }
+        u.timer = val;
+    }
+
+    pub(crate) fn take_timer(&mut self, idx: u32) -> Option<(Timer, u64)> {
+        let u = self.units.get_mut(idx as usize)?;
+        let prev = u.timer.take();
+        if prev.is_some() {
+            self.active_timers = self.active_timers.saturating_sub(1);
+        }
+        prev
+    }
+
+    pub(crate) fn set_hook_deadline(&mut self, idx: u32, deadline: u64) {
+        let Some(u) = self.units.get_mut(idx as usize) else { return };
+        match (u.hook_deadline != 0, deadline != 0) {
+            (false, true) => self.active_hooks += 1,
+            (true, false) => self.active_hooks = self.active_hooks.saturating_sub(1),
+            _ => {}
+        }
+        u.hook_deadline = deadline;
     }
 
     // ---------------------------------------------------------------- logging
@@ -1103,7 +1145,7 @@ impl Manager {
     pub(crate) fn arm_schedule(&mut self, idx: u32, now_boot: u64) {
         match self.next_trigger(idx, now_boot) {
             Some(t) => {
-                self.units[idx as usize].timer = Some(t);
+                self.set_timer(idx, Some(t));
                 self.set_state(idx, State::Scheduled);
             }
             // A cron expression that never matches again.
@@ -1119,7 +1161,8 @@ impl Manager {
     /// only the timer changes. Its state stays that of a running job, so that
     /// stopping it signals the process.
     pub(crate) fn rearm_schedule(&mut self, idx: u32, now_boot: u64) {
-        self.units[idx as usize].timer = self.next_trigger(idx, now_boot);
+        let t = self.next_trigger(idx, now_boot);
+        self.set_timer(idx, t);
     }
 
     /// Starts everything wanted at boot, in dependency order, in one pass.
@@ -1279,7 +1322,7 @@ impl Manager {
                 self.set_state(idx, State::Listening);
                 if delay > 0 {
                     self.watch_socks(idx, false);
-                    self.units[idx as usize].timer = Some((Timer::Relisten, time::now_ns() + delay));
+                    self.set_timer(idx, Some((Timer::Relisten, time::now_ns() + delay)));
                 }
                 return;
             }
@@ -1288,7 +1331,7 @@ impl Manager {
         if state == State::Active && self.units[idx as usize].pid != 0 {
             let wd = self.units[idx as usize].cfg.watchdog_ms();
             if wd > 0 {
-                self.units[idx as usize].timer = Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000));
+                self.set_timer(idx, Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000)));
             }
         }
         // `binds_to`: what is bound to a unit goes down with it.
@@ -1330,7 +1373,7 @@ impl Manager {
             State::Waiting | State::Scheduled if self.units[idx as usize].pid == 0 => {
                 // Cancel a pending backoff or schedule timer and run now.
                 self.units[idx as usize].want = true;
-                self.units[idx as usize].timer = None;
+                self.set_timer(idx, None);
                 self.set_state(idx, State::Waiting);
                 self.pending.push(idx);
             }
@@ -1380,10 +1423,10 @@ impl Manager {
             let u = &self.units[idx as usize];
             (u.cfg.stop_signal, u.cfg.stop_timeout_ms)
         };
+        self.set_timer(idx, None);
         let unit = &mut self.units[idx as usize];
         unit.want = restart;
         unit.restart_after_stop = false;
-        unit.timer = None;
         match unit.state {
             State::Dead | State::Failed | State::Listening => {
                 if restart {
@@ -1420,7 +1463,7 @@ impl Manager {
                 if unit.state != State::Stopping {
                     self.signal_unit(idx, stop_signal);
                     self.set_state(idx, State::Stopping);
-                    self.units[idx as usize].timer = Some((Timer::Kill, now + ms(stop_timeout)));
+                    self.set_timer(idx, Some((Timer::Kill, now + ms(stop_timeout))));
                 }
             }
         }
@@ -1938,7 +1981,7 @@ impl Manager {
                 if kind == Kind::Oneshot || ready == Ready::Notify {
                     self.set_state(idx, State::Starting);
                     if ready == Ready::Notify {
-                        self.units[idx as usize].timer = Some((Timer::Ready, now + ms(ready_timeout)));
+                        self.set_timer(idx, Some((Timer::Ready, now + ms(ready_timeout))));
                     }
                 } else {
                     if self.units[idx as usize].ready_at == 0 {
@@ -2023,7 +2066,7 @@ impl Manager {
             last.write(unit, &self.units, &mut out);
         }
         self.error(out.as_bytes());
-        self.units[idx as usize].timer = None;
+        self.set_timer(idx, None);
         self.units[idx as usize].last = last;
         if matches!(last, Last::Spawn(_) | Last::Tty(_)) {
             self.stats.spawn_failures += 1;
@@ -2255,6 +2298,8 @@ impl Manager {
         self.live = 0;
         self.starting = 0;
         self.groups_stopping = 0;
+        self.active_timers = 0;
+        self.active_hooks = 0;
         for (i, u) in new_units.iter().enumerate() {
             let idx = i as u32;
             if u.pid > 0 {
@@ -2270,6 +2315,12 @@ impl Manager {
             }
             if u.stop_pgid != 0 {
                 self.groups_stopping += 1;
+            }
+            if u.timer.is_some() {
+                self.active_timers += 1;
+            }
+            if u.hook_deadline != 0 {
+                self.active_hooks += 1;
             }
             if let Some(fd) = u.out_fd {
                 if fd >= 0 && (fd as usize) < MAX_FDS {
