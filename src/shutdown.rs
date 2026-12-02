@@ -73,12 +73,6 @@ const VIRTUAL_FS: [&[u8]; 25] = [
 /// `PF_KTHREAD` in field 9 of `/proc/<pid>/stat`.
 const PF_KTHREAD: u64 = 0x0020_0000;
 
-/// Whether `pid` is a kernel thread. Kernel threads are listed in the root
-/// pid namespace but cannot be stopped, so they must not count as stragglers.
-fn is_kernel_thread(pid: i32) -> bool {
-    stat_field(pid, 6).is_some_and(|f| f & PF_KTHREAD != 0)
-}
-
 /// The parent of `pid` (0 if it cannot be read).
 pub(crate) fn parent_of(pid: i32) -> i32 {
     stat_field(pid, 1).map_or(0, |p| p as i32)
@@ -86,6 +80,7 @@ pub(crate) fn parent_of(pid: i32) -> i32 {
 
 /// Field `n` (0 = state, 1 = ppid, 6 = flags) after the command name in
 /// `/proc/<pid>/stat`, if numeric.
+#[cold]
 fn stat_field(pid: i32, n: usize) -> Option<u64> {
     let mut path = [0u8; 32];
     let mut len = 0;
@@ -98,16 +93,63 @@ fn stat_field(pid: i32, n: usize) -> Option<u64> {
     path[len..len + 5].copy_from_slice(b"/stat");
     len += 5;
 
-    let stat = sys::read_file(&path[..len], 4096).ok()?;
-    parse_stat_field(&stat, n)
+    let mut buf = [0u8; 512];
+    let got = sys::read_into(&path[..len], &mut buf).ok()?;
+    parse_stat_field(&buf[..got], n)
 }
 
 /// `comm` may contain spaces; fields after the last ')' are positional:
 /// state ppid pgrp session tty_nr tpgid flags ...
-fn parse_stat_field(stat: &[u8], n: usize) -> Option<u64> {
+fn stat_after_comm(stat: &[u8]) -> Option<&[u8]> {
     let close = stat.iter().rposition(|&b| b == b')')?;
-    let field = stat.get(close + 2..)?.split(|&b| b == b' ').nth(n)?;
+    stat.get(close + 2..)
+}
+
+fn parse_stat_field(stat: &[u8], n: usize) -> Option<u64> {
+    let field = stat_after_comm(stat)?.split(|&b| b == b' ').nth(n)?;
     core::str::from_utf8(field).ok()?.trim_end().parse::<u64>().ok()
+}
+
+struct StatSummary {
+    ppid: i32,
+    pgrp: i32,
+    kthread: bool,
+}
+
+fn parse_stat_summary(stat: &[u8]) -> Option<StatSummary> {
+    let mut fields = stat_after_comm(stat)?.split(|&b| b == b' ');
+    let _state = fields.next()?;
+    let ppid = core::str::from_utf8(fields.next()?)
+        .ok()?
+        .trim_end()
+        .parse::<i64>()
+        .ok()? as i32;
+    let pgrp = core::str::from_utf8(fields.next()?)
+        .ok()?
+        .trim_end()
+        .parse::<i64>()
+        .ok()? as i32;
+    let flags = core::str::from_utf8(fields.nth(3)?)
+        .ok()?
+        .trim_end()
+        .parse::<u64>()
+        .ok()?;
+    Some(StatSummary {
+        ppid,
+        pgrp,
+        kthread: flags & PF_KTHREAD != 0,
+    })
+}
+
+#[cold]
+fn read_stat_at(proc_fd: sys::RawFd, pid_name: &[u8], buf: &mut [u8; 512]) -> sys::Res<usize> {
+    let mut rel = [0u8; 32];
+    if pid_name.len() + 5 > rel.len() {
+        return Err(sys::Errno::NAMETOOLONG);
+    }
+    rel[..pid_name.len()].copy_from_slice(pid_name);
+    rel[pid_name.len()..pid_name.len() + 5].copy_from_slice(b"/stat");
+    sys::read_into_at(proc_fd, &rel[..pid_name.len() + 5], buf)
 }
 
 fn octal_byte(digits: &[u8]) -> Option<u8> {
@@ -202,6 +244,7 @@ pub(crate) trait Teardown {
 /// mount order (a busy filesystem is at least remounted read-only before it
 /// is detached) and finally remounts `/` read-only. Returns how that last
 /// remount went.
+#[cold]
 pub(crate) fn teardown(ops: &mut impl Teardown, swaps: &[u8], mounts: &[u8]) -> sys::Res<()> {
     ops.release_writers();
     ops.sync();
@@ -228,34 +271,84 @@ pub(crate) fn teardown(ops: &mut impl Teardown, swaps: &[u8], mounts: &[u8]) -> 
     root
 }
 
-/// The kernel files [`teardown`] works from, read in full however long they
-/// are (hosts with containers have thousands of mounts). Lands in its own
-/// mapping, not on the heap: this is the last thing PID 1 does.
-fn read_proc_file(path: &[u8]) -> Option<(MmapBuf, usize)> {
-    let mut cap = 64 << 10;
-    loop {
-        let mut buf = MmapBuf::new(cap).ok()?;
-        let fd = sys::open(path, sys::o::RDONLY, 0).ok()?;
-        let mut total = 0;
-        while total < cap {
-            match sys::read(fd, &mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(sys::Errno::INTR) => {}
-                Err(_) => break,
-            }
+const PROC_STACK_CAP: usize = 4096;
+
+enum ProcBuf {
+    Stack([u8; PROC_STACK_CAP], usize),
+    Mmap(MmapBuf, usize),
+}
+
+impl ProcBuf {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            ProcBuf::Stack(b, n) => &b[..*n],
+            ProcBuf::Mmap(b, n) => &b[..*n],
         }
-        sys::close_quiet(fd);
-        // Filled up: there may be more. Read it again into a bigger buffer.
-        if total < cap || cap >= 64 << 20 {
-            return Some((buf, total));
-        }
-        cap *= 4;
     }
 }
 
-fn proc_text(file: &Option<(MmapBuf, usize)>) -> &[u8] {
-    file.as_ref().map_or(&[], |(b, n)| &b[..*n])
+/// The kernel files [`teardown`] works from, read in full however long they
+/// are (hosts with containers have thousands of mounts). Uses a small stack
+/// buffer for typical systems to avoid `mmap`/`munmap` on shutdown, falling
+/// back to an anonymous mapping when larger.
+#[cold]
+fn read_proc_file(path: &[u8]) -> Option<ProcBuf> {
+    let fd = sys::open(path, sys::o::RDONLY, 0).ok()?;
+    let mut stack = [0u8; PROC_STACK_CAP];
+    let got = match sys::read_into_fd(fd, &mut stack) {
+        Ok(n) => n,
+        Err(_) => {
+            sys::close_quiet(fd);
+            return None;
+        }
+    };
+    if got < PROC_STACK_CAP {
+        sys::close_quiet(fd);
+        return Some(ProcBuf::Stack(stack, got));
+    }
+    let mut cap = 64 << 10;
+    let mut buf = match MmapBuf::new(cap) {
+        Ok(b) => b,
+        Err(_) => {
+            sys::close_quiet(fd);
+            return None;
+        }
+    };
+    buf[..got].copy_from_slice(&stack);
+    let rest = match sys::read_into_fd(fd, &mut buf[got..]) {
+        Ok(n) => n,
+        Err(_) => {
+            sys::close_quiet(fd);
+            return None;
+        }
+    };
+    sys::close_quiet(fd);
+    let mut total = got + rest;
+    if total < cap {
+        return Some(ProcBuf::Mmap(buf, total));
+    }
+    drop(buf);
+    loop {
+        cap *= 4;
+        let mut buf = MmapBuf::new(cap).ok()?;
+        let fd = sys::open(path, sys::o::RDONLY, 0).ok()?;
+        total = match sys::read_into_fd(fd, &mut buf) {
+            Ok(n) => n,
+            Err(_) => {
+                sys::close_quiet(fd);
+                return None;
+            }
+        };
+        sys::close_quiet(fd);
+        // Filled up: there may be more. Read it again into a bigger buffer.
+        if total < cap || cap >= 64 << 20 {
+            return Some(ProcBuf::Mmap(buf, total));
+        }
+    }
+}
+
+fn proc_text(file: &Option<ProcBuf>) -> &[u8] {
+    file.as_ref().map_or(&[], ProcBuf::as_bytes)
 }
 
 struct LiveTeardown<'a> {
@@ -285,6 +378,8 @@ impl Teardown for LiveTeardown<'_> {
 
 impl Manager {
     /// Begins an orderly shutdown. `Err` if one is already in progress.
+    #[cold]
+    #[inline(never)]
     pub fn begin_shutdown(&mut self, action: usize) -> Result<(), &'static str> {
         if self.shutdown.is_some() {
             return Err("a shutdown is already in progress");
@@ -352,6 +447,8 @@ impl Manager {
     /// Takes the next shutdown step. Returns `true` if anything changed, in
     /// which case the caller calls again right away: the shutdown must never
     /// sit idle waiting for a timer when the next step is already due.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn advance_shutdown(&mut self, now: u64) -> bool {
         let (mut phase, kill_at, final_at, mut wait_pid, mut wait_deadline, mut killed_all, mut killed_services) = {
             let Some(s) = self.shutdown.as_ref() else { return false };
@@ -419,16 +516,20 @@ impl Manager {
                         s.strays_termed_until = termed_until;
                     }
                     progress = true;
-                }
-                if !killed_all && now < termed_until && self.children_remain() {
-                    // Woken by SIGCHLD or the deadline.
+                } else if !killed_all && now < termed_until {
+                    if !self.children_remain() {
+                        transition = Some((phase, Phase::Final));
+                        progress = true;
+                    }
                 } else if !killed_all {
                     self.signal_children(sys::SIGKILL);
                     killed_all = true;
                     self.reap_now();
                     progress = true;
-                }
-                if killed_all && (now >= final_at || !self.children_remain()) {
+                    if now >= final_at || !self.children_remain() {
+                        transition = Some((phase, Phase::Final));
+                    }
+                } else if now >= final_at || !self.children_remain() {
                     transition = Some((phase, Phase::Final));
                 }
             }
@@ -437,23 +538,31 @@ impl Manager {
                 // missed) gets SIGTERM and final_timeout_ms to exit first.
                 let mut termed_until = self.shutdown.as_ref().map_or(0, |s| s.strays_termed_until);
                 if termed_until == 0 && !killed_all {
-                    self.signal_strays(sys::SIGTERM, false);
-                    termed_until = now + ms(self.cfg.final_timeout_ms).max(1);
-                    if let Some(s) = self.shutdown.as_mut() {
-                        s.strays_termed_until = termed_until;
+                    if !self.signal_strays(sys::SIGTERM, false) {
+                        transition = Some((phase, Phase::Final));
+                        progress = true;
+                    } else {
+                        termed_until = now + ms(self.cfg.final_timeout_ms).max(1);
+                        if let Some(s) = self.shutdown.as_mut() {
+                            s.strays_termed_until = termed_until;
+                        }
+                        progress = true;
                     }
-                    progress = true;
-                }
-                if !killed_all && now < termed_until && self.processes_remain() {
-                    // Woken by SIGCHLD as they exit, or by the deadline.
+                } else if !killed_all && now < termed_until {
+                    if !self.processes_remain() {
+                        transition = Some((phase, Phase::Final));
+                        progress = true;
+                    }
                 } else if !killed_all {
                     let _ = sys::kill(-1, sys::SIGKILL);
                     killed_all = true;
                     // Already exited but not reaped: take care of it now.
                     self.reap_now();
                     progress = true;
-                }
-                if killed_all && (now >= final_at || !self.processes_remain()) {
+                    if now >= final_at || !self.processes_remain() {
+                        transition = Some((phase, Phase::Final));
+                    }
+                } else if now >= final_at || !self.processes_remain() {
                     transition = Some((phase, Phase::Final));
                 }
             }
@@ -476,10 +585,12 @@ impl Manager {
         progress
     }
 
+    #[cold]
     fn reap_now(&mut self) {
         self.reap();
     }
 
+    #[cold]
     fn kill_services(&mut self) {
         for idx in 0..self.units.len() as u32 {
             if self.units[idx as usize].has_process() {
@@ -488,6 +599,7 @@ impl Manager {
         }
     }
 
+    #[cold]
     fn collect_exec_stops(&mut self) {
         let order = core::mem::take(&mut self.order);
         // Kept in start order and consumed from the back, so the last unit
@@ -506,11 +618,13 @@ impl Manager {
         }
     }
 
+    #[cold]
     fn spawn_exec_stop(&mut self) -> Option<Vec<String>> {
         let idx = self.shutdown.as_mut()?.exec_stops.pop()?;
         self.units[idx as usize].cfg.exec_stop.clone()
     }
 
+    #[cold]
     fn spawn_hook(&mut self) -> Option<Vec<String>> {
         let path = self.shutdown.as_mut()?.hooks.pop()?;
         let name = String::from_utf8(path).ok()?;
@@ -519,6 +633,7 @@ impl Manager {
 
     /// Starts a shutdown helper (its output goes to the console) and returns
     /// its pid, or `None` if it could not be started.
+    #[cold]
     fn spawn_waiter(&mut self, argv: Option<Vec<String>>) -> Option<i32> {
         let argv = argv?;
         let setup = ExecSetup::new(&argv, &self.cfg.env).ok()?;
@@ -551,41 +666,95 @@ pub(crate) fn parse_pid_bytes(b: &[u8]) -> Option<i32> {
 /// Signals every process that is not a service (and not in a service's
 /// process group, which is stopped with the service).
 /// With `spare_orphans`, children of PID 1 itself are left alone.
-fn signal_strays_inner(pids: &crate::unit::PidMap, sig: i32, spare_orphans: bool) {
-    let _ = sys::read_dir_each(b"/proc", |name, _| {
+/// Returns `true` if any user process other than PID 1 was observed (or `/proc`
+/// could not be opened, so the caller waits safely).
+#[cold]
+fn signal_strays_inner(pids: &crate::unit::PidMap, sig: i32, spare_orphans: bool) -> bool {
+    let Ok(proc_fd) = sys::open(b"/proc", sys::o::RDONLY | sys::o::DIRECTORY, 0) else {
+        return true;
+    };
+    let mut any_user = false;
+    let mut stat_buf = [0u8; 512];
+    let ok = sys::read_dir_each_fd(proc_fd, |name, _| {
         let Some(pid) = parse_pid_bytes(name) else { return true };
-        if pid <= 1 || pids.get(pid).is_some() {
+        if pid <= 1 {
             return true;
         }
-        if spare_orphans && parent_of(pid) == 1 {
+        if pids.get(pid).is_some() {
+            any_user = true;
             return true;
         }
-        if let Ok(pgid) = sys::getpgid(pid) {
-            if pgid != pid && pids.get(pgid).is_some() {
-                return true;
+        match read_stat_at(proc_fd, name, &mut stat_buf) {
+            Ok(n) => {
+                if let Some(st) = parse_stat_summary(&stat_buf[..n]) {
+                    if st.kthread {
+                        return true;
+                    }
+                    any_user = true;
+                    if spare_orphans && st.ppid == 1 {
+                        return true;
+                    }
+                    if st.pgrp != pid && pids.get(st.pgrp).is_some() {
+                        return true;
+                    }
+                } else {
+                    any_user = true;
+                    if let Ok(pgid) = sys::getpgid(pid) {
+                        if pgid != pid && pids.get(pgid).is_some() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Err(sys::Errno::NOENT) => return true,
+            Err(_) => {
+                any_user = true;
+                if spare_orphans && parent_of(pid) == 1 {
+                    return true;
+                }
+                if let Ok(pgid) = sys::getpgid(pid) {
+                    if pgid != pid && pids.get(pgid).is_some() {
+                        return true;
+                    }
+                }
             }
         }
         let _ = sys::kill(pid, sig);
         true
     });
+    sys::close_quiet(proc_fd);
+    any_user || ok.is_err()
 }
 
 impl Manager {
-    fn signal_strays(&mut self, sig: i32, spare_orphans: bool) {
-        signal_strays_inner(&self.pids, sig, spare_orphans);
+    #[cold]
+    fn signal_strays(&mut self, sig: i32, spare_orphans: bool) -> bool {
+        signal_strays_inner(&self.pids, sig, spare_orphans)
     }
 
     /// Whether any user process other than PID 1 is still alive.
+    #[cold]
     fn processes_remain(&self) -> bool {
+        let Ok(proc_fd) = sys::open(b"/proc", sys::o::RDONLY | sys::o::DIRECTORY, 0) else {
+            return true;
+        };
         let mut found = false;
-        let ok = sys::read_dir_each(b"/proc", |name, _| {
+        let mut stat_buf = [0u8; 512];
+        let ok = sys::read_dir_each_fd(proc_fd, |name, _| {
             let Some(pid) = parse_pid_bytes(name) else { return true };
-            if pid <= 1 || is_kernel_thread(pid) {
+            if pid <= 1 {
                 return true;
             }
-            found = true;
-            false
+            match read_stat_at(proc_fd, name, &mut stat_buf) {
+                Ok(n) if parse_stat_summary(&stat_buf[..n]).is_some_and(|st| st.kthread) => true,
+                Err(sys::Errno::NOENT) => true,
+                _ => {
+                    found = true;
+                    false
+                }
+            }
         });
+        sys::close_quiet(proc_fd);
         if ok.is_err() {
             return true;
         }
@@ -595,6 +764,7 @@ impl Manager {
     /// Closes everything PID 1 has open for writing on a disk filesystem:
     /// every unit's log file and output pipe, and graninit.log. Nothing is
     /// reopened afterwards (see `open_selflog`).
+    #[cold]
     pub(crate) fn release_writers(&mut self) {
         for idx in 0..self.units.len() as u32 {
             // A last line without its newline is written before the file goes.
@@ -645,7 +815,7 @@ impl Manager {
                 note(out.as_bytes());
             }
         }
-        match reboot_or_park(action, kexec_loaded(), in_root_pid_ns(), sys::reboot, &mut note) {
+        match reboot_or_park(action, action == sys::RB_KEXEC && kexec_loaded(), in_root_pid_ns(), sys::reboot, &mut note) {
             // Only a PID namespace's init gets here: exiting it ends the
             // namespace, which is the only way out once reboot(2) is refused.
             AfterReboot::Exit => sys::exit_group(0),
@@ -694,6 +864,7 @@ pub(crate) fn reboot_cmd_name(cmd: usize) -> &'static str {
 /// failure: it is reported through `note` and the next command is tried.
 /// Never exits by itself; the caller acts on the result, which is
 /// [`AfterReboot::Park`] whenever `global_init` is set.
+#[cold]
 pub(crate) fn reboot_or_park(
     requested: usize,
     kexec_ready: bool,
@@ -756,6 +927,7 @@ pub fn in_root_pid_ns() -> bool {
 
 /// A line for the console and `/dev/kmsg` (the only places left to report to
 /// once the root filesystem is read-only).
+#[cold]
 fn final_note(console: sys::RawFd, msg: &[u8]) {
     let mut buf = [0u8; 256];
     let mut out = crate::fmt::Out::new(&mut buf);
@@ -771,6 +943,7 @@ fn final_note(console: sys::RawFd, msg: &[u8]) {
 
 /// Where PID 1 ends up when the machine cannot be rebooted or powered off:
 /// alive, reaping whatever is left, until the power is cut.
+#[cold]
 fn park() -> ! {
     loop {
         while let Ok((pid, _)) = sys::wait_any_nohang() {
@@ -899,6 +1072,22 @@ mod tests {
         std::fs::write(&path, &body).unwrap();
         let file = read_proc_file(path.to_str().unwrap().as_bytes());
         assert_eq!(proc_text(&file), body.as_bytes());
+        // Exact boundary and just-above-boundary sizes across the stack/mmap transition.
+        for size in [
+            0,
+            17,
+            PROC_STACK_CAP - 1,
+            PROC_STACK_CAP,
+            PROC_STACK_CAP + 1,
+            64 << 10,
+            (64 << 10) + 1,
+        ] {
+            let p = scratch(&format!("proc-{size}"));
+            let data = vec![b'a'; size];
+            std::fs::write(&p, &data).unwrap();
+            let got = read_proc_file(p.to_str().unwrap().as_bytes());
+            assert_eq!(proc_text(&got), data.as_slice(), "size {size}");
+        }
         assert!(read_proc_file(b"/nonexistent/graninit").is_none());
         // The real thing (short, but read through the same loop).
         let mounts = read_proc_file(b"/proc/self/mounts");
@@ -1007,6 +1196,11 @@ mod tests {
         assert_eq!(parse_stat_field(stat, 0), None, "state is not a number");
         assert_eq!(parse_stat_field(b"7 (x) S", 1), None);
         assert_eq!(parse_stat_field(b"garbage", 1), None);
+        let sum = parse_stat_summary(stat).unwrap();
+        assert_eq!((sum.ppid, sum.pgrp, sum.kthread), (1, 1353, false));
+        let kthread_stat = b"12 (kworker/0:1H) I 2 0 0 0 -1 69238880 0 0 0 0\n";
+        let ksum = parse_stat_summary(kthread_stat).unwrap();
+        assert_eq!((ksum.ppid, ksum.pgrp, ksum.kthread), (2, 0, true));
         // This test process has a real parent.
         assert_eq!(parent_of(std::process::id() as i32), unsafe { libc_getppid() });
     }
