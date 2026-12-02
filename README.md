@@ -2,11 +2,11 @@
 
 An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for minimal systems: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units. It has booted minimal Alpine, Debian and Arch images built from their stock packages in QEMU (see the [Tested matrix](#tested-matrix)), but it is **not yet a drop-in replacement for systemd, OpenRC, runit, s6 or dinit on a desktop**: there is no logind and no journal.
 
-- **530 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~365 KiB of it (297 KiB of code, 68 KiB of read-only data); the ~163 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
-- **344–420 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
-- **1.77 ms** boot to 10 running services; **2.80–3.53 ms** boot to 50 running services (32-way zero-COW multi-core `CLONE_VM` parallel spawning)
+- **532 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~345 KiB of it (280 KiB of code, 66 KiB of read-only data); the ~183 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
+- **428–516 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
+- **1.35 ms** boot to 10 running services; **5.30–6.04 ms** boot to 50 running services (64-way zero-COW multi-core `CLONE_VM` parallel spawning)
 - **0.000 ms/s** idle CPU and **0 runtime heap allocations** in steady-state supervision
-- **12–14 ms** full orderly shutdown
+- **23 ms** full orderly shutdown (50 services)
 
 ---
 
@@ -16,8 +16,8 @@ Measured from `CLOCK_BOOTTIME` immediately before `execv("/sbin/init")` to all 5
 
 | Init System | Boot (50 svcs) | PID 1 RSS | Tree PSS | Procs | Idle CPU | Respawn | Teardown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **graninit (`output=null`)** | **2.80 ms** | **432 KiB** | **1,777 KiB** | **51** | **0.000 ms/s** | **0.66 ms** | **13.9 ms** |
-| **graninit (default, logging ON)** | **3.53 ms** | **420 KiB** | **1,761 KiB** | **51** | **0.000 ms/s** | **0.85 ms** | **14.1 ms** |
+| **graninit (default, logging ON)** | **5.30 ms** | **516 KiB** | **2,177 KiB** | **51** | **0.000 ms/s** | **0.88 ms** | **23.0 ms** |
+| **graninit (`output=null`)** | **6.04 ms** | **516 KiB** | **2,201 KiB** | **51** | **0.000 ms/s** | **1.01 ms** | **23.1 ms** |
 | busybox | 9.68 ms | 976 KiB | 2,506 KiB | 51 | 0.000 ms/s | 1001.39 ms | 2019.7 ms |
 | dinit | 10.92 ms | 4,252 KiB | 5,802 KiB | 51 | 0.000 ms/s | 0.95 ms | 1078.0 ms |
 | s6 (`s6-linux-init`) | 79.60 ms | 1,752 KiB | 9,293 KiB | 107 | 0.000 ms/s | 1004.55 ms | 3079.0 ms |
