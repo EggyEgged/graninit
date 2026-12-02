@@ -916,24 +916,34 @@ pub fn read_fd_all(fd: RawFd, limit: usize) -> Res<Vec<u8>> {
     }
 }
 
+/// Reads at most `buf.len()` bytes from an already-open descriptor into `buf`
+/// without allocating. Returns the number of bytes read.
+pub fn read_into_fd(fd: RawFd, buf: &mut [u8]) -> Res<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match read(fd, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+/// Reads at most `buf.len()` bytes of a file relative to `dirfd` into `buf`
+/// without allocating. Returns the number of bytes read.
+pub fn read_into_at(dirfd: RawFd, path: &[u8], buf: &mut [u8]) -> Res<usize> {
+    let fd = openat(dirfd, path, o::RDONLY, 0)?;
+    let res = read_into_fd(fd, buf);
+    close_quiet(fd);
+    res
+}
+
 /// Reads at most `buf.len()` bytes of a small file (a `/proc` or `/sys`
 /// attribute) into `buf` without allocating. Returns the number of bytes read.
 pub fn read_into(path: &[u8], buf: &mut [u8]) -> Res<usize> {
-    let fd = open(path, o::RDONLY, 0)?;
-    let mut total = 0;
-    let res = loop {
-        if total == buf.len() {
-            break Ok(total);
-        }
-        match read(fd, &mut buf[total..]) {
-            Ok(0) => break Ok(total),
-            Ok(n) => total += n,
-            Err(Errno::INTR) => {}
-            Err(e) => break Err(e),
-        }
-    };
-    close_quiet(fd);
-    res
+    read_into_at(AT_FDCWD, path, buf)
 }
 
 /// Writes `data` to an existing kernel attribute file (never creates or
