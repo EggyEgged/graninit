@@ -38,22 +38,30 @@ pub struct Layers {
     masked: Vec<String>,
 }
 
+/// Single monomorphization of `sys::read_dir_each` across loader functions to keep `.text` small.
+fn dir_each(dir: &[u8], f: &mut dyn FnMut(&[u8], u8) -> bool) -> sys::Res<()> {
+    sys::read_dir_each(dir, f)
+}
+
 /// Looks for `*.d` directories (and `*.mask` entries) in `dir`, once per
 /// directory: a boot without drop-ins costs no further system call per unit.
 fn scan_layer(dir: &str, layers: &mut Layers, masks: bool) {
-    let Ok(entries) = sys::read_dir(dir.as_bytes()) else { return };
+    let trimmed = dir.trim_end_matches('/');
     let mut found: Vec<(String, String)> = Vec::new();
-    for ent in entries {
-        if let Some(unit) = ent.name.strip_suffix(".d") {
-            if matches!(ent.dtype, sys::DT_DIR | sys::DT_LNK | sys::DT_UNKNOWN) {
-                found.push((unit.to_string(), format!("{}/{}", dir.trim_end_matches('/'), ent.name)));
+    let _ = dir_each(dir.as_bytes(), &mut |name_bytes, dtype| {
+        if let Some(unit) = name_bytes.strip_suffix(b".d") {
+            if matches!(dtype, sys::DT_DIR | sys::DT_LNK | sys::DT_UNKNOWN) {
+                let u = String::from_utf8_lossy(unit).into_owned();
+                let path = format!("{trimmed}/{u}.d");
+                found.push((u, path));
             }
         } else if masks {
-            if let Some(unit) = ent.name.strip_suffix(".mask") {
-                layers.masked.push(unit.to_string());
+            if let Some(unit) = name_bytes.strip_suffix(b".mask") {
+                layers.masked.push(String::from_utf8_lossy(unit).into_owned());
             }
         }
-    }
+        true
+    });
     found.sort();
     layers.dropins.extend(found);
 }
@@ -77,8 +85,17 @@ pub fn scan_layers(dirs: &[String], opts: &LoadOpts) -> Layers {
 pub fn dropin_paths(name: &str, layers: &Layers) -> Vec<String> {
     let mut out = Vec::new();
     for (_, dir) in layers.dropins.iter().filter(|(u, _)| u == name) {
-        let Ok(entries) = sys::read_dir(dir.as_bytes()) else { continue };
-        let mut files: Vec<String> = entries.into_iter().map(|e| e.name).filter(|n| n.ends_with(".conf") && !n.starts_with('.')).collect();
+        let mut files: Vec<String> = Vec::new();
+        if dir_each(dir.as_bytes(), &mut |name_bytes, _| {
+            if !name_bytes.starts_with(b".") && name_bytes.ends_with(b".conf") {
+                files.push(String::from_utf8_lossy(name_bytes).into_owned());
+            }
+            true
+        })
+        .is_err()
+        {
+            continue;
+        }
         files.sort();
         for f in files {
             out.push(format!("{dir}/{f}"));
@@ -148,38 +165,62 @@ fn apply_dropins(name: &str, table: &mut config::Table, layers: &Layers, errors:
 }
 
 /// Reads `*.gran` files from `dirs` (sorted by name) and returns their tables.
-pub fn read_unit_files(dirs: &[String], errors: &mut Vec<String>) -> Vec<(String, config::Table)> {
+/// When `layers` is `Some`, also records `*.d` drop-in directories in the same
+/// `getdents64` pass so each unit directory is opened only once.
+fn read_unit_files_and_layers(dirs: &[String], mut layers: Option<&mut Layers>, errors: &mut Vec<String>) -> Vec<(String, config::Table)> {
     let mut files = Vec::new();
     for dir in dirs {
-        let entries = match sys::read_dir(dir.as_bytes()) {
-            Ok(e) => e,
+        let trimmed = dir.trim_end_matches('/');
+        let mut found_dropins: Vec<(String, String)> = Vec::new();
+        let res = dir_each(dir.as_bytes(), &mut |name_bytes, dtype| {
+            if name_bytes.ends_with(b".gran") {
+                files.push(format!("{trimmed}/{}", String::from_utf8_lossy(name_bytes)));
+            } else if layers.is_some() {
+                if let Some(unit) = name_bytes.strip_suffix(b".d") {
+                    if matches!(dtype, sys::DT_DIR | sys::DT_LNK | sys::DT_UNKNOWN) {
+                        let u = String::from_utf8_lossy(unit).into_owned();
+                        let path = format!("{trimmed}/{u}.d");
+                        found_dropins.push((u, path));
+                    }
+                }
+            }
+            true
+        });
+        match res {
+            Ok(()) => {
+                if let Some(l) = layers.as_deref_mut() {
+                    if !found_dropins.is_empty() {
+                        found_dropins.sort();
+                        l.dropins.extend(found_dropins);
+                    }
+                }
+            }
             Err(sys::Errno::NOENT) => continue,
             Err(e) => {
                 errors.push(format!("cannot read {dir}: {e}"));
                 continue;
             }
-        };
-        for ent in entries {
-            if !ent.name.ends_with(".gran") {
-                continue;
-            }
-            files.push(format!("{}/{}", dir.trim_end_matches('/'), ent.name));
         }
     }
     files.sort();
     files.dedup();
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(files.len());
     for path in files {
         match sys::read_file(path.as_bytes(), 4 << 20) {
             Err(e) => errors.push(format!("{path}: cannot read: {e}")),
             Ok(bytes) => match config::parse(&bytes) {
                 Err(e) => errors.push(format!("{path}:{e}")),
-                Ok(table) => out.push((path.clone(), table)),
+                Ok(table) => out.push((path, table)),
             },
         }
     }
     out
+}
+
+/// Reads `*.gran` files from `dirs` (sorted by name) and returns their tables.
+pub fn read_unit_files(dirs: &[String], errors: &mut Vec<String>) -> Vec<(String, config::Table)> {
+    read_unit_files_and_layers(dirs, None, errors)
 }
 
 /// Small open-addressed hash table mapping unit names to their index in a
@@ -268,23 +309,26 @@ pub fn build_units_with(files: Vec<(String, config::Table)>, layers: &Layers, er
                 errors.push(format!("{file}: top-level keys are not allowed in unit files"));
                 continue;
             };
-            let built = if layers.masked.iter().any(|m| *m == name) {
+            let built = if !layers.masked.is_empty() && layers.masked.iter().any(|m| *m == name) {
                 // Kept, so that what needs it fails with a reason; never started.
-                let mut u = UnitCfg::new(&name, &file);
+                let mut u = UnitCfg::new_owned(name, file.clone());
                 u.masked = true;
                 u.boot = false;
                 Ok(u)
             } else {
-                apply_dropins(&name, &mut table, layers, errors);
-                UnitCfg::from_table(&name, table, &file)
+                if !layers.dropins.is_empty() {
+                    apply_dropins(&name, &mut table, layers, errors);
+                }
+                UnitCfg::from_table_owned(name, table, &file)
             };
             match built {
                 Ok(unit) => {
                     let idx = units.len();
                     units.push(unit);
                     if !seen.insert_unique(idx, |i| units[i].name.as_str()) {
-                        let dup = units.pop().unwrap();
-                        errors.push(format!("{file}: unit '{}' is defined more than once", dup.name));
+                        if let Some(dup) = units.pop() {
+                            errors.push(format!("{file}: unit '{}' is defined more than once", dup.name));
+                        }
                     }
                 }
                 Err(e) => errors.push(e),
@@ -325,6 +369,17 @@ pub fn link_before(units: &mut [UnitCfg]) {
 /// `errors`; their units are returned in `cyclic` so they are never started.
 pub fn order(units: &[UnitCfg], errors: &mut Vec<String>) -> (Vec<u32>, Vec<u32>) {
     let n = units.len();
+    let any_edges = units.iter().any(|u| {
+        !u.needs.is_empty()
+            || !u.binds_to().is_empty()
+            || !u.after.is_empty()
+            || !u.unknown_before.is_empty()
+            || (u.kind == Kind::Target && !u.wants().is_empty())
+            || !u.wanted_by().is_empty()
+    });
+    if !any_edges {
+        return ((0..n as u32).collect(), Vec::new());
+    }
     let name_idx = NameIndex::build(n, |i| units[i].name.as_str());
     let mut deps: Vec<Vec<u32>> = Vec::with_capacity(n);
     let mut is_broken = alloc::vec![false; n];
@@ -424,8 +479,14 @@ pub fn load(dirs: &[String], errors: &mut Vec<String>) -> Loaded {
 
 /// [`load`] with drop-ins, masks and command-line masks.
 pub fn load_with(dirs: &[String], opts: &LoadOpts, errors: &mut Vec<String>) -> Loaded {
-    let files = read_unit_files(dirs, errors);
-    let layers = scan_layers(dirs, opts);
+    let mut layers = Layers::default();
+    let files = read_unit_files_and_layers(dirs, Some(&mut layers), errors);
+    if let Some(o) = opts.overrides {
+        scan_layer(o, &mut layers, true);
+    }
+    for m in opts.masks {
+        layers.masked.push(m.clone());
+    }
     let mut units = build_units_with(files, &layers, errors);
     link_before(&mut units);
     let (mut order, cyclic) = order(&units, errors);
