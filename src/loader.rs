@@ -311,7 +311,7 @@ pub fn build_units_with(files: Vec<(String, config::Table)>, layers: &Layers, er
             };
             let built = if !layers.masked.is_empty() && layers.masked.iter().any(|m| *m == name) {
                 // Kept, so that what needs it fails with a reason; never started.
-                let mut u = UnitCfg::new_owned(name, file.clone());
+                let mut u = UnitCfg::new(&name, &file);
                 u.masked = true;
                 u.boot = false;
                 Ok(u)
@@ -319,7 +319,7 @@ pub fn build_units_with(files: Vec<(String, config::Table)>, layers: &Layers, er
                 if !layers.dropins.is_empty() {
                     apply_dropins(&name, &mut table, layers, errors);
                 }
-                UnitCfg::from_table_owned(name, table, &file)
+                UnitCfg::from_table(&name, table, &file)
             };
             match built {
                 Ok(unit) => {
