@@ -11,6 +11,10 @@ use crate::sys::{self, Errno, RawFd};
 
 /// Maximum accepted D-Bus message size (4 MiB).
 pub const MAX_MSG_LEN: usize = 4 * 1024 * 1024;
+/// Hard D-Bus wire frame skip cap (128 MiB D-Bus specification limit).
+const MAX_SKIP_FRAME: usize = 128 * 1024 * 1024;
+/// Maximum queued inbound `SCM_RIGHTS` file descriptors per `BusConn`.
+const MAX_RX_FDS: usize = 64;
 const MAX_NESTING: usize = 32;
 
 /// `org.freedesktop.DBus.RequestName` flags and reply codes.
@@ -101,6 +105,8 @@ pub enum WireErr {
     InvalidSignature,
     InvalidAlignment,
     LengthOverflow,
+    TooManyFds,
+    OversizedDropped,
     TooDeep,
     Truncated,
     MissingNul,
@@ -123,6 +129,8 @@ impl fmt::Display for WireErr {
             WireErr::InvalidSignature => f.write_str("invalid signature"),
             WireErr::InvalidAlignment => f.write_str("invalid alignment"),
             WireErr::LengthOverflow => f.write_str("length exceeds maximum"),
+            WireErr::TooManyFds => f.write_str("too many attached file descriptors"),
+            WireErr::OversizedDropped => f.write_str("oversized message skipped"),
             WireErr::TooDeep => f.write_str("signature nesting too deep"),
             WireErr::Truncated => f.write_str("truncated payload"),
             WireErr::MissingNul => f.write_str("missing nul terminator"),
@@ -1004,6 +1012,28 @@ pub fn parse_unix_bus_address(addr: &str) -> Option<(&str, bool)> {
     None
 }
 
+/// Extracts total wire length from a valid 16-byte D-Bus header even if > `MAX_MSG_LEN`.
+#[cold]
+fn inspect_frame_total_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 16 {
+        return None;
+    }
+    let endian = Endian::from_byte(buf[0])?;
+    let _msg_type = MsgType::from_byte(buf[1])?;
+    if buf[3] != 1 {
+        return None;
+    }
+    let body_len = decode_u32_raw(endian, &buf[4..8]) as usize;
+    let serial = decode_u32_raw(endian, &buf[8..12]);
+    if serial == 0 {
+        return None;
+    }
+    let fields_len = decode_u32_raw(endian, &buf[12..16]) as usize;
+    let fields_end = 16usize.checked_add(fields_len)?;
+    let header_end = fields_end.checked_add(7)? & !7;
+    header_end.checked_add(body_len)
+}
+
 /// Authenticated `AF_UNIX` D-Bus connection with buffered reads and `SCM_RIGHTS` FD queue.
 pub struct BusConn {
     fd: RawFd,
@@ -1012,6 +1042,7 @@ pub struct BusConn {
     pub unique_name: String,
     rx_buf: Vec<u8>,
     rx_fds: Vec<RawFd>,
+    skip_bytes: usize,
 }
 
 impl Drop for BusConn {
@@ -1021,13 +1052,28 @@ impl Drop for BusConn {
             sys::close_quiet(self.fd);
             self.fd = -1;
         }
-        for fd in self.rx_fds.drain(..) {
-            sys::close_quiet(fd);
-        }
+        self.close_all_rx_fds();
     }
 }
 
 impl BusConn {
+    #[cold]
+    fn close_all_rx_fds(&mut self) {
+        for fd in self.rx_fds.drain(..) {
+            if fd >= 0 {
+                sys::close_quiet(fd);
+            }
+        }
+    }
+
+    #[cold]
+    fn close_fd_slice(fds: &[RawFd]) {
+        for &fd in fds {
+            if fd >= 0 {
+                sys::close_quiet(fd);
+            }
+        }
+    }
     /// Connects to a filesystem or abstract Unix socket and runs `SASL EXTERNAL` + `Hello`.
     #[cold]
     pub fn connect_and_hello(addr: &str) -> Result<Self, WireErr> {
@@ -1061,6 +1107,7 @@ impl BusConn {
             unique_name: String::new(),
             rx_buf: Vec::with_capacity(4096),
             rx_fds: Vec::new(),
+            skip_bytes: 0,
         })
     }
 
@@ -1074,6 +1121,7 @@ impl BusConn {
             unique_name: String::new(),
             rx_buf: Vec::with_capacity(4096),
             rx_fds: Vec::new(),
+            skip_bytes: 0,
         }
     }
 
@@ -1085,11 +1133,22 @@ impl BusConn {
     #[cold]
     fn write_all(&self, data: &[u8]) -> Result<(), WireErr> {
         let mut off = 0usize;
+        let mut spins = 0u32;
         while off < data.len() {
             match sys::send(self.fd, &data[off..]) {
                 Ok(0) => return Err(WireErr::Sys(Errno::PIPE)),
-                Ok(n) => off += n,
+                Ok(n) => {
+                    off += n;
+                    spins = 0;
+                }
                 Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN) => {
+                    if spins >= 2000 {
+                        return Err(WireErr::Sys(Errno::AGAIN));
+                    }
+                    spins += 1;
+                    sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000);
+                }
                 Err(e) => return Err(WireErr::Sys(e)),
             }
         }
@@ -1102,8 +1161,29 @@ impl BusConn {
         let mut fds = [-1i32; 32];
         loop {
             match sys::recvmsg_fds(self.fd, &mut buf, &mut fds) {
-                Ok((0, 0)) => return Err(WireErr::Truncated),
+                Ok((0, nfds)) => {
+                    Self::close_fd_slice(&fds[..nfds]);
+                    self.close_all_rx_fds();
+                    return Err(WireErr::Truncated);
+                }
                 Ok((n, nfds)) => {
+                    if self.skip_bytes > 0 {
+                        Self::close_fd_slice(&fds[..nfds]);
+                        self.close_all_rx_fds();
+                        let skip = n.min(self.skip_bytes);
+                        self.skip_bytes -= skip;
+                        if skip < n {
+                            self.rx_buf.extend_from_slice(&buf[skip..n]);
+                        }
+                        return Ok(n);
+                    }
+                    let valid_fds = fds[..nfds].iter().filter(|&&fd| fd >= 0).count();
+                    if self.rx_fds.len() + valid_fds > MAX_RX_FDS {
+                        Self::close_fd_slice(&fds[..nfds]);
+                        self.close_all_rx_fds();
+                        self.rx_buf.clear();
+                        return Err(WireErr::TooManyFds);
+                    }
                     self.rx_buf.extend_from_slice(&buf[..n]);
                     for &fd in &fds[..nfds] {
                         if fd >= 0 {
@@ -1120,6 +1200,7 @@ impl BusConn {
 
     #[cold]
     fn read_crlf_line(&mut self) -> Result<String, WireErr> {
+        let mut spins = 0u32;
         loop {
             if let Some(pos) = self.rx_buf.windows(2).position(|w| w == b"\r\n") {
                 let line =
@@ -1131,7 +1212,14 @@ impl BusConn {
             if self.rx_buf.len() > 8192 {
                 return Err(WireErr::AuthFailed);
             }
-            let _ = self.read_more()?;
+            match self.read_more() {
+                Ok(_) => spins = 0,
+                Err(WireErr::Sys(Errno::AGAIN)) if spins < 2000 => {
+                    spins += 1;
+                    sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000);
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -1175,10 +1263,15 @@ impl BusConn {
         if fds.is_empty() {
             self.write_all(&wire)?;
         } else {
+            let mut spins = 0u32;
             let sent = loop {
                 match sys::sendmsg_fds(self.fd, &wire, fds) {
                     Ok(n) => break n,
                     Err(Errno::INTR) => continue,
+                    Err(Errno::AGAIN) if spins < 2000 => {
+                        spins += 1;
+                        sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000);
+                    }
                     Err(e) => return Err(WireErr::Sys(e)),
                 }
             };
@@ -1198,36 +1291,74 @@ impl BusConn {
         !self.rx_buf.is_empty()
     }
 
-    /// Parses the next message already buffered in `rx_buf` without performing socket I/O.
     #[cold]
-    pub fn try_pop_buffered(&mut self) -> Result<Option<(Message, Vec<RawFd>)>, WireErr> {
+    fn pop_one_buffered(&mut self) -> Result<Option<(Message, Vec<RawFd>)>, WireErr> {
+        if self.skip_bytes > 0 {
+            self.close_all_rx_fds();
+            let drop = self.rx_buf.len().min(self.skip_bytes);
+            if drop > 0 {
+                self.rx_buf.drain(..drop);
+                self.skip_bytes -= drop;
+            }
+            if self.skip_bytes > 0 {
+                return Ok(None);
+            }
+        }
         match parse_message(&self.rx_buf) {
             Ok((msg, consumed)) => {
+                let need_fds = msg.unix_fds as usize;
                 self.rx_buf.drain(..consumed);
-                let need_fds = (msg.unix_fds as usize).min(self.rx_fds.len());
+                if (need_fds > 0 && !self.unix_fds_enabled) || need_fds > MAX_RX_FDS {
+                    self.close_all_rx_fds();
+                    return Err(WireErr::TooManyFds);
+                }
+                if self.rx_fds.len() < need_fds {
+                    self.close_all_rx_fds();
+                    return Err(WireErr::InvalidHeader);
+                }
                 let fds: Vec<RawFd> = self.rx_fds.drain(..need_fds).collect();
+                if self.rx_buf.is_empty() && !self.rx_fds.is_empty() {
+                    self.close_all_rx_fds();
+                }
                 Ok(Some((msg, fds)))
             }
             Err(WireErr::Incomplete) => Ok(None),
-            Err(e) => Err(e),
+            Err(WireErr::LengthOverflow) => {
+                self.close_all_rx_fds();
+                if let Some(total_len) = inspect_frame_total_len(&self.rx_buf) {
+                    if total_len <= MAX_SKIP_FRAME {
+                        let have = self.rx_buf.len().min(total_len);
+                        self.rx_buf.drain(..have);
+                        self.skip_bytes = total_len - have;
+                        return Err(WireErr::OversizedDropped);
+                    }
+                }
+                self.rx_buf.clear();
+                Err(WireErr::LengthOverflow)
+            }
+            Err(e) => {
+                self.close_all_rx_fds();
+                self.rx_buf.clear();
+                Err(e)
+            }
         }
+    }
+
+    /// Parses the next message already buffered in `rx_buf` without performing socket I/O.
+    #[cold]
+    pub fn try_pop_buffered(&mut self) -> Result<Option<(Message, Vec<RawFd>)>, WireErr> {
+        self.pop_one_buffered()
     }
 
     /// Blocks until one complete D-Bus message (and its attached FDs) arrives.
     #[cold]
     pub fn recv_msg(&mut self) -> Result<(Message, Vec<RawFd>), WireErr> {
         loop {
-            match parse_message(&self.rx_buf) {
-                Ok((msg, consumed)) => {
-                    self.rx_buf.drain(..consumed);
-                    let need_fds = (msg.unix_fds as usize).min(self.rx_fds.len());
-                    let fds: Vec<RawFd> = self.rx_fds.drain(..need_fds).collect();
-                    return Ok((msg, fds));
-                }
-                Err(WireErr::Incomplete) => {
+            match self.pop_one_buffered()? {
+                Some(item) => return Ok(item),
+                None => {
                     let _ = self.read_more()?;
                 }
-                Err(e) => return Err(e),
             }
         }
     }
@@ -1241,8 +1372,21 @@ impl BusConn {
         mut on_other: impl FnMut(&mut Self, Message, Vec<RawFd>),
     ) -> Result<(Message, Vec<RawFd>), WireErr> {
         let serial = self.send_msg(msg, fds)?;
+        let mut spins = 0u32;
         loop {
-            let (reply, rfds) = self.recv_msg()?;
+            let (reply, rfds) = match self.recv_msg() {
+                Ok(pair) => {
+                    spins = 0;
+                    pair
+                }
+                Err(WireErr::OversizedDropped) => continue,
+                Err(WireErr::Sys(Errno::AGAIN)) if spins < 2000 => {
+                    spins += 1;
+                    sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let is_reply = matches!(reply.msg_type, MsgType::MethodReturn | MsgType::Error)
                 && reply.reply_serial == Some(serial);
             if is_reply {
@@ -1543,5 +1687,136 @@ mod tests {
         assert_eq!(reply.decoder().read_str().unwrap(), "ok");
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn fd_mismatch_surplus_and_cap_enforced() {
+        // 1. Header declares unix_fds=2 but peer only attaches 1 FD -> InvalidHeader and FD closed.
+        let [c_fd, s_fd] = sys::socketpair(sys::SOCK_STREAM).unwrap();
+        let mut client = BusConn::from_fd(c_fd);
+        let [p_r, p_w] = sys::pipe_for_output().unwrap();
+        let mut m = Message::method_call("a.b", "/a", "a.b", "Ping");
+        m.serial = 1;
+        m.unix_fds = 2;
+        let wire = marshal(&m).unwrap();
+        sys::sendmsg_fds(s_fd, &wire, &[p_r]).unwrap();
+        sys::close_quiet(p_r);
+        assert_eq!(client.recv_msg().unwrap_err(), WireErr::InvalidHeader);
+        assert!(client.rx_fds.is_empty());
+        sys::close_quiet(p_w);
+        sys::close_quiet(s_fd);
+
+        // 2. Clean-boundary surplus FD attached to 0-FD message is closed cleanly.
+        let [c2, s2] = sys::socketpair(sys::SOCK_STREAM).unwrap();
+        let mut client2 = BusConn::from_fd(c2);
+        let [p2_r, p2_w] = sys::pipe_for_output().unwrap();
+        let mut m2 = Message::method_call("a.b", "/a", "a.b", "Ping");
+        m2.serial = 2;
+        m2.unix_fds = 0;
+        let wire2 = marshal(&m2).unwrap();
+        sys::sendmsg_fds(s2, &wire2, &[p2_r]).unwrap();
+        sys::close_quiet(p2_r);
+        let (got, rfds) = client2.recv_msg().unwrap();
+        assert_eq!(got.member.as_deref(), Some("Ping"));
+        assert!(rfds.is_empty());
+        assert!(client2.rx_fds.is_empty());
+        sys::close_quiet(p2_w);
+        sys::close_quiet(s2);
+
+        // 3. Receiving > MAX_RX_FDS queued FDs returns TooManyFds and closes all received FDs.
+        let [c3, s3] = sys::socketpair(sys::SOCK_STREAM).unwrap();
+        let mut client3 = BusConn::from_fd(c3);
+        let mut rds = Vec::new();
+        let mut wrs = Vec::new();
+        for _ in 0..5 {
+            let [r, w] = sys::pipe_for_output().unwrap();
+            rds.push(r);
+            wrs.push(w);
+        }
+        // Pull first 16 FDs via read_more so we can verify exact in-process closure with sys::still_open.
+        let mut b0 = [0i32; 16];
+        for slot in &mut b0 {
+            *slot = rds[0];
+        }
+        sys::sendmsg_fds(s3, b"l", &b0).unwrap();
+        assert_eq!(client3.read_more().unwrap(), 1);
+        assert_eq!(client3.rx_fds.len(), 16);
+        let first_stats: Vec<(RawFd, sys::Stat)> = client3
+            .rx_fds
+            .iter()
+            .map(|&fd| (fd, sys::fstat(fd).unwrap()))
+            .collect();
+
+        // Send 4 more batches of 16 FDs -> 16 + 64 = 80 > MAX_RX_FDS (64).
+        for batch in 1..5usize {
+            let mut batch_fds = [0i32; 16];
+            for slot in &mut batch_fds {
+                *slot = rds[batch];
+            }
+            sys::sendmsg_fds(s3, b"l", &batch_fds).unwrap();
+        }
+        for r in rds {
+            sys::close_quiet(r);
+        }
+        assert_eq!(client3.recv_msg().unwrap_err(), WireErr::TooManyFds);
+        assert!(client3.rx_fds.is_empty());
+        for (fd, was) in first_stats {
+            assert!(!sys::still_open(fd, &was), "rx_fd {fd} was not closed");
+        }
+        for w in wrs {
+            sys::close_quiet(w);
+        }
+        sys::close_quiet(s3);
+    }
+
+    #[test]
+    fn oversized_frame_drained_without_stream_desync() {
+        let [c_fd, s_fd] = sys::socketpair(sys::SOCK_STREAM).unwrap();
+        let body_len = MAX_MSG_LEN + 256;
+        let mut ping = Message::method_call("a.b", "/a", "a.b", "AfterBig");
+        ping.serial = 99;
+        let ping_wire = marshal(&ping).unwrap();
+
+        let writer = std::thread::spawn(move || {
+            let mut hdr = [0u8; 16];
+            hdr[0] = b'l';
+            hdr[1] = 1; // MethodCall
+            hdr[3] = 1; // version 1
+            hdr[4..8].copy_from_slice(&(body_len as u32).to_le_bytes());
+            hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+            // fields_len = 0 -> header_end = 16
+            let peer = BusConn::from_fd(s_fd);
+            peer.write_all(&hdr).unwrap();
+            let chunk = alloc::vec![0x41u8; 65536];
+            let mut left = body_len;
+            while left > 0 {
+                let take = left.min(chunk.len());
+                peer.write_all(&chunk[..take]).unwrap();
+                left -= take;
+            }
+            peer.write_all(&ping_wire).unwrap();
+        });
+
+        let mut client = BusConn::from_fd(c_fd);
+        let mut saw_oversized = false;
+        let got = loop {
+            match client.recv_msg() {
+                Ok((m, fds)) => {
+                    assert!(fds.is_empty());
+                    break m;
+                }
+                Err(WireErr::OversizedDropped) => {
+                    saw_oversized = true;
+                }
+                Err(WireErr::Sys(Errno::AGAIN | Errno::INTR)) => {
+                    sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 1_000_000);
+                }
+                Err(e) => panic!("unexpected recv error: {e}"),
+            }
+        };
+        assert!(saw_oversized);
+        assert_eq!(got.member.as_deref(), Some("AfterBig"));
+        assert_eq!(got.serial, 99);
+        writer.join().unwrap();
     }
 }

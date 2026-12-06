@@ -387,12 +387,27 @@ fn ask_inner(request: &str, path: &[u8], expected_uid: Option<u32>) -> Result<St
     sys::send(fd, request.as_bytes())?;
     let mut text = Vec::new();
     let mut buf = crate::heap::MmapBuf::new(PACKET)?;
+    // Cap untrusted user-supervisor control replies to 64 KiB and a 10 s wall-clock deadline.
+    const MAX_UID_CTL_REPLY: usize = 64 * 1024;
+    let deadline_ns = expected_uid.map(|_| crate::time::now_ns().saturating_add(10_000_000_000));
     // An empty packet (or EOF) ends the reply. EAGAIN means the timeout hit.
     let mut timed_out = false;
     loop {
+        if let Some(dl) = deadline_ns {
+            if crate::time::now_ns() >= dl {
+                timed_out = true;
+                break;
+            }
+        }
         match sys::recv(fd, &mut buf) {
             Ok(0) => break,
-            Ok(n) => text.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                if expected_uid.is_some() && text.len().saturating_add(n) > MAX_UID_CTL_REPLY {
+                    sys::close_quiet(fd);
+                    return Err(sys::Errno::NOMEM);
+                }
+                text.extend_from_slice(&buf[..n]);
+            }
             Err(sys::Errno::AGAIN) => {
                 timed_out = true;
                 break;
@@ -401,7 +416,7 @@ fn ask_inner(request: &str, path: &[u8], expected_uid: Option<u32>) -> Result<St
         }
     }
     sys::close_quiet(fd);
-    if text.is_empty() && timed_out {
+    if timed_out && (expected_uid.is_some() || text.is_empty()) {
         return Err(sys::Errno::TIMEDOUT);
     }
     Ok(String::from_utf8_lossy(&text).into_owned())

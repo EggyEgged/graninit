@@ -572,9 +572,7 @@ impl Manager {
         }
         if let Some(mpid) = main_pid {
             if self.units[idx as usize].cfg.ready == Ready::Forking {
-                let in_cg = !self.units[idx as usize].has_cgroup
-                    || crate::cgroups::contains_pid(&self.units[idx as usize].cfg.name, mpid);
-                if in_cg {
+                if self.verify_fork_candidate(idx, mpid) {
                     self.units[idx as usize].main_pid_hint = mpid;
                 } else {
                     say!(
@@ -1192,15 +1190,31 @@ impl Manager {
         self.become_ready(idx);
     }
 
+    /// Verifies that `pid` can safely be adopted by forking unit `idx`.
+    fn verify_fork_candidate(&self, idx: u32, pid: i32) -> bool {
+        if pid <= 1
+            || self.pids.get(pid).is_some()
+            || self.units.iter().any(|u| u.pid == pid || u.hook_pid == pid)
+        {
+            return false;
+        }
+        if self.units[idx as usize].has_cgroup {
+            return crate::cgroups::contains_pid(&self.units[idx as usize].cfg.name, pid);
+        }
+        let Some(ppid) = pid_ppid_noalloc(pid) else {
+            return false;
+        };
+        ppid == sys::getpid() || (ppid > 1 && self.pids.get(ppid) == Some(idx))
+    }
+
     fn try_adopt_fork_pid(&mut self, idx: u32) -> AdoptResult {
         let hint = self.units[idx as usize].main_pid_hint;
         if hint > 1 {
-            let in_cg = !self.units[idx as usize].has_cgroup
-                || crate::cgroups::contains_pid(&self.units[idx as usize].cfg.name, hint);
-            if in_cg && sys::kill(hint, 0).is_ok() {
+            let valid = self.verify_fork_candidate(idx, hint);
+            if valid && sys::kill(hint, 0).is_ok() {
                 return AdoptResult::Adopted(hint);
             }
-            if !in_cg {
+            if !valid {
                 say!(
                     self,
                     error,
@@ -1213,30 +1227,41 @@ impl Manager {
             }
         }
         if let Some(pid_path) = self.units[idx as usize].cfg.pid_file() {
-            if let Ok(fd) = sys::open(pid_path.as_bytes(), sys::o::RDONLY | sys::o::NOFOLLOW, 0) {
-                let mut buf = [0u8; 32];
-                let n = sys::read(fd, &mut buf).unwrap_or(0);
-                sys::close_quiet(fd);
-                if let Some(p) = parse_pid_ascii(&buf[..n]) {
-                    let in_cg = !self.units[idx as usize].has_cgroup
-                        || crate::cgroups::contains_pid(&self.units[idx as usize].cfg.name, p);
-                    if !in_cg {
-                        say!(
-                            self,
-                            error,
-                            "{}: rejected pid_file {} PID {} outside unit cgroup",
-                            self.units[idx as usize].cfg.name,
-                            pid_path,
-                            p
-                        );
-                        return AdoptResult::Rejected;
+            match open_pidfile_nolinks(pid_path.as_bytes()) {
+                Ok(fd) => {
+                    let mut buf = [0u8; 32];
+                    let n = sys::read(fd, &mut buf).unwrap_or(0);
+                    sys::close_quiet(fd);
+                    if let Some(p) = parse_pid_ascii(&buf[..n]) {
+                        if !self.verify_fork_candidate(idx, p) {
+                            say!(
+                                self,
+                                error,
+                                "{}: rejected pid_file {} PID {} outside unit cgroup",
+                                self.units[idx as usize].cfg.name,
+                                pid_path,
+                                p
+                            );
+                            return AdoptResult::Rejected;
+                        }
+                        if sys::kill(p, 0).is_ok() {
+                            return AdoptResult::Adopted(p);
+                        }
                     }
-                    if sys::kill(p, 0).is_ok() {
-                        return AdoptResult::Adopted(p);
-                    }
+                    return AdoptResult::Pending;
                 }
+                Err(sys::Errno::LOOP | sys::Errno::INVAL | sys::Errno::NOTDIR | sys::Errno::XDEV) => {
+                    say!(
+                        self,
+                        error,
+                        "{}: rejected unsafe pid_file {}",
+                        self.units[idx as usize].cfg.name,
+                        pid_path
+                    );
+                    return AdoptResult::Rejected;
+                }
+                Err(_) => return AdoptResult::Pending,
             }
-            return AdoptResult::Pending;
         }
         if self.units[idx as usize].has_cgroup {
             if let Some(p) = crate::cgroups::single_child_pid(&self.units[idx as usize].cfg.name) {
@@ -1247,6 +1272,101 @@ impl Manager {
         }
         AdoptResult::Pending
     }
+}
+
+/// Opens `path` as a regular file without following any symlinks or magiclinks
+/// and without blocking on FIFOs (`O_NONBLOCK` + `fstat().is_regular()`).
+fn open_pidfile_nolinks(path: &[u8]) -> sys::Res<RawFd> {
+    if path.first() != Some(&b'/') {
+        return Err(sys::Errno::INVAL);
+    }
+    let flags = sys::o::RDONLY | sys::o::NOFOLLOW | sys::o::NONBLOCK | sys::o::CLOEXEC;
+    let fd = match sys::openat2(
+        sys::AT_FDCWD,
+        path,
+        flags,
+        sys::RESOLVE_NO_SYMLINKS | sys::RESOLVE_NO_MAGICLINKS,
+    ) {
+        Some(res) => res?,
+        None => {
+            let mut dir = sys::open(b"/", sys::o::PATH | sys::o::DIRECTORY | sys::o::CLOEXEC, 0)?;
+            let mut comps = path
+                .split(|&b| b == b'/')
+                .filter(|c| !c.is_empty() && *c != b".")
+                .peekable();
+            if comps.peek().is_none() {
+                sys::close_quiet(dir);
+                return Err(sys::Errno::INVAL);
+            }
+            let mut opened = None;
+            while let Some(comp) = comps.next() {
+                if comp == b".." {
+                    sys::close_quiet(dir);
+                    return Err(sys::Errno::INVAL);
+                }
+                if comps.peek().is_none() {
+                    let r = sys::openat(dir, comp, flags, 0);
+                    sys::close_quiet(dir);
+                    opened = Some(r?);
+                    break;
+                }
+                match sys::open_dir_nofollow(dir, comp, sys::o::PATH) {
+                    Ok(next) => {
+                        sys::close_quiet(dir);
+                        dir = next;
+                    }
+                    Err(e) => {
+                        sys::close_quiet(dir);
+                        return Err(e);
+                    }
+                }
+            }
+            match opened {
+                Some(fd) => fd,
+                None => return Err(sys::Errno::INVAL),
+            }
+        }
+    };
+    match sys::fstat(fd) {
+        Ok(st) if st.is_regular() => Ok(fd),
+        Ok(_) => {
+            sys::close_quiet(fd);
+            Err(sys::Errno::INVAL)
+        }
+        Err(e) => {
+            sys::close_quiet(fd);
+            Err(e)
+        }
+    }
+}
+
+/// Reads `/proc/<pid>/stat` without heap allocation and extracts PPID.
+fn pid_ppid_noalloc(pid: i32) -> Option<i32> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut path = [0u8; 32];
+    path[..6].copy_from_slice(b"/proc/");
+    let mut num = [0u8; 20];
+    let digits = crate::fmt::int_bytes(&mut num, pid as i64);
+    let mut len = 6;
+    path[len..len + digits.len()].copy_from_slice(digits);
+    len += digits.len();
+    path[len..len + 5].copy_from_slice(b"/stat");
+    len += 5;
+
+    let mut buf = [0u8; 512];
+    let got = sys::read_into(&path[..len], &mut buf).ok()?;
+    parse_stat_ppid(&buf[..got])
+}
+
+/// Parses PPID (field 2 after `comm`) from a `/proc/<pid>/stat` buffer.
+fn parse_stat_ppid(stat: &[u8]) -> Option<i32> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let after = stat.get(close + 2..)?;
+    let ppid_bytes = after.split(|&b| b == b' ').nth(1)?;
+    let s = core::str::from_utf8(ppid_bytes).ok()?.trim_end();
+    s.parse::<i32>().ok()
 }
 
 enum AdoptResult {
@@ -1695,6 +1815,78 @@ mod tests {
         assert_eq!(m.active_timers, 0);
         assert_eq!(m.timer_timeout_ms(), -1);
 
+        for fd in [m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
+    }
+
+    #[test]
+    fn open_pidfile_nolinks_rejects_fifo_and_symlink_without_blocking() {
+        static SEQ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let base = alloc::format!("/tmp/graninit-pidfile-test-{}-{n}", sys::getpid());
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let reg = alloc::format!("{base}/ok.pid");
+        std::fs::write(&reg, "4242\n").unwrap();
+        let fd = open_pidfile_nolinks(reg.as_bytes()).expect("regular pidfile opens");
+        sys::close_quiet(fd);
+
+        let fifo = alloc::format!("{base}/evil.fifo");
+        sys::mknodat_dev(sys::AT_FDCWD, fifo.as_bytes(), sys::Stat::FIFO | 0o600, 0).unwrap();
+        assert_eq!(open_pidfile_nolinks(fifo.as_bytes()), Err(sys::Errno::INVAL));
+
+        let sym = alloc::format!("{base}/evil.link");
+        std::os::unix::fs::symlink(&reg, &sym).unwrap();
+        assert_eq!(open_pidfile_nolinks(sym.as_bytes()), Err(sys::Errno::LOOP));
+
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        let mut ucfg = crate::config::UnitCfg::new("forksvc", "t");
+        ucfg.ready = crate::config::Ready::Forking;
+        ucfg.extra = Some(alloc::boxed::Box::new(crate::config::UnitExtra {
+            pid_file: Some(fifo),
+            ..Default::default()
+        }));
+        m.units.push(crate::unit::Unit::new(ucfg));
+        assert!(matches!(m.try_adopt_fork_pid(0), AdoptResult::Rejected));
+
+        for fd in [m.sigfd, m.epfd, m.devnull] {
+            sys::close_quiet(fd);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fork_candidate_without_cgroup_checks_ppid_and_ownership() {
+        assert_eq!(
+            parse_stat_ppid(b"1234 (kworker/0:1 (events)) S 42 1 1 0\n"),
+            Some(42)
+        );
+        let mut cfg = crate::config::GlobalCfg::default();
+        cfg.quiet = true;
+        let mut m = Manager::new(cfg, 0).unwrap();
+        m.silent = true;
+        let mut u0 = crate::config::UnitCfg::new("u0", "t");
+        u0.ready = crate::config::Ready::Forking;
+        m.units.push(crate::unit::Unit::new(u0));
+        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("u1", "t")));
+
+        let mut child = std::process::Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let cpid = child.id() as i32;
+        assert!(m.verify_fork_candidate(0, cpid));
+        assert!(!m.verify_fork_candidate(0, 1));
+        assert!(!m.verify_fork_candidate(0, 2));
+
+        // Reject PID already owned by another unit.
+        m.pids.insert(cpid, 1);
+        assert!(!m.verify_fork_candidate(0, cpid));
+
+        let _ = child.kill();
+        let _ = child.wait();
         for fd in [m.sigfd, m.epfd, m.devnull] {
             sys::close_quiet(fd);
         }

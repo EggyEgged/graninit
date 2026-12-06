@@ -408,27 +408,61 @@ impl LogindState {
     }
 
     #[cold]
-    fn ensure_runtime_dir(&self, uid: u32, gid: u32, runtime_path: &str) {
-        let _ = sys::mkdirs_nofollow(self.cfg.user_runtime_root.as_bytes(), 0o755, None);
-        let _ = sys::mkdirs_nofollow(runtime_path.as_bytes(), 0o700, None);
-        let parent_dev = sys::stat(self.cfg.user_runtime_root.as_bytes()).map(|s| s.dev).ok();
-        let child_stat = sys::stat(runtime_path.as_bytes()).ok();
+    fn ensure_runtime_dir(&self, uid: u32, gid: u32, runtime_path: &str) -> Result<(), &'static str> {
+        sys::mkdirs_nofollow(self.cfg.user_runtime_root.as_bytes(), 0o755, None)
+            .map_err(|_| "cannot create user_runtime_root safely")?;
+        sys::mkdirs_nofollow(runtime_path.as_bytes(), 0o700, None)
+            .map_err(|_| "cannot create runtime_path safely")?;
+        let parent_fd = sys::open(
+            self.cfg.user_runtime_root.as_bytes(),
+            sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW | sys::o::CLOEXEC,
+            0,
+        )
+        .map_err(|_| "cannot open user_runtime_root")?;
+        let child_fd = match sys::open(
+            runtime_path.as_bytes(),
+            sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW | sys::o::CLOEXEC,
+            0,
+        ) {
+            Ok(fd) => fd,
+            Err(_) => {
+                sys::close_quiet(parent_fd);
+                return Err("cannot open runtime_path");
+            }
+        };
+        let parent_dev = sys::fstat(parent_fd).map(|s| s.dev).ok();
+        let child_stat = sys::fstat(child_fd).ok();
         let already_mounted = matches!((parent_dev, child_stat), (Some(p), Some(c)) if p != c.dev);
+        sys::close_quiet(parent_fd);
+        sys::close_quiet(child_fd);
         if !already_mounted {
             let opts = format!("mode=0700,uid={uid},gid={gid},size=10%,nr_inodes=4096");
-            let _ = sys::mount(
+            if let Err(e) = sys::mount(
                 Some(b"tmpfs"),
                 runtime_path.as_bytes(),
                 Some(b"tmpfs"),
                 sys::MS_NOSUID | sys::MS_NODEV,
                 Some(opts.as_bytes()),
-            );
+            ) {
+                if e != Errno::PERM || (sys::geteuid() == 0 && self.cfg.user_runtime_root == "/run/user") {
+                    return Err("tmpfs mount failed");
+                }
+            }
         }
-        let _ = sys::chown(runtime_path.as_bytes(), uid, gid);
-        if let Ok(fd) = sys::open(runtime_path.as_bytes(), sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW | sys::o::CLOEXEC, 0) {
-            let _ = sys::chmod(fd, 0o700);
-            sys::close_quiet(fd);
+        let owned_fd = sys::open(
+            runtime_path.as_bytes(),
+            sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW | sys::o::CLOEXEC,
+            0,
+        )
+        .map_err(|_| "cannot reopen runtime_path safely")?;
+        let ok = sys::fstat(owned_fd).is_ok_and(|s| s.is_dir())
+            && (sys::geteuid() != 0 || sys::fchown(owned_fd, uid, gid).is_ok())
+            && sys::chmod(owned_fd, 0o700).is_ok();
+        sys::close_quiet(owned_fd);
+        if !ok {
+            return Err("failed to secure runtime_path ownership/mode");
         }
+        Ok(())
     }
 
     #[cold]
@@ -449,7 +483,7 @@ impl LogindState {
             return None;
         }
         let ctl = format!("{}/graninit/control", user.runtime_path);
-        if crate::client::ask("ping", ctl.as_bytes()).is_ok() {
+        if crate::client::ask_for_uid("ping", ctl.as_bytes(), user.uid).is_ok() {
             return None;
         }
         let bin_c = to_cstring(&self.cfg.user_mgr_bin)?;
@@ -477,17 +511,22 @@ impl LogindState {
             Ok(0) => {
                 let _ = sys::sigprocmask(sys::SIG_SETMASK, 0);
                 let _ = sys::setsid();
-                if let Ok(null_fd) = sys::open(b"/dev/null", sys::o::RDWR | sys::o::CLOEXEC, 0) {
-                    let _ = sys::dup3(null_fd, 0);
-                    let _ = sys::dup3(null_fd, 1);
-                    let _ = sys::dup3(null_fd, 2);
+                if let Ok(null_fd) = sys::open(b"/dev/null", sys::o::RDWR, 0) {
+                    for target in [0, 1, 2] {
+                        if null_fd != target {
+                            let _ = sys::dup3(null_fd, target);
+                        }
+                    }
                     if null_fd > 2 {
                         sys::close_quiet(null_fd);
                     }
                 }
-                let _ = sys::setgroups(&user.groups);
-                let _ = sys::setgid(user.gid);
-                let _ = sys::setuid(user.uid);
+                if sys::setgroups(&user.groups).is_err()
+                    || sys::setgid(user.gid).is_err()
+                    || sys::setuid(user.uid).is_err()
+                {
+                    sys::exit_group(126);
+                }
                 let _ = sys::chdir(&home_c[..home_c.len() - 1]);
                 unsafe {
                     let _ = sys::execve(argv_ptrs.as_ptr(), env_ptrs.as_ptr());
@@ -508,11 +547,13 @@ impl LogindState {
             return;
         }
         let ctl = format!("{}/graninit/control", self.users[idx].runtime_path);
-        let _ = crate::client::ask_for_uid("exit", ctl.as_bytes(), uid);
+        if crate::client::ask_for_uid("exit", ctl.as_bytes(), uid).is_err() {
+            if let Some(pid) = self.users[idx].user_manager_pid {
+                let _ = sys::kill(pid, sys::SIGTERM);
+            }
+        }
         if self.users[idx].user_manager_pid.is_none() {
             let rt = self.users[idx].runtime_path.clone();
-            let obj = self.users[idx].object_path.clone();
-            let _ = obj;
             let _ = sys::unlink(format!("{}/users/{uid}", self.cfg.state_root).as_bytes());
             self.users.remove(idx);
             self.remove_runtime_dir(&rt);
@@ -520,15 +561,17 @@ impl LogindState {
     }
 
     #[cold]
-    fn register_epfd(&self, fd: RawFd, events: u32, tag_and_id: u64) {
+    fn register_epfd(&self, fd: RawFd, events: u32, tag_and_id: u64) -> bool {
         if self.epfd >= 0 && fd >= 0 {
-            let _ = sys::epoll_ctl(
+            return sys::epoll_ctl(
                 self.epfd,
                 sys::EPOLL_CTL_ADD,
                 fd,
                 sys::EpollEvent { events, data: tag_and_id },
-            );
+            )
+            .is_ok();
         }
+        fd >= 0
     }
 
     #[cold]
@@ -785,21 +828,51 @@ impl LogindState {
         if sys::stat(sys_dev.as_bytes()).is_err() {
             return Err(("org.freedesktop.DBus.Error.InvalidArgs", "char device not present in sysfs"));
         }
+        let uevent_path = format!("{sys_dev}/uevent");
+        let uevent_raw = sys::read_file(uevent_path.as_bytes(), 8 * 1024).unwrap_or_default();
+        let uevent_txt = core::str::from_utf8(&uevent_raw).unwrap_or("");
+        let devname = uevent_txt
+            .lines()
+            .find_map(|l| l.strip_prefix("DEVNAME="))
+            .map(str::trim)
+            .unwrap_or("");
+        let devname_ok = match kind {
+            DeviceKind::Drm => devname
+                .strip_prefix("dri/card")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
+            DeviceKind::Evdev => devname
+                .strip_prefix("input/event")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
+        };
+        if !devname_ok {
+            return Err(("org.freedesktop.DBus.Error.AccessDenied", "device DEVNAME not permitted for seat delegation"));
+        }
+
         let udev_file = format!("{}/data/c{major}:{minor}", self.cfg.udev_root);
+        let Ok(buf) = sys::read_file(udev_file.as_bytes(), 64 * 1024) else {
+            return Err(("org.freedesktop.DBus.Error.AccessDenied", "missing udev metadata for device"));
+        };
+        let Ok(txt) = core::str::from_utf8(&buf) else {
+            return Err(("org.freedesktop.DBus.Error.AccessDenied", "invalid udev metadata"));
+        };
+        let mut has_seat_tag = false;
         let mut dev_seat = "seat0";
-        let buf = sys::read_file(udev_file.as_bytes(), 64 * 1024).unwrap_or_default();
-        if let Ok(txt) = core::str::from_utf8(&buf) {
-            for line in txt.lines() {
-                if let Some(v) = line.strip_prefix("E:ID_SEAT=") {
-                    if !v.trim().is_empty() {
-                        dev_seat = v.trim();
-                    }
-                    break;
+        for line in txt.lines() {
+            if line == "G:seat"
+                || line
+                    .strip_prefix("E:TAGS=")
+                    .is_some_and(|tags| tags.split(':').any(|t| t == "seat"))
+            {
+                has_seat_tag = true;
+            }
+            if let Some(v) = line.strip_prefix("E:ID_SEAT=") {
+                if !v.trim().is_empty() {
+                    dev_seat = v.trim();
                 }
             }
         }
-        if dev_seat != seat {
-            return Err(("org.freedesktop.DBus.Error.AccessDenied", "device belongs to another seat"));
+        if !has_seat_tag || dev_seat != seat {
+            return Err(("org.freedesktop.DBus.Error.AccessDenied", "device not assigned to session seat"));
         }
         Ok(kind)
     }
@@ -845,10 +918,13 @@ impl LogindState {
     ) -> Vec<(Message, Vec<RawFd>)> {
         let mut outbound = Vec::new();
         if msg.msg_type == MsgType::Signal {
-            if msg.interface.as_deref() == Some(IFACE_DBUS) && msg.member.as_deref() == Some("NameOwnerChanged") {
+            if msg.sender.as_deref() == Some(IFACE_DBUS)
+                && msg.interface.as_deref() == Some(IFACE_DBUS)
+                && msg.member.as_deref() == Some("NameOwnerChanged")
+            {
                 let mut dec = msg.decoder();
-                if let (Ok(_name), Ok(old_owner), Ok(new_owner)) = (dec.read_str(), dec.read_str(), dec.read_str()) {
-                    if !old_owner.is_empty() && new_owner.is_empty() {
+                if let (Ok(name), Ok(old_owner), Ok(new_owner)) = (dec.read_str(), dec.read_str(), dec.read_str()) {
+                    if !old_owner.is_empty() && name == old_owner && new_owner.is_empty() {
                         self.sender_cache.retain(|(s, _, _)| s != old_owner);
                         self.release_controller_on_disconnect(old_owner);
                     }
@@ -889,7 +965,7 @@ impl LogindState {
                 if iface == IFACE_PROPS {
                     self.handle_seat_props(msg, member, sidx, &mut outbound);
                 } else if iface.is_empty() || iface == IFACE_SEAT {
-                    self.handle_seat_call(msg, member, sidx, &mut outbound);
+                    self.handle_seat_call(msg, member, sidx, caller_uid, &mut outbound);
                 } else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.UnknownInterface", iface), Vec::new()));
                 }
@@ -1033,11 +1109,16 @@ impl LogindState {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad id"), Vec::new()));
                     return;
                 };
-                if self.close_session(sid, outbound) {
-                    outbound.push((Message::method_return(msg), Vec::new()));
-                } else {
+                let Some(sess_uid) = self.sessions.iter().find(|s| s.id == sid).map(|s| s.uid) else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.login1.NoSuchSession", sid), Vec::new()));
+                    return;
+                };
+                if caller_uid != 0 && caller_uid != sess_uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
                 }
+                self.close_session(sid, outbound);
+                outbound.push((Message::method_return(msg), Vec::new()));
             }
             "TerminateSession" => {
                 let mut dec = msg.decoder();
@@ -1194,11 +1275,16 @@ impl LogindState {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad id"), Vec::new()));
                     return;
                 };
-                if self.activate_session_inner(sid, outbound) {
-                    outbound.push((Message::method_return(msg), Vec::new()));
-                } else {
+                let Some(sess_uid) = self.sessions.iter().find(|s| s.id == sid).map(|s| s.uid) else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.login1.NoSuchSession", sid), Vec::new()));
+                    return;
+                };
+                if caller_uid != 0 && caller_uid != sess_uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
                 }
+                self.activate_session_inner(sid, outbound);
+                outbound.push((Message::method_return(msg), Vec::new()));
             }
             "ActivateSessionOnSeat" => {
                 let mut dec = msg.decoder();
@@ -1206,11 +1292,16 @@ impl LogindState {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad args"), Vec::new()));
                     return;
                 };
-                if self.sessions.iter().any(|s| s.id == sid && s.seat == seat) && self.activate_session_inner(sid, outbound) {
-                    outbound.push((Message::method_return(msg), Vec::new()));
-                } else {
+                let Some(sess_uid) = self.sessions.iter().find(|s| s.id == sid && s.seat == seat).map(|s| s.uid) else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.login1.NoSuchSession", sid), Vec::new()));
+                    return;
+                };
+                if caller_uid != 0 && caller_uid != sess_uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
                 }
+                self.activate_session_inner(sid, outbound);
+                outbound.push((Message::method_return(msg), Vec::new()));
             }
             "LockSession" | "UnlockSession" => {
                 let lock = member == "LockSession";
@@ -1218,15 +1309,23 @@ impl LogindState {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad id"), Vec::new()));
                     return;
                 };
-                if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                    sess.locked = lock;
-                    outbound.push((Message::signal(&sess.object_path, IFACE_SESSION, if lock { "Lock" } else { "Unlock" }), Vec::new()));
-                    outbound.push((Message::method_return(msg), Vec::new()));
-                } else {
+                let Some(idx) = self.sessions.iter().position(|s| s.id == sid) else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.login1.NoSuchSession", sid), Vec::new()));
+                    return;
+                };
+                if caller_uid != 0 && caller_uid != self.sessions[idx].uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
                 }
+                self.sessions[idx].locked = lock;
+                outbound.push((Message::signal(&self.sessions[idx].object_path, IFACE_SESSION, if lock { "Lock" } else { "Unlock" }), Vec::new()));
+                outbound.push((Message::method_return(msg), Vec::new()));
             }
             "LockSessions" | "UnlockSessions" => {
+                if caller_uid != 0 {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "root required"), Vec::new()));
+                    return;
+                }
                 let lock = member == "LockSessions";
                 for sess in &mut self.sessions {
                     sess.locked = lock;
@@ -1279,6 +1378,10 @@ impl LogindState {
                 outbound.push((reply_str(msg, "no"), Vec::new()));
             }
             "PowerOff" | "PowerOffWithFlags" | "Reboot" | "RebootWithFlags" | "Halt" | "HaltWithFlags" => {
+                if !self.can_power_action(caller_uid) {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
+                }
                 let action = if member.starts_with("PowerOff") {
                     "poweroff"
                 } else if member.starts_with("Reboot") {
@@ -1301,6 +1404,10 @@ impl LogindState {
                 outbound.push((Message::method_return(msg), Vec::new()));
             }
             "Suspend" | "SuspendWithFlags" => {
+                if !self.can_power_action(caller_uid) {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
+                }
                 if caller_uid != 0 && self.has_block_inhibitor("sleep") {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.login1.OperationInProgress", "sleep inhibited"), Vec::new()));
                     return;
@@ -1329,8 +1436,20 @@ impl LogindState {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad Inhibit args"), Vec::new()));
                     return;
                 };
-                if what.is_empty() || (mode != "block" && mode != "delay") {
+                if what.is_empty()
+                    || what.len() > 256
+                    || who.len() > 256
+                    || why.len() > 256
+                    || (mode != "block" && mode != "delay")
+                    || !is_valid_inhibit_what(what)
+                {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "invalid what/mode"), Vec::new()));
+                    return;
+                }
+                if self.inhibitors.len() >= 256
+                    || self.inhibitors.iter().filter(|i| i.uid == caller_uid).count() >= 16
+                {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.LimitsExceeded", "inhibitor limit reached"), Vec::new()));
                     return;
                 }
                 let Ok([rfd, wfd]) = sys::pipe2() else {
@@ -1339,7 +1458,12 @@ impl LogindState {
                 };
                 let lock_id = self.next_inhibit_num;
                 self.next_inhibit_num = self.next_inhibit_num.wrapping_add(1);
-                self.register_epfd(rfd, sys::EPOLIN, TAG_INHIBIT | (lock_id & ID_MASK));
+                if !self.register_epfd(rfd, sys::EPOLIN, TAG_INHIBIT | (lock_id & ID_MASK)) {
+                    sys::close_quiet(rfd);
+                    sys::close_quiet(wfd);
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.Failed", "epoll add failed"), Vec::new()));
+                    return;
+                }
                 self.inhibitors.push(InhibitLock {
                     id: lock_id,
                     what: what.to_string(),
@@ -1365,22 +1489,67 @@ impl LogindState {
     }
 
     #[cold]
+    fn can_power_action(&self, caller_uid: u32) -> bool {
+        if caller_uid == 0 {
+            return true;
+        }
+        if caller_uid == u32::MAX {
+            return false;
+        }
+        let has_active_local = self
+            .sessions
+            .iter()
+            .any(|s| s.uid == caller_uid && !s.remote && s.active && s.seat == "seat0");
+        let other_nonroot = self
+            .sessions
+            .iter()
+            .any(|s| s.uid != 0 && s.uid != caller_uid);
+        has_active_local && !other_nonroot
+    }
+
+    #[cold]
     fn has_block_inhibitor(&self, kind: &str) -> bool {
         self.inhibitors
             .iter()
             .any(|i| i.mode == "block" && i.what.split(':').any(|w| w == kind))
     }
+}
+
+#[cold]
+fn is_valid_inhibit_what(what: &str) -> bool {
+    const VALID: &[&str] = &[
+        "shutdown",
+        "sleep",
+        "idle",
+        "handle-power-key",
+        "handle-suspend-key",
+        "handle-hibernate-key",
+        "handle-lid-switch",
+        "handle-reboot-key",
+    ];
+    !what.is_empty() && what.split(':').all(|tok| VALID.contains(&tok))
+}
+
+impl LogindState {
 
     #[cold]
     fn exec_create_session(&mut self, msg: &Message, p: CreateSessionArgs, outbound: &mut Vec<(Message, Vec<RawFd>)>) {
         self.ensure_state_dirs();
+        let (user_name, gid, home, groups) = self.resolve_uid_info(p.uid);
+        let runtime_path = format!("{}/{}", self.cfg.user_runtime_root, p.uid);
+        let existing_user = self.users.iter().any(|u| u.uid == p.uid);
+        if !existing_user {
+            if let Err(err_msg) = self.ensure_runtime_dir(p.uid, gid, &runtime_path) {
+                outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.Failed", err_msg), Vec::new()));
+                return;
+            }
+        }
+
         let num_id = self.next_session_num;
         self.next_session_num = self.next_session_num.wrapping_add(1);
         let sid = format!("s{num_id}");
         let obj = format!("/org/freedesktop/login1/session/{sid}");
 
-        let (user_name, gid, home, groups) = self.resolve_uid_info(p.uid);
-        let runtime_path = format!("{}/{}", self.cfg.user_runtime_root, p.uid);
         let user_obj = format!("/org/freedesktop/login1/user/_{}", p.uid);
         let now_real_us = (sys::clock_gettime_ns(sys::CLOCK_REALTIME).unwrap_or(0) / 1000) as u64;
         let now_mono_us = (sys::clock_gettime_ns(sys::CLOCK_MONOTONIC).unwrap_or(0) / 1000) as u64;
@@ -1396,7 +1565,7 @@ impl LogindState {
             outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.Failed", "cannot allocate session fifo"), Vec::new()));
             return;
         }
-        self.register_epfd(rfd, sys::EPOLIN, TAG_SESSION_FIFO | (num_id & ID_MASK));
+        let _ = self.register_epfd(rfd, sys::EPOLIN, TAG_SESSION_FIFO | (num_id & ID_MASK));
 
         let pidfd = if p.leader > 1 {
             sys::pidfd_open(p.leader as i32, 0).unwrap_or(-1)
@@ -1404,7 +1573,7 @@ impl LogindState {
             -1
         };
         if pidfd >= 0 {
-            self.register_epfd(pidfd, sys::EPOLIN, TAG_SESSION_PIDFD | (num_id & ID_MASK));
+            let _ = self.register_epfd(pidfd, sys::EPOLIN, TAG_SESSION_PIDFD | (num_id & ID_MASK));
         }
 
         let is_first_for_user;
@@ -1413,7 +1582,6 @@ impl LogindState {
             u.sessions.push(sid.clone());
         } else {
             is_first_for_user = true;
-            self.ensure_runtime_dir(p.uid, gid, &runtime_path);
             let mut u = UserState {
                 uid: p.uid,
                 gid,
@@ -1516,20 +1684,33 @@ impl LogindState {
     }
 
     #[cold]
-    fn handle_seat_call(&mut self, msg: &Message, member: &str, sidx: usize, outbound: &mut Vec<(Message, Vec<RawFd>)>) {
+    fn handle_seat_call(&mut self, msg: &Message, member: &str, sidx: usize, caller_uid: u32, outbound: &mut Vec<(Message, Vec<RawFd>)>) {
         match member {
             "ActivateSession" => {
                 let Ok(sid) = msg.decoder().read_str() else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad id"), Vec::new()));
                     return;
                 };
-                if self.seats[sidx].sessions.iter().any(|s| s == sid) && self.activate_session_inner(sid, outbound) {
-                    outbound.push((Message::method_return(msg), Vec::new()));
-                } else {
+                if !self.seats[sidx].sessions.iter().any(|s| s == sid) {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.login1.NoSuchSession", sid), Vec::new()));
+                    return;
                 }
+                let Some(sess_uid) = self.sessions.iter().find(|s| s.id == sid).map(|s| s.uid) else {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.login1.NoSuchSession", sid), Vec::new()));
+                    return;
+                };
+                if caller_uid != 0 && caller_uid != sess_uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
+                }
+                self.activate_session_inner(sid, outbound);
+                outbound.push((Message::method_return(msg), Vec::new()));
             }
             "SwitchTo" => {
+                if caller_uid != 0 {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "root required"), Vec::new()));
+                    return;
+                }
                 let Ok(vtnr) = msg.decoder().read_u32() else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad vtnr"), Vec::new()));
                     return;
@@ -1546,6 +1727,10 @@ impl LogindState {
                 outbound.push((Message::method_return(msg), Vec::new()));
             }
             "Terminate" => {
+                if caller_uid != 0 {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "root required"), Vec::new()));
+                    return;
+                }
                 let sids = self.seats[sidx].sessions.clone();
                 for sid in sids {
                     self.close_session(&sid, outbound);
@@ -1568,16 +1753,46 @@ impl LogindState {
         let sender = msg.sender.as_deref().unwrap_or("");
         match member {
             "TakeControl" => {
-                let force = msg.decoder().read_bool().unwrap_or(false);
+                let Ok(force) = msg.decoder().read_bool() else {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad bool"), Vec::new()));
+                    return;
+                };
                 let sess_uid = self.sessions[sidx].uid;
                 if caller_uid != 0 && caller_uid != sess_uid {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
                     return;
                 }
+                if force && caller_uid != 0 {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "force TakeControl requires root"), Vec::new()));
+                    return;
+                }
                 if let Some(ref cur) = self.sessions[sidx].controller {
-                    if cur != sender && !force {
-                        outbound.push((Message::error_reply(msg, "org.freedesktop.login1.ControllerAlreadyPresent", "controller present"), Vec::new()));
-                        return;
+                    if cur != sender {
+                        if !force {
+                            outbound.push((Message::error_reply(msg, "org.freedesktop.login1.ControllerAlreadyPresent", "controller present"), Vec::new()));
+                            return;
+                        }
+                        let obj = self.sessions[sidx].object_path.clone();
+                        let old_devs = core::mem::take(&mut self.sessions[sidx].devices);
+                        for dev in old_devs {
+                            match dev.kind {
+                                DeviceKind::Drm => {
+                                    let _ = sys::ioctl_us(dev.fd, sys::DRM_IOCTL_DROP_MASTER, 0);
+                                }
+                                DeviceKind::Evdev => {
+                                    let _ = sys::ioctl_us(dev.fd, sys::EVIOCREVOKE, 0);
+                                }
+                            }
+                            sys::close_quiet(dev.fd);
+                            let mut psig = Message::signal(&obj, IFACE_SESSION, "PauseDevice");
+                            psig.signature = "uus".to_string();
+                            let mut enc = Encoder::new(Endian::Little);
+                            enc.write_u32(dev.major);
+                            enc.write_u32(dev.minor);
+                            enc.write_str("force");
+                            psig.body = enc.into_vec();
+                            outbound.push((psig, Vec::new()));
+                        }
                     }
                 }
                 self.sessions[sidx].controller = Some(sender.to_string());
@@ -1621,6 +1836,33 @@ impl LogindState {
                         return;
                     }
                 };
+                let active = self.sessions[sidx].active;
+                if let Some(pos) = self.sessions[sidx].devices.iter().position(|d| d.major == major && d.minor == minor) {
+                    if self.sessions[sidx].devices[pos].active == active {
+                        let Ok(dup) = sys::fcntl_dupfd_cloexec(self.sessions[sidx].devices[pos].fd, 3) else {
+                            outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.Failed", "dup failed"), Vec::new()));
+                            return;
+                        };
+                        let mut reply = Message::method_return(msg);
+                        reply.signature = "hb".to_string();
+                        let mut enc = Encoder::new(Endian::Little);
+                        enc.write_fd(0);
+                        enc.write_bool(!active);
+                        reply.body = enc.into_vec();
+                        outbound.push((reply, vec![dup]));
+                        return;
+                    }
+                    let old = self.sessions[sidx].devices.remove(pos);
+                    match old.kind {
+                        DeviceKind::Drm => {
+                            let _ = sys::ioctl_us(old.fd, sys::DRM_IOCTL_DROP_MASTER, 0);
+                        }
+                        DeviceKind::Evdev => {
+                            let _ = sys::ioctl_us(old.fd, sys::EVIOCREVOKE, 0);
+                        }
+                    }
+                    sys::close_quiet(old.fd);
+                }
                 let dev_path = format!("{}/char/{major}:{minor}", self.cfg.dev_root);
                 let Ok(fd) = sys::open(dev_path.as_bytes(), sys::o::RDWR | sys::o::NONBLOCK | sys::o::CLOEXEC, 0) else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.FileNotFound", "cannot open device"), Vec::new()));
@@ -1636,23 +1878,29 @@ impl LogindState {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "device major/minor mismatch"), Vec::new()));
                     return;
                 }
-                let active = self.sessions[sidx].active;
-                if kind == DeviceKind::Drm {
-                    let req = if active { sys::DRM_IOCTL_SET_MASTER } else { sys::DRM_IOCTL_DROP_MASTER };
-                    let _ = sys::ioctl_us(fd, req, 0);
+                match kind {
+                    DeviceKind::Drm => {
+                        let req = if active { sys::DRM_IOCTL_SET_MASTER } else { sys::DRM_IOCTL_DROP_MASTER };
+                        if sys::ioctl_us(fd, req, 0).is_err() && active {
+                            sys::close_quiet(fd);
+                            outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "DRM_IOCTL_SET_MASTER failed"), Vec::new()));
+                            return;
+                        }
+                    }
+                    DeviceKind::Evdev => {
+                        if !active && sys::ioctl_us(fd, sys::EVIOCREVOKE, 0).is_err() {
+                            sys::close_quiet(fd);
+                            outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "session inactive and EVIOCREVOKE failed"), Vec::new()));
+                            return;
+                        }
+                    }
                 }
                 let Ok(dup) = sys::fcntl_dupfd_cloexec(fd, 3) else {
                     sys::close_quiet(fd);
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.Failed", "dup failed"), Vec::new()));
                     return;
                 };
-                if let Some(existing) = self.sessions[sidx].devices.iter_mut().find(|d| d.major == major && d.minor == minor) {
-                    sys::close_quiet(existing.fd);
-                    existing.fd = fd;
-                    existing.active = active;
-                } else {
-                    self.sessions[sidx].devices.push(DeviceGrant { major, minor, kind, fd, active });
-                }
+                self.sessions[sidx].devices.push(DeviceGrant { major, minor, kind, fd, active });
                 let mut reply = Message::method_return(msg);
                 reply.signature = "hb".to_string();
                 let mut enc = Encoder::new(Endian::Little);
@@ -1686,32 +1934,59 @@ impl LogindState {
                 outbound.push((Message::method_return(msg), Vec::new()));
             }
             "PauseDeviceComplete" => {
+                if self.sessions[sidx].controller.as_deref() != Some(sender) {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.login1.NotController", "not controller"), Vec::new()));
+                    return;
+                }
                 let mut dec = msg.decoder();
                 let _ = (dec.read_u32(), dec.read_u32());
                 outbound.push((Message::method_return(msg), Vec::new()));
             }
             "Activate" => {
+                if caller_uid != 0 && caller_uid != self.sessions[sidx].uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
+                }
                 let sid = self.sessions[sidx].id.clone();
                 self.activate_session_inner(&sid, outbound);
                 outbound.push((Message::method_return(msg), Vec::new()));
             }
             "Lock" | "Unlock" => {
+                if caller_uid != 0 && caller_uid != self.sessions[sidx].uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
+                }
                 let lock = member == "Lock";
                 self.sessions[sidx].locked = lock;
                 outbound.push((Message::signal(&self.sessions[sidx].object_path, IFACE_SESSION, member), Vec::new()));
                 outbound.push((Message::method_return(msg), Vec::new()));
             }
             "SetType" => {
+                if caller_uid != 0 && caller_uid != self.sessions[sidx].uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
+                }
                 let Ok(t) = msg.decoder().read_str() else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad type"), Vec::new()));
                     return;
                 };
+                if t.is_empty()
+                    || t.len() > 64
+                    || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "invalid session type"), Vec::new()));
+                    return;
+                }
                 self.sessions[sidx].session_type = t.to_string();
                 let snap = self.sessions[sidx].clone();
                 self.write_session_state(&snap);
                 outbound.push((Message::method_return(msg), Vec::new()));
             }
             "SetIdleHint" => {
+                if caller_uid != 0 && caller_uid != self.sessions[sidx].uid {
+                    outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.AccessDenied", "denied"), Vec::new()));
+                    return;
+                }
                 let Ok(hint) = msg.decoder().read_bool() else {
                     outbound.push((Message::error_reply(msg, "org.freedesktop.DBus.Error.InvalidArgs", "bad bool"), Vec::new()));
                     return;
@@ -2027,7 +2302,7 @@ impl LogindState {
     #[cold]
     fn resolve_caller(&mut self, conn: &mut BusConn, sender: &str) -> (u32, u32) {
         if sender.is_empty() {
-            return (0, 0);
+            return (u32::MAX, 0);
         }
         if let Some(&(_, uid, pid)) = self.sender_cache.iter().find(|(s, _, _)| s == sender) {
             return (uid, pid);
@@ -2385,10 +2660,18 @@ pub fn run(args: &[&str]) -> i32 {
                 match conn.recv_msg() {
                     Ok((m, fds)) => {
                         state.pending.push_back((m, fds));
-                        while let Ok(Some((more, mfds))) = conn.try_pop_buffered() {
-                            state.pending.push_back((more, mfds));
+                        loop {
+                            match conn.try_pop_buffered() {
+                                Ok(Some((more, mfds))) => state.pending.push_back((more, mfds)),
+                                Ok(None) | Err(WireErr::OversizedDropped) => break,
+                                Err(_) => {
+                                    shutdown = true;
+                                    break;
+                                }
+                            }
                         }
                     }
+                    Err(WireErr::OversizedDropped) => {}
                     Err(WireErr::Sys(Errno::AGAIN | Errno::INTR)) => {}
                     Err(_) => {
                         shutdown = true;
@@ -2546,7 +2829,7 @@ fn probe_session(bus_addr: &str, cfg: &LogindConfig, uid: u32) -> i32 {
     }
 
     let mut cleaned = false;
-    for _ in 0..60 {
+    for _ in 0..100 {
         if !sys::exists(sess_file.as_bytes()) && !sys::exists(user_file.as_bytes()) && !sys::exists(rt_dir.as_bytes()) {
             cleaned = true;
             break;
@@ -2832,6 +3115,198 @@ mod tests {
         st.handle_epfd_event(TAG_INHIBIT | 1, &mut ev_out);
         assert!(st.inhibitors.is_empty());
         assert!(!st.has_block_inhibitor("shutdown"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn close_out(out: Vec<(Message, Vec<RawFd>)>) {
+        for (_, fds) in out {
+            for fd in fds {
+                sys::close_quiet(fd);
+            }
+        }
+    }
+
+    #[test]
+    fn power_session_seat_lock_and_set_type_enforce_authz() {
+        let base = scratch_dir("authz");
+        std::fs::write(
+            format!("{base}/passwd"),
+            "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\nbob:x:1001:1001:Bob:/home/bob:/bin/bash\n",
+        )
+        .unwrap();
+        let cfg = LogindConfig {
+            state_root: format!("{base}/run-systemd"),
+            user_runtime_root: format!("{base}/run-user"),
+            sysfs_root: format!("{base}/sys"),
+            dev_root: format!("{base}/dev"),
+            udev_root: format!("{base}/udev"),
+            ctl_path: format!("{base}/ctl").into_bytes(),
+            passwd_path: format!("{base}/passwd"),
+            group_path: format!("{base}/group"),
+            user_mgr_bin: String::new(),
+            user_mgr_enabled: false,
+        };
+        let mut st = LogindState::new(cfg, -1);
+
+        // No sessions -> non-root PowerOff denied.
+        let mut po = Message::method_call(LOGIN_BUS_NAME, MANAGER_PATH, IFACE_MANAGER, "PowerOff");
+        po.serial = 1;
+        po.sender = Some(":1.10".to_string());
+        let mut enc = Encoder::new(Endian::Little);
+        enc.write_bool(false);
+        po.body = enc.into_vec();
+        assert_eq!(st.handle_message(&po, &[], 1000, 100)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"));
+
+        // Create s1 for uid 1000 on seat0 (active local).
+        let cs1 = make_create_session_msg(1000, std::process::id(), "seat0", 2);
+        close_out(st.handle_message(&cs1, &[], 0, 1));
+
+        // Other non-root uid 1001 cannot control s1, seat0, lock all sessions, or power off.
+        for (path, iface, member, body) in [
+            (MANAGER_PATH, IFACE_MANAGER, "ReleaseSession", { let mut e = Encoder::new(Endian::Little); e.write_str("s1"); e.into_vec() }),
+            (MANAGER_PATH, IFACE_MANAGER, "ActivateSession", { let mut e = Encoder::new(Endian::Little); e.write_str("s1"); e.into_vec() }),
+            (MANAGER_PATH, IFACE_MANAGER, "LockSession", { let mut e = Encoder::new(Endian::Little); e.write_str("s1"); e.into_vec() }),
+            (MANAGER_PATH, IFACE_MANAGER, "LockSessions", Vec::new()),
+            (MANAGER_PATH, IFACE_MANAGER, "UnlockSessions", Vec::new()),
+            ("/org/freedesktop/login1/seat/seat0", IFACE_SEAT, "Terminate", Vec::new()),
+            ("/org/freedesktop/login1/seat/seat0", IFACE_SEAT, "SwitchTo", { let mut e = Encoder::new(Endian::Little); e.write_u32(1); e.into_vec() }),
+            ("/org/freedesktop/login1/seat/seat0", IFACE_SEAT, "ActivateSession", { let mut e = Encoder::new(Endian::Little); e.write_str("s1"); e.into_vec() }),
+            ("/org/freedesktop/login1/session/s1", IFACE_SESSION, "Activate", Vec::new()),
+            ("/org/freedesktop/login1/session/s1", IFACE_SESSION, "Lock", Vec::new()),
+            ("/org/freedesktop/login1/session/s1", IFACE_SESSION, "SetType", { let mut e = Encoder::new(Endian::Little); e.write_str("x11"); e.into_vec() }),
+            ("/org/freedesktop/login1/session/s1", IFACE_SESSION, "SetIdleHint", { let mut e = Encoder::new(Endian::Little); e.write_bool(true); e.into_vec() }),
+        ] {
+            let mut m = Message::method_call(LOGIN_BUS_NAME, path, iface, member);
+            m.serial = 2;
+            m.sender = Some(":1.20".to_string());
+            m.body = body;
+            assert_eq!(st.handle_message(&m, &[], 1001, 200)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"), "{iface}.{member}");
+        }
+        assert_eq!(st.handle_message(&po, &[], 1001, 200)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"));
+
+        // Owner uid 1000 can PowerOff when sole non-root active local session, unless newline-injecting SetType.
+        let mut bad_type = Message::method_call(LOGIN_BUS_NAME, "/org/freedesktop/login1/session/s1", IFACE_SESSION, "SetType");
+        bad_type.serial = 3;
+        bad_type.sender = Some(":1.10".to_string());
+        let mut te = Encoder::new(Endian::Little);
+        te.write_str("x11\nUID=0");
+        bad_type.body = te.into_vec();
+        assert_eq!(st.handle_message(&bad_type, &[], 1000, 100)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.InvalidArgs"));
+
+        assert_eq!(st.handle_message(&po, &[], 1000, 100).last().unwrap().0.msg_type, MsgType::MethodReturn);
+        st.pending_power_action = None;
+
+        // With second non-root session (uid 1001), uid 1000 is denied PowerOff, while root (uid 0) succeeds.
+        let cs2 = make_create_session_msg(1001, std::process::id(), "", 0);
+        close_out(st.handle_message(&cs2, &[], 0, 1));
+        assert_eq!(st.handle_message(&po, &[], 1000, 100)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"));
+        assert_eq!(st.handle_message(&po, &[], 0, 1).last().unwrap().0.msg_type, MsgType::MethodReturn);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn device_verification_take_control_inhibit_and_runtime_dir_hardening() {
+        let base = scratch_dir("hardening");
+        let mut st = test_state(&base);
+
+        // Symlinked /run/user/1000 rejected cleanly on CreateSession.
+        std::fs::create_dir_all(format!("{base}/run-user")).unwrap();
+        std::fs::create_dir_all(format!("{base}/target")).unwrap();
+        std::os::unix::fs::symlink(format!("{base}/target"), format!("{base}/run-user/1000")).unwrap();
+        let cs_bad = make_create_session_msg(1000, std::process::id(), "seat0", 2);
+        assert_eq!(st.handle_message(&cs_bad, &[], 0, 1)[0].0.msg_type, MsgType::Error);
+
+        // Create clean session s1.
+        let _ = std::fs::remove_file(format!("{base}/run-user/1000"));
+        let cs_ok = make_create_session_msg(1000, std::process::id(), "seat0", 2);
+        close_out(st.handle_message(&cs_ok, &[], 0, 1));
+
+        // Device validation: reject mice, renderD, missing udev DB; accept Fedora G:seat & E:TAGS=:seat:.
+        std::fs::create_dir_all(format!("{base}/sys/dev/char/13:63")).unwrap();
+        std::fs::create_dir_all(format!("{base}/sys/dev/char/13:64")).unwrap();
+        std::fs::create_dir_all(format!("{base}/sys/dev/char/226:0")).unwrap();
+        std::fs::create_dir_all(format!("{base}/sys/dev/char/226:128")).unwrap();
+        std::fs::create_dir_all(format!("{base}/udev/data")).unwrap();
+        std::fs::write(format!("{base}/sys/dev/char/13:63/uevent"), "DEVNAME=input/mice\n").unwrap();
+        std::fs::write(format!("{base}/udev/data/c13:63"), "G:seat\n").unwrap();
+        assert!(st.verify_device_on_seat(13, 63, "seat0").is_err());
+
+        std::fs::write(format!("{base}/sys/dev/char/226:128/uevent"), "DEVNAME=dri/renderD128\n").unwrap();
+        std::fs::write(format!("{base}/udev/data/c226:128"), "G:seat\n").unwrap();
+        assert!(st.verify_device_on_seat(226, 128, "seat0").is_err());
+
+        std::fs::write(format!("{base}/sys/dev/char/226:0/uevent"), "DEVNAME=dri/card0\n").unwrap();
+        assert!(st.verify_device_on_seat(226, 0, "seat0").is_err()); // missing udev db
+        std::fs::write(format!("{base}/udev/data/c226:0"), "G:seat\n").unwrap();
+        assert_eq!(st.verify_device_on_seat(226, 0, "seat0").unwrap(), DeviceKind::Drm);
+        assert!(st.verify_device_on_seat(226, 0, "seat1").is_err());
+
+        std::fs::write(format!("{base}/sys/dev/char/13:64/uevent"), "DEVNAME=input/event0\n").unwrap();
+        std::fs::write(format!("{base}/udev/data/c13:64"), "E:TAGS=:uaccess:seat:\n").unwrap();
+        assert_eq!(st.verify_device_on_seat(13, 64, "seat0").unwrap(), DeviceKind::Evdev);
+
+        // TakeControl(force=true) denied for non-root, spoofed NameOwnerChanged ignored.
+        let mut tc1 = Message::method_call(LOGIN_BUS_NAME, "/org/freedesktop/login1/session/s1", IFACE_SESSION, "TakeControl");
+        tc1.serial = 20;
+        tc1.sender = Some(":1.50".to_string());
+        let mut e0 = Encoder::new(Endian::Little);
+        e0.write_bool(false);
+        tc1.body = e0.into_vec();
+        assert_eq!(st.handle_message(&tc1, &[], 1000, 100)[0].0.msg_type, MsgType::MethodReturn);
+
+        let mut tc_force = tc1.clone();
+        tc_force.sender = Some(":1.51".to_string());
+        let mut e1 = Encoder::new(Endian::Little);
+        e1.write_bool(true);
+        tc_force.body = e1.into_vec();
+        assert_eq!(st.handle_message(&tc_force, &[], 1000, 101)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"));
+
+        let mut spoof_noc = Message::signal("/org/freedesktop/DBus", IFACE_DBUS, "NameOwnerChanged");
+        spoof_noc.sender = Some(":1.99".to_string());
+        let mut se = Encoder::new(Endian::Little);
+        se.write_str(":1.50");
+        se.write_str(":1.50");
+        se.write_str("");
+        spoof_noc.body = se.into_vec();
+        st.handle_message(&spoof_noc, &[], 0, 1);
+        assert_eq!(st.sessions[0].controller.as_deref(), Some(":1.50"));
+
+        // Root TakeControl(force=true) succeeds.
+        assert_eq!(st.handle_message(&tc_force, &[], 0, 1)[0].0.msg_type, MsgType::MethodReturn);
+        assert_eq!(st.sessions[0].controller.as_deref(), Some(":1.51"));
+
+        // Inhibit validates tokens and caps per-UID count at 16.
+        let mut bad_inh = Message::method_call(LOGIN_BUS_NAME, MANAGER_PATH, IFACE_MANAGER, "Inhibit");
+        bad_inh.sender = Some(":1.51".to_string());
+        let mut bie = Encoder::new(Endian::Little);
+        bie.write_str("shutdown:not-valid");
+        bie.write_str("app");
+        bie.write_str("why");
+        bie.write_str("block");
+        bad_inh.body = bie.into_vec();
+        assert_eq!(st.handle_message(&bad_inh, &[], 1000, 100)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.InvalidArgs"));
+
+        let mut good_inh = Message::method_call(LOGIN_BUS_NAME, MANAGER_PATH, IFACE_MANAGER, "Inhibit");
+        good_inh.sender = Some(":1.51".to_string());
+        let mut gie = Encoder::new(Endian::Little);
+        gie.write_str("shutdown");
+        gie.write_str("app");
+        gie.write_str("why");
+        gie.write_str("block");
+        good_inh.body = gie.into_vec();
+        for _ in 0..16 {
+            let out = st.handle_message(&good_inh, &[], 1000, 100);
+            assert_eq!(out[0].0.msg_type, MsgType::MethodReturn);
+            close_out(out);
+        }
+        assert_eq!(st.handle_message(&good_inh, &[], 1000, 100)[0].0.error_name.as_deref(), Some("org.freedesktop.DBus.Error.LimitsExceeded"));
+
+        // resolve_caller fails closed to u32::MAX on empty sender.
+        let [s_a, s_b] = sys::socketpair(sys::SOCK_STREAM).unwrap();
+        let mut dummy_conn = BusConn::from_fd(s_a);
+        assert_eq!(st.resolve_caller(&mut dummy_conn, ""), (u32::MAX, 0));
+        sys::close_quiet(s_b);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

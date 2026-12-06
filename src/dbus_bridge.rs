@@ -7,6 +7,7 @@
 //!
 //! Strictly compiled into `.text.cold`: never executed by PID 1.
 
+use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -24,6 +25,19 @@ const DEFAULT_CTL_PATH: &str = "/run/graninit/control";
 #[cold]
 pub fn normalize_unit_name(raw: &str) -> &str {
     raw.strip_suffix(".service").unwrap_or(raw)
+}
+
+/// Returns `true` when a normalized unit name contains only safe unit characters
+/// (rejecting `/`, `..`, control bytes, and whitespace that could inject into the control line protocol).
+#[cold]
+fn is_valid_unit_name(unit: &str) -> bool {
+    !unit.is_empty()
+        && unit.len() <= 255
+        && !unit.contains('/')
+        && !unit.contains("..")
+        && unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
 }
 
 /// Decodes a unit object path suffix from `/org/freedesktop/systemd1/unit/...`.
@@ -195,10 +209,19 @@ fn scan_systemd_aliases() -> Vec<(String, String)> {
         let link = format!("/etc/systemd/system/{name}");
         if let Ok(Some(bytes)) = sys::read_link(link.as_bytes()) {
             if let Ok(target) = core::str::from_utf8(&bytes) {
+                if target == "/dev/null" {
+                    continue;
+                }
                 if let Some(base) = target.rsplit('/').next() {
+                    if !base.ends_with(".service") {
+                        continue;
+                    }
                     let alias_norm = normalize_unit_name(&name).to_string();
                     let target_norm = normalize_unit_name(base).to_string();
-                    if alias_norm != target_norm && !target_norm.is_empty() {
+                    if alias_norm != target_norm
+                        && is_valid_unit_name(&alias_norm)
+                        && is_valid_unit_name(&target_norm)
+                    {
                         out.push((alias_norm, target_norm));
                     }
                 }
@@ -216,6 +239,8 @@ pub struct BridgeState<C: CtlBackend> {
     pub bus_units: Vec<(String, String)>,
     pub aliases: Vec<(String, String)>,
     pub machine_id: String,
+    pub sender_cache: Vec<(String, u32)>,
+    pub pending: VecDeque<(Message, Vec<RawFd>)>,
 }
 
 impl<C: CtlBackend> BridgeState<C> {
@@ -232,7 +257,38 @@ impl<C: CtlBackend> BridgeState<C> {
                 scan_systemd_aliases()
             },
             machine_id: read_machine_id(),
+            sender_cache: Vec::new(),
+            pending: VecDeque::new(),
         }
+    }
+
+    #[cold]
+    fn resolve_caller(&mut self, conn: &mut BusConn, sender: &str) -> u32 {
+        if self.user {
+            return sys::geteuid();
+        }
+        if sender.is_empty() {
+            return u32::MAX;
+        }
+        if let Some(&(_, uid)) = self.sender_cache.iter().find(|(s, _)| s == sender) {
+            return uid;
+        }
+        let pending = &mut self.pending;
+        let uid = conn
+            .get_connection_unix_user_with(sender, |_, m, fds| {
+                for fd in fds {
+                    sys::close_quiet(fd);
+                }
+                pending.push_back((m, Vec::new()));
+            })
+            .unwrap_or(u32::MAX);
+        if self.sender_cache.len() > 256 {
+            self.sender_cache.clear();
+        }
+        if uid != u32::MAX {
+            self.sender_cache.push((sender.to_string(), uid));
+        }
+        uid
     }
 
     #[cold]
@@ -272,6 +328,13 @@ impl<C: CtlBackend> BridgeState<C> {
     #[cold]
     fn unit_ctl_job(&mut self, call: &Message, verb: &str, raw_unit: &str) -> Vec<Message> {
         let unit = self.resolve_unit(raw_unit).to_string();
+        if !is_valid_unit_name(&unit) {
+            return alloc::vec![Message::error_reply(
+                call,
+                "org.freedesktop.DBus.Error.InvalidArgs",
+                "invalid unit name",
+            )];
+        }
         let req = format!("{verb} {unit}");
         match self.ctl.ask(&req) {
             Ok((true, _)) => {
@@ -320,7 +383,7 @@ impl<C: CtlBackend> BridgeState<C> {
     /// Processes a single inbound D-Bus message, returning zero or more messages
     /// (method returns, errors, or signals) to write back onto the bus.
     #[cold]
-    pub fn handle_message(&mut self, msg: &Message) -> Vec<Message> {
+    pub fn handle_message(&mut self, msg: &Message, caller_uid: u32) -> Vec<Message> {
         if msg.msg_type == MsgType::Signal {
             self.handle_signal(msg);
             return Vec::new();
@@ -363,11 +426,11 @@ impl<C: CtlBackend> BridgeState<C> {
         }
 
         if iface == "org.freedesktop.DBus.Properties" {
-            return self.handle_properties(msg, path, member);
+            return self.handle_properties(msg, path, member, caller_uid);
         }
 
         if iface == "org.freedesktop.systemd1.Manager" && path == "/org/freedesktop/systemd1" {
-            return self.handle_manager(msg, member);
+            return self.handle_manager(msg, member, caller_uid);
         }
 
         alloc::vec![Message::error_reply(
@@ -379,6 +442,9 @@ impl<C: CtlBackend> BridgeState<C> {
 
     #[cold]
     fn handle_signal(&mut self, msg: &Message) {
+        if msg.sender.as_deref() != Some("org.freedesktop.DBus") {
+            return;
+        }
         if msg.interface.as_deref() != Some("org.freedesktop.DBus")
             || msg.member.as_deref() != Some("NameOwnerChanged")
         {
@@ -388,12 +454,16 @@ impl<C: CtlBackend> BridgeState<C> {
         let Ok(name) = dec.read_str() else {
             return;
         };
-        let Ok(_old_owner) = dec.read_str() else {
+        let Ok(old_owner) = dec.read_str() else {
             return;
         };
         let Ok(new_owner) = dec.read_str() else {
             return;
         };
+        if !old_owner.is_empty() && name == old_owner && new_owner.is_empty() {
+            self.sender_cache.retain(|(s, _)| s != old_owner);
+            return;
+        }
         if new_owner.is_empty() || name.starts_with(':') {
             return;
         }
@@ -409,7 +479,13 @@ impl<C: CtlBackend> BridgeState<C> {
     }
 
     #[cold]
-    fn handle_properties(&mut self, msg: &Message, path: &str, member: &str) -> Vec<Message> {
+    fn handle_properties(
+        &mut self,
+        msg: &Message,
+        path: &str,
+        member: &str,
+        caller_uid: u32,
+    ) -> Vec<Message> {
         let mut dec = msg.decoder();
         match member {
             "Get" => {
@@ -496,7 +572,16 @@ impl<C: CtlBackend> BridgeState<C> {
                 rep.body = enc.into_vec();
                 alloc::vec![rep]
             }
-            "Set" => alloc::vec![Message::method_return(msg)],
+            "Set" => {
+                if !self.user && caller_uid != 0 {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.AccessDenied",
+                        "root required",
+                    )];
+                }
+                alloc::vec![Message::method_return(msg)]
+            }
             _ => alloc::vec![Message::error_reply(
                 msg,
                 "org.freedesktop.DBus.Error.UnknownMethod",
@@ -506,10 +591,17 @@ impl<C: CtlBackend> BridgeState<C> {
     }
 
     #[cold]
-    fn handle_manager(&mut self, msg: &Message, member: &str) -> Vec<Message> {
+    fn handle_manager(&mut self, msg: &Message, member: &str, caller_uid: u32) -> Vec<Message> {
         let mut dec = msg.decoder();
         match member {
             "StartUnit" | "StopUnit" | "RestartUnit" | "ReloadUnit" => {
+                if !self.user && caller_uid != 0 {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.AccessDenied",
+                        "root required",
+                    )];
+                }
                 let Ok(raw_unit) = dec.read_str() else {
                     return alloc::vec![Message::error_reply(
                         msg,
@@ -530,6 +622,13 @@ impl<C: CtlBackend> BridgeState<C> {
                 self.unit_ctl_job(msg, verb, raw_unit)
             }
             "StartTransientUnit" => {
+                if !self.user && caller_uid != 0 {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.AccessDenied",
+                        "root required",
+                    )];
+                }
                 let Ok(raw_unit) = dec.read_str() else {
                     return alloc::vec![Message::error_reply(
                         msg,
@@ -539,6 +638,13 @@ impl<C: CtlBackend> BridgeState<C> {
                 };
                 let _mode = dec.read_str().unwrap_or("replace");
                 let unit = self.resolve_unit(raw_unit).to_string();
+                if !is_valid_unit_name(&unit) {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "invalid unit name",
+                    )];
+                }
                 // Start an already-known imported unit if it exists; fail fast on unsupported dynamic transient blobs.
                 if self.unit_exists(&unit) {
                     self.unit_ctl_job(msg, "start", raw_unit)
@@ -559,7 +665,7 @@ impl<C: CtlBackend> BridgeState<C> {
                     )];
                 };
                 let unit = self.resolve_unit(raw_unit).to_string();
-                if self.unit_exists(&unit) {
+                if is_valid_unit_name(&unit) && self.unit_exists(&unit) {
                     let mut rep = Message::method_return(msg);
                     rep.signature = String::from("o");
                     let mut enc = Encoder::new(Endian::Little);
@@ -576,16 +682,46 @@ impl<C: CtlBackend> BridgeState<C> {
             }
             "ListUnits" => self.handle_list_units(msg),
             "Reload" => {
+                if !self.user && caller_uid != 0 {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.AccessDenied",
+                        "root required",
+                    )];
+                }
                 let _ = self.ctl.ask("daemon-reload");
                 self.refresh_bus_names();
                 alloc::vec![Message::method_return(msg)]
             }
-            "SetEnvironment" => self.handle_set_env(msg),
+            "SetEnvironment" => {
+                if !self.user && caller_uid != 0 {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.AccessDenied",
+                        "root required",
+                    )];
+                }
+                self.handle_set_env(msg)
+            }
             "UnsetEnvironment" => {
+                if !self.user && caller_uid != 0 {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.AccessDenied",
+                        "root required",
+                    )];
+                }
                 let _ = dec.read_str_array();
                 alloc::vec![Message::method_return(msg)]
             }
             "UnsetAndSetEnvironment" => {
+                if !self.user && caller_uid != 0 {
+                    return alloc::vec![Message::error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.AccessDenied",
+                        "root required",
+                    )];
+                }
                 let _ = dec.read_str_array();
                 self.handle_set_env_from_dec(msg, &mut dec)
             }
@@ -599,6 +735,9 @@ impl<C: CtlBackend> BridgeState<C> {
 
     #[cold]
     fn unit_exists(&mut self, unit: &str) -> bool {
+        if !is_valid_unit_name(unit) {
+            return false;
+        }
         let req = format!("status {unit}");
         matches!(self.ctl.ask(&req), Ok((true, payload)) if payload.lines().any(|l| l.split('\t').next() == Some(unit)))
     }
@@ -608,6 +747,9 @@ impl<C: CtlBackend> BridgeState<C> {
         let Some(unit) = unit_from_object_path(obj_path) else {
             return ("inactive", "dead");
         };
+        if !is_valid_unit_name(&unit) {
+            return ("inactive", "dead");
+        }
         let req = format!("status {unit}");
         let Ok((true, payload)) = self.ctl.ask(&req) else {
             return ("inactive", "dead");
@@ -879,6 +1021,7 @@ pub fn run(args: &[&str], user_default: bool, ctl_default: Option<&[u8]>) -> i32
 
     let mut events = [sys::EpollEvent { events: 0, data: 0 }; 8];
     let mut sigbuf = [0u8; 128];
+    let mut shutdown = false;
     while let Ok(n) = sys::epoll_wait(epfd, &mut events, -1) {
         for ev in &events[..n] {
             if ev.data == 1 {
@@ -893,28 +1036,50 @@ pub fn run(args: &[&str], user_default: bool, ctl_default: Option<&[u8]>) -> i32
                         for fd in fds {
                             sys::close_quiet(fd);
                         }
-                        let outbound = state.handle_message(&msg);
-                        for mut out in outbound {
-                            let _ = conn.send_msg(&mut out, &[]);
-                        }
-                        while let Ok(Some((more, mfds))) = conn.try_pop_buffered() {
-                            for fd in mfds {
-                                sys::close_quiet(fd);
-                            }
-                            let outbound = state.handle_message(&more);
-                            for mut out in outbound {
-                                let _ = conn.send_msg(&mut out, &[]);
+                        state.pending.push_back((msg, Vec::new()));
+                        loop {
+                            match conn.try_pop_buffered() {
+                                Ok(Some((more, mfds))) => {
+                                    for fd in mfds {
+                                        sys::close_quiet(fd);
+                                    }
+                                    state.pending.push_back((more, Vec::new()));
+                                }
+                                Ok(None) | Err(WireErr::OversizedDropped) => break,
+                                Err(_) => {
+                                    shutdown = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                    Err(WireErr::Sys(Errno::AGAIN)) | Err(WireErr::Sys(Errno::INTR)) => {}
+                    Err(WireErr::OversizedDropped) => {}
+                    Err(WireErr::Sys(Errno::AGAIN | Errno::INTR)) => {}
                     Err(_) => {
-                        sys::close_quiet(epfd);
-                        sys::close_quiet(sigfd);
-                        return 1;
+                        shutdown = true;
                     }
                 }
             }
+        }
+        while let Some((msg, in_fds)) = state.pending.pop_front() {
+            for fd in in_fds {
+                sys::close_quiet(fd);
+            }
+            let caller_uid = if msg.msg_type == MsgType::MethodCall && !state.user {
+                let sender = msg.sender.as_deref().unwrap_or("");
+                state.resolve_caller(&mut conn, sender)
+            } else {
+                0
+            };
+            let outbound = state.handle_message(&msg, caller_uid);
+            for mut out in outbound {
+                let _ = conn.send_msg(&mut out, &[]);
+            }
+        }
+        if shutdown {
+            sys::close_quiet(epfd);
+            sys::close_quiet(sigfd);
+            return 1;
         }
     }
     sys::close_quiet(epfd);
@@ -975,7 +1140,7 @@ mod tests {
         enc.write_str("replace");
         start_call.body = enc.into_vec();
 
-        let out = bridge.handle_message(&start_call);
+        let out = bridge.handle_message(&start_call, 0);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].msg_type, MsgType::MethodReturn);
         assert_eq!(out[0].reply_serial, Some(5));
@@ -1001,7 +1166,7 @@ mod tests {
         menc.write_str("nope.service");
         menc.write_str("replace");
         missing.body = menc.into_vec();
-        let err_out = bridge.handle_message(&missing);
+        let err_out = bridge.handle_message(&missing, 0);
         assert_eq!(err_out.len(), 1);
         assert_eq!(err_out[0].msg_type, MsgType::Error);
         assert_eq!(
@@ -1009,20 +1174,21 @@ mod tests {
             Some("org.freedesktop.systemd1.NoSuchUnit")
         );
 
-        // NameOwnerChanged -> bus-ready polkit
+        // NameOwnerChanged from org.freedesktop.DBus -> bus-ready polkit
         let mut noc = Message::signal(
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         );
         noc.serial = 7;
+        noc.sender = Some(String::from("org.freedesktop.DBus"));
         noc.signature = String::from("sss");
         let mut nenc = Encoder::new(Endian::Little);
         nenc.write_str("org.freedesktop.PolicyKit1");
         nenc.write_str("");
         nenc.write_str(":1.44");
         noc.body = nenc.into_vec();
-        assert!(bridge.handle_message(&noc).is_empty());
+        assert!(bridge.handle_message(&noc, 0).is_empty());
         assert!(bridge.ctl.calls.iter().any(|c| c == "bus-ready polkit"));
     }
 
@@ -1041,7 +1207,7 @@ mod tests {
             "Ping",
         );
         ping.serial = 1;
-        let p_out = bridge.handle_message(&ping);
+        let p_out = bridge.handle_message(&ping, 1000);
         assert_eq!(p_out.len(), 1);
         assert_eq!(p_out[0].msg_type, MsgType::MethodReturn);
 
@@ -1059,12 +1225,85 @@ mod tests {
             a.write_str("DISPLAY=:0");
         });
         set_env.body = enc.into_vec();
-        let e_out = bridge.handle_message(&set_env);
+        let e_out = bridge.handle_message(&set_env, 1000);
         assert_eq!(e_out[0].msg_type, MsgType::MethodReturn);
         assert!(bridge
             .ctl
             .calls
             .iter()
             .any(|c| c == "import-env WAYLAND_DISPLAY=wayland-0 DISPLAY=:0"));
+    }
+
+    #[test]
+    fn system_bridge_denies_non_root_spoofed_signal_and_bad_unit_names() {
+        let ctl = FakeCtl {
+            calls: Vec::new(),
+            bus_names_payload: String::from("polkit\torg.freedesktop.PolicyKit1\n"),
+        };
+        let mut bridge = BridgeState::new(false, ctl);
+        bridge.refresh_bus_names();
+
+        // Non-root (uid 1000) denied on every mutating Manager and Properties.Set call.
+        for member in ["StartUnit", "StopUnit", "RestartUnit", "ReloadUnit", "StartTransientUnit"] {
+            let mut m = Message::method_call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", member);
+            m.serial = 10;
+            m.signature = String::from("ss");
+            let mut enc = Encoder::new(Endian::Little);
+            enc.write_str("polkit.service");
+            enc.write_str("replace");
+            m.body = enc.into_vec();
+            let out = bridge.handle_message(&m, 1000);
+            assert_eq!(out[0].error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"), "{member}");
+        }
+        let reload = Message::method_call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Reload");
+        assert_eq!(bridge.handle_message(&reload, 1000)[0].error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"));
+
+        for member in ["SetEnvironment", "UnsetEnvironment", "UnsetAndSetEnvironment"] {
+            let mut m = Message::method_call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", member);
+            m.serial = 11;
+            let out = bridge.handle_message(&m, 1000);
+            assert_eq!(out[0].error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"), "{member}");
+        }
+        let pset = Message::method_call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Properties", "Set");
+        assert_eq!(bridge.handle_message(&pset, 1000)[0].error_name.as_deref(), Some("org.freedesktop.DBus.Error.AccessDenied"));
+
+        // Non-root read-only calls remain allowed.
+        let mut gu = Message::method_call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "GetUnit");
+        gu.serial = 12;
+        let mut genc = Encoder::new(Endian::Little);
+        genc.write_str("polkit.service");
+        gu.body = genc.into_vec();
+        assert_eq!(bridge.handle_message(&gu, 1000)[0].msg_type, MsgType::MethodReturn);
+
+        // Control-line injection unit name is rejected before ctl.ask.
+        let mut inj = Message::method_call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartUnit");
+        inj.serial = 13;
+        let mut ienc = Encoder::new(Endian::Little);
+        ienc.write_str("polkit\npoweroff");
+        ienc.write_str("replace");
+        inj.body = ienc.into_vec();
+        assert_eq!(bridge.handle_message(&inj, 0)[0].error_name.as_deref(), Some("org.freedesktop.DBus.Error.InvalidArgs"));
+        assert!(!bridge.ctl.calls.iter().any(|c| c.contains("poweroff")));
+
+        // Spoofed NameOwnerChanged (non-org.freedesktop.DBus sender or None) is ignored.
+        for spoof_sender in [None, Some(":1.77")] {
+            let mut noc = Message::signal("/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged");
+            noc.serial = 14;
+            noc.sender = spoof_sender.map(String::from);
+            noc.signature = String::from("sss");
+            let mut nenc = Encoder::new(Endian::Little);
+            nenc.write_str("org.freedesktop.PolicyKit1");
+            nenc.write_str("");
+            nenc.write_str(":1.44");
+            noc.body = nenc.into_vec();
+            assert!(bridge.handle_message(&noc, 0).is_empty());
+        }
+        assert!(!bridge.ctl.calls.iter().any(|c| c == "bus-ready polkit"));
+
+        // resolve_caller in system mode fails closed on empty sender.
+        let [s_a, s_b] = sys::socketpair(sys::SOCK_STREAM).unwrap();
+        let mut dummy_conn = BusConn::from_fd(s_a);
+        assert_eq!(bridge.resolve_caller(&mut dummy_conn, ""), u32::MAX);
+        sys::close_quiet(s_b);
     }
 }
