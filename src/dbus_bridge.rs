@@ -879,10 +879,7 @@ pub fn run(args: &[&str], user_default: bool, ctl_default: Option<&[u8]>) -> i32
 
     let mut events = [sys::EpollEvent { events: 0, data: 0 }; 8];
     let mut sigbuf = [0u8; 128];
-    loop {
-        let Ok(n) = sys::epoll_wait(epfd, &mut events, -1) else {
-            break;
-        };
+    while let Ok(n) = sys::epoll_wait(epfd, &mut events, -1) {
         for ev in &events[..n] {
             if ev.data == 1 {
                 let _ = sys::read(sigfd, &mut sigbuf);

@@ -111,6 +111,7 @@ pub mod nr {
     pub const FSETXATTR: usize = 190;
     pub const GETXATTR: usize = 191;
     pub const LGETXATTR: usize = 192;
+    pub const PIDFD_OPEN: usize = 434;
 }
 
 // The `syscall` instruction, one wrapper per arity. A result in
@@ -438,6 +439,22 @@ pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 pub const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
 
 pub const TIOCSCTTY: usize = 0x540e;
+pub const DRM_IOCTL_SET_MASTER: usize = 0x641e;
+pub const DRM_IOCTL_DROP_MASTER: usize = 0x641f;
+pub const EVIOCREVOKE: usize = 0x4004_4591;
+pub const VT_OPENQRY: usize = 0x5600;
+pub const VT_SETMODE: usize = 0x5602;
+pub const VT_GETSTATE: usize = 0x5603;
+pub const VT_RELDISP: usize = 0x5605;
+pub const VT_ACTIVATE: usize = 0x5606;
+pub const VT_WAITACTIVE: usize = 0x5607;
+pub const VT_AUTO: u8 = 0;
+pub const VT_PROCESS: u8 = 1;
+pub const VT_ACKACQ: usize = 2;
+pub const KDSETMODE: usize = 0x4B3A;
+pub const KD_TEXT: usize = 0;
+pub const KD_GRAPHICS: usize = 1;
+pub const KDSKBMODE: usize = 0x4B45;
 pub const SIOCGIFFLAGS: usize = 0x8913;
 pub const SIOCSIFFLAGS: usize = 0x8914;
 pub const IFF_UP: u16 = 0x1;
@@ -502,11 +519,14 @@ pub const SIZEOF_MSGHDR: usize = 56;
 pub const SIZEOF_CMSGHDR: usize = 16;
 pub const SIZEOF_STAT: usize = 144;
 pub const SIZEOF_STATFS: usize = 120;
+pub const SIZEOF_VT_MODE: usize = 8;
+pub const SIZEOF_VT_STAT: usize = 6;
 pub const IFNAMSIZ: usize = 16;
 /// Byte offsets of fields in x86_64 `struct stat`.
 pub const STAT_OFF_MODE: usize = 24;
 pub const STAT_OFF_UID: usize = 28;
 pub const STAT_OFF_GID: usize = 32;
+pub const STAT_OFF_RDEV: usize = 40;
 pub const STAT_OFF_SIZE: usize = 48;
 /// Byte offsets of fields in `struct linux_dirent64`.
 pub const DIRENT64_OFF_RECLEN: usize = 16;
@@ -539,6 +559,26 @@ const _: () = assert!(core::mem::size_of::<IfReq>() == SIZEOF_IFREQ);
 const _: () = assert!(core::mem::size_of::<Timespec>() == 16);
 const _: () = assert!(core::mem::size_of::<MsgHdr>() == SIZEOF_MSGHDR);
 const _: () = assert!(core::mem::size_of::<CMsgHdr>() == SIZEOF_CMSGHDR);
+const _: () = assert!(core::mem::size_of::<VtMode>() == SIZEOF_VT_MODE);
+const _: () = assert!(core::mem::size_of::<VtStat>() == SIZEOF_VT_STAT);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VtMode {
+    pub mode: u8,
+    pub waitv: u8,
+    pub relsig: i16,
+    pub acqsig: i16,
+    pub frsig: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VtStat {
+    pub v_active: u16,
+    pub v_signal: u16,
+    pub v_state: u16,
+}
 
 #[repr(C)]
 pub struct MsgHdr {
@@ -754,6 +794,10 @@ pub fn dup3(old: RawFd, new: RawFd) -> Res<()> {
     unsafe { ck(sc3(nr::DUP3, old as usize, new as usize, 0)) }.map(|_| ())
 }
 
+pub fn fcntl_dupfd_cloexec(fd: RawFd, min_fd: i32) -> Res<RawFd> {
+    unsafe { ck(sc3(nr::FCNTL, fd as usize, F_DUPFD_CLOEXEC, min_fd as usize)) }.map(|v| v as RawFd)
+}
+
 pub fn pipe2() -> Res<[RawFd; 2]> {
     let mut fds = [0i32; 2];
     unsafe { ck(sc2(nr::PIPE2, fds.as_mut_ptr() as usize, (o::CLOEXEC | o::NONBLOCK) as usize))? };
@@ -768,14 +812,20 @@ pub struct Stat {
     pub size: u64,
     pub ino: u64,
     pub dev: u64,
+    pub rdev: u64,
 }
 
 impl Stat {
     pub const DIR: u32 = 0o040000;
+    pub const CHR: u32 = 0o020000;
+    pub const FIFO: u32 = 0o010000;
     pub const LNK: u32 = 0o120000;
     pub const REG: u32 = 0o100000;
     pub fn is_dir(&self) -> bool {
         self.mode & 0o170000 == Self::DIR
+    }
+    pub fn is_char(&self) -> bool {
+        self.mode & 0o170000 == Self::CHR
     }
     pub fn is_symlink(&self) -> bool {
         self.mode & 0o170000 == Self::LNK
@@ -809,6 +859,7 @@ pub fn fstatat_in(dirfd: RawFd, path: &[u8], flags: i32) -> Res<Stat> {
         size: u64_at(STAT_OFF_SIZE),
         ino: b[1],
         dev: b[0],
+        rdev: u64_at(STAT_OFF_RDEV),
     })
 }
 
@@ -842,7 +893,15 @@ pub fn fs_flags(path: &[u8]) -> Res<u64> {
 pub fn fstat(fd: RawFd) -> Res<Stat> {
     let mut b = [0u64; SIZEOF_STAT / 8];
     unsafe { ck(sc2(nr::FSTAT, fd as usize, b.as_mut_ptr() as usize))? };
-    Ok(Stat { mode: b[3] as u32, uid: (b[3] >> 32) as u32, gid: b[4] as u32, size: b[6], ino: b[1], dev: b[0] })
+    Ok(Stat {
+        mode: b[3] as u32,
+        uid: (b[3] >> 32) as u32,
+        gid: b[4] as u32,
+        size: b[6],
+        ino: b[1],
+        dev: b[0],
+        rdev: b[STAT_OFF_RDEV / 8],
+    })
 }
 
 pub struct DirEnt {
@@ -1099,6 +1158,16 @@ pub const fn makedev(major: u32, minor: u32) -> u64 {
         | (((major as u64) & 0xfff) << 8)
         | (((minor as u64) & !0xff) << 12)
         | (((major as u64) & !0xfff) << 32)
+}
+
+#[inline]
+pub const fn major(dev: u64) -> u32 {
+    (((dev & 0x0000_0000_000f_ff00) >> 8) | ((dev & 0xffff_f000_0000_0000) >> 32)) as u32
+}
+
+#[inline]
+pub const fn minor(dev: u64) -> u32 {
+    ((dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12)) as u32
 }
 
 /// `mknodat(2)` for character or block device nodes (`mode_type` includes `S_IFCHR`/`S_IFBLK`).
@@ -1706,6 +1775,15 @@ pub fn clock_nanosleep(clk: i32, ns: u64) {
 ///
 /// # Safety
 /// `stack_top`, `ctx`, and `ctid` must remain valid until `*ctid` becomes `0`.
+/// Classic `fork(2)` via `clone(SIGCHLD, 0)`. Caller must only invoke
+/// async-signal-safe syscalls in the child before `execve` / `exit_group`.
+///
+/// # Safety
+/// Safe only in single-threaded or async-signal-safe child paths before `execve`.
+pub unsafe fn fork() -> Res<i32> {
+    ck(sc5(nr::CLONE, SIGCHLD as usize, 0, 0, 0, 0)).map(|v| v as i32)
+}
+
 #[inline(never)]
 pub unsafe fn clone_vm_async(
     stack_top: *mut u8,
@@ -1996,6 +2074,10 @@ pub fn ioctl_us(fd: RawFd, req: usize, arg: usize) -> Res<usize> {
     unsafe { ck(sc3(nr::IOCTL, fd as usize, req, arg)) }
 }
 
+pub fn pidfd_open(pid: i32, flags: u32) -> Res<RawFd> {
+    unsafe { ck(sc2(nr::PIDFD_OPEN, pid as usize, flags as usize)) }.map(|v| v as RawFd)
+}
+
 /// Tests only: whether `fd` still refers to the file `was` describes. Other
 /// test threads may reuse a closed descriptor's number at once, so "closed"
 /// is "EBADF, or now some other file".
@@ -2103,5 +2185,14 @@ mod tests {
         assert_eq!(mkdirs_nofollow(b"/", 0o755, None), Err(Errno::INVAL));
         assert_eq!(mkdirs_nofollow(b"", 0o755, None), Err(Errno::INVAL));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dev_t_major_minor_makedev_roundtrip() {
+        for &(maj, min) in &[(0u32, 0u32), (1, 3), (13, 64), (13, 321), (226, 0), (0x12345, 0x6789a)] {
+            let d = makedev(maj, min);
+            assert_eq!(major(d), maj);
+            assert_eq!(minor(d), min);
+        }
     }
 }

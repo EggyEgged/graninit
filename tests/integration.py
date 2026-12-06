@@ -2846,6 +2846,462 @@ sockets = [{ listen = "unixgram:/run/test-dev-log", mode = "0666", name = "syslo
         m.stop()
 
 
+def user_mode_percent_t_socket(t):
+    """User mode expands %t in sockets/create_dirs and exports default DBUS_SESSION_BUS_ADDRESS."""
+    import stat as pystat
+    is_root = os.geteuid() == 0
+    if is_root and not real_root():
+        t.info("skipped: switching users needs root of the initial user namespace")
+        return
+    base = os.path.join(WORK, "user_pct_t")
+    shutil.rmtree(base, ignore_errors=True)
+    runtime, conf, state, marks = (os.path.join(base, d) for d in ("run", "config", "state", "marks"))
+    uid = 1000 if is_root else os.geteuid()
+    gid = 1000 if is_root else os.getegid()
+    for d in (runtime, conf, state, marks, f"{conf}/graninit/services.d"):
+        os.makedirs(d, exist_ok=True)
+        if is_root:
+            os.chown(d, uid, gid)
+    os.chmod(base, 0o755)
+    os.chmod(runtime, 0o700)
+    if is_root:
+        os.chown(f"{conf}/graninit", uid, gid)
+    bb = BUSYBOX
+    sh = BUSYBOX
+    write(f"{conf}/graninit/graninit.conf", "[graninit]\n")
+    write(
+        f"{conf}/graninit/services.d/10-sock.gran",
+        f'[socks]\nexec = ["{sh}", "sh", "-c", "printf \'%s\' \\"$DBUS_SESSION_BUS_ADDRESS\\" > {marks}/dbus_addr; exec {bb} sleep 30"]\n'
+        'create_dirs = ["%t/appdir"]\n'
+        'sockets = [{ listen = "unix:%t/app.sock", mode = "0600", name = "app" }]\n',
+    )
+    if is_root:
+        os.chown(f"{conf}/graninit/graninit.conf", uid, gid)
+        os.chown(f"{conf}/graninit/services.d/10-sock.gran", uid, gid)
+
+    env = {
+        "HOME": base,
+        "USER": "u1000",
+        "XDG_RUNTIME_DIR": runtime,
+        "XDG_CONFIG_HOME": conf,
+        "XDG_STATE_HOME": state,
+        "PATH": "/bin:/usr/bin",
+    }
+    prefix = ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "env", "-i"] if is_root else ["env", "-i"]
+    bin_path = BIN
+    sup = subprocess.Popen(
+        prefix + [f"{k}={v}" for k, v in env.items()] + [bin_path, "--user"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        sock_path = f"{runtime}/app.sock"
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(sock_path):
+            if sup.poll() is not None:
+                raise Fail(f"user supervisor exited early: {sup.stderr.read().decode()}")
+            time.sleep(0.02)
+        check(os.path.exists(sock_path) and pystat.S_ISSOCK(os.lstat(sock_path).st_mode), f"missing %t socket: {sock_path}")
+
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(sock_path)
+        c.close()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(f"{marks}/dbus_addr"):
+            time.sleep(0.02)
+        check(os.path.exists(f"{marks}/dbus_addr"), "socket activation did not spawn user unit")
+        check(os.path.isdir(f"{runtime}/appdir"), f"missing %t/appdir in {runtime}")
+        got_dbus = open(f"{marks}/dbus_addr").read().strip()
+        check(got_dbus == f"unix:path={runtime}/bus", f"unexpected DBUS_SESSION_BUS_ADDRESS: {got_dbus!r}")
+
+        ex = subprocess.run(
+            prefix + [f"{k}={v}" for k, v in env.items()] + [bin_path, "--user", "exit"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        check(ex.returncode == 0, f"user exit failed: {ex.stderr}")
+        sup.wait(timeout=5)
+        check(sup.returncode == 0, f"user supervisor rc={sup.returncode}")
+    finally:
+        if sup.poll() is None:
+            sup.kill()
+            sup.wait()
+
+
+def logind_session_and_user_lifecycle(_t):
+    """Cold graninit logind owns org.freedesktop.login1, writes /run/systemd, guards TakeDevice, and dispatches PowerOff."""
+    import array
+    import selectors
+    import struct
+    import threading
+
+    base = os.path.join(WORK, "logind_m3")
+    shutil.rmtree(base, ignore_errors=True)
+    os.makedirs(base, exist_ok=True)
+    bus_sock = f"{base}/system_bus.sock"
+    ctl_sock = f"{base}/ctl.sock"
+    state_root = f"{base}/run-systemd"
+    rt_root = f"{base}/run-user"
+
+    def align8(n):
+        return (n + 7) & ~7
+
+    def dbus_str(s):
+        b = s.encode()
+        return struct.pack("<I", len(b)) + b + b"\x00"
+
+    def dbus_variant_u32(v):
+        return b"\x01u\x00" + struct.pack("<I", v)
+
+    def dbus_variant_str(s):
+        return b"\x01s\x00" + dbus_str(s)
+
+    def dbus_variant_sig(s):
+        b = s.encode()
+        return b"\x01g\x00" + bytes([len(b)]) + b + b"\x00"
+
+    def encode_msg(mtype, serial, dest=None, path=None, iface=None, member=None, sender=None, reply_serial=None, sig="", body=b""):
+        hdr = bytearray()
+        def field(code, val):
+            while len(hdr) % 8:
+                hdr.append(0)
+            hdr.append(code)
+            hdr.extend(val)
+        if path is not None:
+            field(1, b"\x01o\x00" + dbus_str(path))
+        if iface is not None:
+            field(2, dbus_variant_str(iface))
+        if member is not None:
+            field(3, dbus_variant_str(member))
+        if reply_serial is not None:
+            field(5, dbus_variant_u32(reply_serial))
+        if dest is not None:
+            field(6, dbus_variant_str(dest))
+        if sender is not None:
+            field(7, dbus_variant_str(sender))
+        if sig:
+            field(8, dbus_variant_sig(sig))
+        hdr_arr = struct.pack("<I", len(hdr)) + bytes(hdr)
+        out = struct.pack("<BBBBII", ord("l"), mtype, 0, 1, len(body), serial) + hdr_arr
+        while len(out) % 8:
+            out += b"\x00"
+        return out + body
+
+    def parse_msg_hdr(raw):
+        body_len, serial, arr_len = struct.unpack_from("<III", raw, 4)
+        total = align8(16 + arr_len) + body_len
+        if len(raw) < total:
+            return None
+        pkt = raw[:total]
+        off = 16
+        arr_end = 16 + arr_len
+        fields = {}
+        while off < arr_end:
+            off = align8(off)
+            if off >= arr_end:
+                break
+            code = pkt[off]
+            off += 1
+            slen = pkt[off]
+            vsig = pkt[off + 1 : off + 1 + slen].decode()
+            off += 1 + slen + 1
+            if vsig in ("s", "o"):
+                while off % 4:
+                    off += 1
+                l = struct.unpack_from("<I", pkt, off)[0]
+                fields[code] = pkt[off + 4 : off + 4 + l].decode()
+                off += 4 + l + 1
+            elif vsig == "u":
+                while off % 4:
+                    off += 1
+                fields[code] = struct.unpack_from("<I", pkt, off)[0]
+                off += 4
+            elif vsig == "g":
+                l = pkt[off]
+                fields[code] = pkt[off + 1 : off + 1 + l].decode()
+                off += 1 + l + 1
+        body = pkt[align8(arr_end) :]
+        return pkt[1], serial, fields, body, total
+
+    # Minimal D-Bus router + control socket server.
+    bus_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bus_srv.bind(bus_sock)
+    bus_srv.listen(8)
+    ctl_srv = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    ctl_srv.bind(ctl_sock)
+    ctl_srv.listen(4)
+    ctl_cmds = []
+    stop_flag = threading.Event()
+    owners = {}
+    peers = {}
+    peer_seq = [0]
+    bserial = [1]
+
+    def send_with_fds(sock, data, fds):
+        cmsg = []
+        if fds:
+            cmsg = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))]
+        sock.sendmsg([data], cmsg)
+
+    def router_loop():
+        sel = selectors.DefaultSelector()
+        sel.register(bus_srv, selectors.EVENT_READ, "bus_srv")
+        sel.register(ctl_srv, selectors.EVENT_READ, "ctl_srv")
+        while not stop_flag.is_set():
+            for key, _ in sel.select(timeout=0.05):
+                if key.data == "bus_srv":
+                    c, _ = bus_srv.accept()
+                    peer_seq[0] += 1
+                    peers[c] = {"name": f":1.{peer_seq[0]}", "authed": False, "buf": bytearray(), "fds": []}
+                    sel.register(c, selectors.EVENT_READ, c)
+                elif key.data == "ctl_srv":
+                    c, _ = ctl_srv.accept()
+                    cmd = c.recv(4096).decode(errors="ignore").strip()
+                    ctl_cmds.append(cmd)
+                    c.sendall(b"ok\n")
+                    c.close()
+                else:
+                    c = key.data
+                    st = peers.get(c)
+                    if not st:
+                        continue
+                    data, ancdata, _, _ = c.recvmsg(65536, socket.CMSG_SPACE(16 * 4))
+                    for c_lvl, c_typ, c_data in ancdata:
+                        if c_lvl == socket.SOL_SOCKET and c_typ == socket.SCM_RIGHTS:
+                            arr = array.array("i")
+                            arr.frombytes(c_data[: len(c_data) - (len(c_data) % arr.itemsize)])
+                            st["fds"].extend(arr)
+                    if not data:
+                        sel.unregister(c)
+                        peers.pop(c, None)
+                        c.close()
+                        continue
+                    st["buf"].extend(data)
+                    if not st["authed"]:
+                        while b"\r\n" in st["buf"]:
+                            idx = st["buf"].index(b"\r\n")
+                            line = bytes(st["buf"][:idx]).lstrip(b"\x00")
+                            del st["buf"][: idx + 2]
+                            if line.startswith(b"AUTH"):
+                                c.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                            elif line == b"NEGOTIATE_UNIX_FD":
+                                c.sendall(b"AGREE_UNIX_FD\r\n")
+                            elif line == b"BEGIN":
+                                st["authed"] = True
+                                break
+                    if st["authed"]:
+                        while len(st["buf"]) >= 16:
+                            parsed = parse_msg_hdr(bytes(st["buf"]))
+                            if not parsed:
+                                break
+                            mtype, mser, fields, mbody, consumed = parsed
+                            raw_pkt = bytes(st["buf"][:consumed])
+                            del st["buf"][:consumed]
+                            n_fds = fields.get(9, 0)
+                            mfds = st["fds"][:n_fds]
+                            del st["fds"][:n_fds]
+                            dest = fields.get(6, "")
+                            iface = fields.get(2, "")
+                            member = fields.get(3, "")
+                            if dest == "org.freedesktop.DBus":
+                                bserial[0] += 1
+                                rs = bserial[0]
+                                if member == "Hello":
+                                    rep = encode_msg(2, rs, dest=st["name"], sender="org.freedesktop.DBus", reply_serial=mser, sig="s", body=dbus_str(st["name"]))
+                                elif member == "RequestName":
+                                    l = struct.unpack_from("<I", mbody, 0)[0]
+                                    wname = mbody[4 : 4 + l].decode()
+                                    owners[wname] = c
+                                    rep = encode_msg(2, rs, dest=st["name"], sender="org.freedesktop.DBus", reply_serial=mser, sig="u", body=struct.pack("<I", 1))
+                                elif member == "GetConnectionUnixUser":
+                                    rep = encode_msg(2, rs, dest=st["name"], sender="org.freedesktop.DBus", reply_serial=mser, sig="u", body=struct.pack("<I", 0))
+                                elif member == "GetConnectionUnixProcessID":
+                                    rep = encode_msg(2, rs, dest=st["name"], sender="org.freedesktop.DBus", reply_serial=mser, sig="u", body=struct.pack("<I", os.getpid()))
+                                else:
+                                    rep = encode_msg(2, rs, dest=st["name"], sender="org.freedesktop.DBus", reply_serial=mser)
+                                c.sendall(rep)
+                            else:
+                                target = owners.get(dest) or next((s for s, ps in peers.items() if ps["name"] == dest), None)
+                                if target:
+                                    # Inject actual sender (:1.x) if absent by re-encoding header cleanly.
+                                    b_msg = encode_msg(
+                                        mtype,
+                                        mser,
+                                        dest=dest or None,
+                                        path=fields.get(1),
+                                        iface=iface or None,
+                                        member=member or None,
+                                        sender=st["name"],
+                                        reply_serial=fields.get(5),
+                                        sig=fields.get(8, ""),
+                                        body=mbody,
+                                    )
+                                    # Preserve unix_fds header field when passing fds.
+                                    if mfds:
+                                        hdr = bytearray()
+                                        def add_f(code, val):
+                                            while len(hdr) % 8:
+                                                hdr.append(0)
+                                            hdr.append(code)
+                                            hdr.extend(val)
+                                        for code, vsig, val in [
+                                            (1, b"\x01o\x00" + dbus_str(fields.get(1, "")), fields.get(1)),
+                                            (2, dbus_variant_str(iface), iface),
+                                            (3, dbus_variant_str(member), member),
+                                            (5, dbus_variant_u32(fields.get(5, 0)), fields.get(5)),
+                                            (6, dbus_variant_str(dest), dest),
+                                            (7, dbus_variant_str(st["name"]), st["name"]),
+                                            (8, dbus_variant_sig(fields.get(8, "")), fields.get(8)),
+                                            (9, dbus_variant_u32(len(mfds)), len(mfds)),
+                                        ]:
+                                            if val is not None and val != "":
+                                                add_f(code, vsig)
+                                        hdr_arr = struct.pack("<I", len(hdr)) + bytes(hdr)
+                                        b_msg = struct.pack("<BBBBII", ord("l"), mtype, 0, 1, len(mbody), mser) + hdr_arr
+                                        while len(b_msg) % 8:
+                                            b_msg += b"\x00"
+                                        b_msg += mbody
+                                    send_with_fds(target, b_msg, mfds)
+                                    for fd in mfds:
+                                        os.close(fd)
+                                else:
+                                    for fd in mfds:
+                                        os.close(fd)
+        sel.close()
+
+    thr = threading.Thread(target=router_loop, daemon=True)
+    thr.start()
+    logind_proc = subprocess.Popen(
+        [
+            BIN,
+            "logind",
+            f"--bus=unix:path={bus_sock}",
+            f"--ctl={ctl_sock}",
+            f"--state-root={state_root}",
+            f"--runtime-root={rt_root}",
+            "--no-user-mgr",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(f"{state_root}/seats/seat0"):
+            if logind_proc.poll() is not None:
+                raise Fail(f"logind exited early: {logind_proc.stderr.read().decode()}")
+            time.sleep(0.02)
+        check(os.path.exists(f"{state_root}/seats/seat0"), "logind did not write initial seat0 state")
+
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.connect(bus_sock)
+        cli.sendall(b"\x00AUTH EXTERNAL 30\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n")
+        auth_buf = b""
+        while auth_buf.count(b"\r\n") < 2:
+            auth_buf += cli.recv(4096)
+        check(b"AGREE_UNIX_FD" in auth_buf, f"unix fd neg failed: {auth_buf!r}")
+
+        cbuf = bytearray()
+        cfds = []
+        cserial = [1]
+
+        def call_dbus(dest, path, iface, member, sig="", body=b""):
+            cserial[0] += 1
+            ser = cserial[0]
+            cli.sendall(encode_msg(1, ser, dest=dest, path=path, iface=iface, member=member, sig=sig, body=body))
+            while True:
+                while len(cbuf) >= 16:
+                    p = parse_msg_hdr(bytes(cbuf))
+                    if p:
+                        mtype, _, fields, rbody, cons = p
+                        del cbuf[:cons]
+                        if mtype in (2, 3) and fields.get(5) == ser:
+                            return mtype, fields, rbody
+                    else:
+                        break
+                d, anc, _, _ = cli.recvmsg(65536, socket.CMSG_SPACE(16 * 4))
+                for c_lvl, c_typ, c_data in anc:
+                    if c_lvl == socket.SOL_SOCKET and c_typ == socket.SCM_RIGHTS:
+                        arr = array.array("i")
+                        arr.frombytes(c_data[: len(c_data) - (len(c_data) % arr.itemsize)])
+                        cfds.extend(arr)
+                if not d:
+                    raise Fail("dbus connection closed")
+                cbuf.extend(d)
+
+        mtype, _, _ = call_dbus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello")
+        check(mtype == 2, "client Hello failed")
+
+        def write_body_str(buf, s):
+            while len(buf) % 4:
+                buf.append(0)
+            buf.extend(dbus_str(s))
+
+        # CreateSession for uid 65534
+        cbody = bytearray()
+        cbody.extend(struct.pack("<II", 65534, os.getpid()))
+        write_body_str(cbody, "login")
+        write_body_str(cbody, "wayland")
+        write_body_str(cbody, "user")
+        write_body_str(cbody, "KDE")
+        write_body_str(cbody, "seat0")
+        while len(cbody) % 4:
+            cbody.append(0)
+        cbody.extend(struct.pack("<I", 2))
+        write_body_str(cbody, "tty2")
+        write_body_str(cbody, "")
+        while len(cbody) % 4:
+            cbody.append(0)
+        cbody.extend(struct.pack("<I", 0))
+        write_body_str(cbody, "")
+        write_body_str(cbody, "")
+        while len(cbody) % 4:
+            cbody.append(0)
+        cbody.extend(struct.pack("<I", 0))
+        while len(cbody) % 8:
+            cbody.append(0)
+        mtype, rfields, rbody = call_dbus(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "CreateSession",
+            "uusssssussbssa(sv)",
+            bytes(cbody),
+        )
+        check(mtype == 2, f"CreateSession failed: mtype={mtype} fields={rfields} body={rbody!r}")
+        sess_txt = open(f"{state_root}/sessions/s1").read()
+        check("UID=65534\n" in sess_txt and "SEAT=seat0\n" in sess_txt, f"bad session state: {sess_txt!r}")
+        check(os.path.isdir(f"{rt_root}/65534"), f"missing runtime dir {rt_root}/65534")
+
+        # TakeControl + rejected non-DRM/evdev TakeDevice(1, 3)
+        mtype, _, _ = call_dbus("org.freedesktop.login1", "/org/freedesktop/login1/session/s1", "org.freedesktop.login1.Session", "TakeControl", "b", struct.pack("<I", 0))
+        check(mtype == 2, "TakeControl failed")
+        mtype, fields, _ = call_dbus("org.freedesktop.login1", "/org/freedesktop/login1/session/s1", "org.freedesktop.login1.Session", "TakeDevice", "uu", struct.pack("<II", 1, 3))
+        check(mtype == 3, f"expected TakeDevice(1,3) rejection, got {mtype}")
+
+        # ReleaseSession + PowerOff -> ctl socket receives poweroff
+        mtype, _, _ = call_dbus("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "ReleaseSession", "s", dbus_str("s1"))
+        check(mtype == 2 and not os.path.exists(f"{state_root}/sessions/s1"), "ReleaseSession did not clean up session")
+        mtype, _, _ = call_dbus("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PowerOff", "b", struct.pack("<I", 0))
+        check(mtype == 2, "PowerOff D-Bus call failed")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not ctl_cmds:
+            time.sleep(0.02)
+        check("poweroff" in ctl_cmds, f"control socket did not receive poweroff: {ctl_cmds!r}")
+        for fd in cfds:
+            os.close(fd)
+        cli.close()
+    finally:
+        stop_flag.set()
+        if logind_proc.poll() is None:
+            logind_proc.terminate()
+            logind_proc.wait(timeout=5)
+        bus_srv.close()
+        ctl_srv.close()
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -2895,6 +3351,8 @@ SCENARIOS = [
     dbus_ready_and_bridge_flow,
     dynamic_user_and_plus_root_hook,
     syslogd_dev_log_capture,
+    user_mode_percent_t_socket,
+    logind_session_and_user_lifecycle,
 ]
 
 

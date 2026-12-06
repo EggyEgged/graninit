@@ -133,6 +133,17 @@ pub fn supervise(t0: u64, env: Vec<(String, String)>) -> i32 {
     if !inherited.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR") {
         inherited.push(("XDG_RUNTIME_DIR".to_string(), dirs.runtime.clone()));
     }
+    let mut has_dbus = false;
+    for (k, v) in &inherited {
+        if k == "DBUS_SESSION_BUS_ADDRESS" && !v.is_empty() {
+            has_dbus = true;
+            break;
+        }
+    }
+    if !has_dbus {
+        inherited.retain(|(k, _)| k != "DBUS_SESSION_BUS_ADDRESS");
+        inherited.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), format!("unix:path={}/bus", dirs.runtime)));
+    }
     let rt = RunPaths {
         user: true,
         dir: format!("{}/graninit", dirs.runtime),
@@ -365,5 +376,25 @@ mod tests {
         let stack: [usize; 7] = [1, a.as_ptr() as usize, 0, e1.as_ptr() as usize, e2.as_ptr() as usize, e3.as_ptr() as usize, 0];
         let env = unsafe { env_from_stack(stack.as_ptr()) };
         assert_eq!(env, vec![("HOME".to_string(), "/h".to_string()), ("EMPTY".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn user_defaults_propagates_dbus_session_bus_address() {
+        let mut rt = RunPaths::system();
+        rt.user = true;
+        rt.dir = "/run/user/1000/graninit".to_string();
+        rt.conf_home = "/home/u/.config/graninit".to_string();
+        rt.state_dir = "/home/u/.local/state/graninit".to_string();
+        rt.inherited_env = vec![
+            ("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string()),
+            ("DBUS_SESSION_BUS_ADDRESS".to_string(), "unix:path=/run/user/1000/bus".to_string()),
+        ];
+        let mut mgr = Manager::new_with(GlobalCfg::default(), 0, rt).unwrap();
+        mgr.user_defaults();
+        assert!(mgr
+            .cfg
+            .env
+            .iter()
+            .any(|(k, v)| k == "DBUS_SESSION_BUS_ADDRESS" && v == "unix:path=/run/user/1000/bus"));
     }
 }

@@ -23,6 +23,9 @@ G=/usr/local/sbin/graninit
 UNIT_FILE=/etc/graninit/services.d/99-vm-probe.gran
 
 install_unit() {
+    if [ -d /usr/lib/systemd/user ]; then
+        $G import --user --system-defaults >/dev/null 2>&1 || true
+    fi
     names=""
     for f in /etc/graninit/services.d/*.gran; do
         [ -f "$f" ] && [ "$f" != "$UNIT_FILE" ] || continue
@@ -325,6 +328,22 @@ EOF
         check syslogd compat $found_sys "syslog.log capture"
     fi
 
+    if [ -f /etc/graninit/services.d/20-system.gran ] && grep -q '^\[logind\]' /etc/graninit/services.d/20-system.gran 2>/dev/null; then
+        lg_state=$($G status logind --tsv 2>/dev/null | awk -F'\t' 'NR==1{print $2}')
+        if command -v busctl >/dev/null 2>&1; then
+            busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.DBus.Peer Ping >/dev/null 2>&1
+            lg_ping=$?
+            lg_seats=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager ListSeats 2>/dev/null || true)
+            probe_out=$($G logind --probe-session=65534 2>&1)
+            probe_rc=$?
+            [ "$lg_state" = running ] && [ "$lg_ping" -eq 0 ] && echo "$lg_seats" | grep -q seat0 && [ "$probe_rc" -eq 0 ]
+            check logind compat $? "state=${lg_state:-?} ping=$lg_ping $probe_out"
+        else
+            [ "$lg_state" = running ]
+            check logind compat $? "state=${lg_state:-?}"
+        fi
+    fi
+
     ra=$($G stats --tsv 2>/dev/null | sed -n 's/^runtime_allocs=//p' | head -n1)
     rf=$($G stats --tsv 2>/dev/null | sed -n 's/^runtime_frees=//p' | head -n1)
     [ "$ra" = 0 ] && [ "$rf" = 0 ]
@@ -332,7 +351,12 @@ EOF
 
     echo GRANINIT_VM_PROBE_END
     dmesg -n 7 2>/dev/null || echo 7 > /proc/sys/kernel/printk 2>/dev/null || true
-    # 6. Clean poweroff: judged by the runner from QEMU's exit and the log.
+    # 6. Clean poweroff via org.freedesktop.login1.Manager.PowerOff when logind is active.
+    if [ "${lg_state:-}" = running ] && command -v busctl >/dev/null 2>&1; then
+        if busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager PowerOff b false >/dev/null 2>&1; then
+            sleep 5
+        fi
+    fi
     exec $G poweroff
 }
 

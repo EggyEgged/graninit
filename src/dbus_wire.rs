@@ -446,6 +446,32 @@ impl Encoder {
     }
 
     #[cold]
+    pub fn write_fd(&mut self, idx: u32) {
+        self.write_u32(idx);
+    }
+
+    #[cold]
+    pub fn write_variant(&mut self, sig: &str, f: impl FnOnce(&mut Self)) {
+        self.write_signature(sig);
+        f(self);
+    }
+
+    #[cold]
+    pub fn write_variant_i32(&mut self, v: i32) {
+        self.write_signature("i");
+        self.write_i32(v);
+    }
+
+    #[cold]
+    pub fn write_dict_entry<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.pad(8);
+        f(self);
+    }
+
+    #[cold]
     fn write_header_field(&mut self, code: HeaderField, f: impl FnOnce(&mut Self)) {
         self.write_struct(|e| {
             e.write_u8(code as u8);
@@ -567,6 +593,16 @@ impl<'a> Decoder<'a> {
     #[cold]
     pub fn read_i64(&mut self) -> Result<i64, WireErr> {
         Ok(self.read_u64()? as i64)
+    }
+
+    #[cold]
+    pub fn read_fd(&mut self) -> Result<u32, WireErr> {
+        self.read_u32()
+    }
+
+    #[cold]
+    pub fn read_struct_align(&mut self) -> Result<(), WireErr> {
+        self.align(8)
     }
 
     #[cold]
@@ -1290,6 +1326,56 @@ impl BusConn {
             return Err(WireErr::InvalidHeader);
         }
         Ok(())
+    }
+
+    #[cold]
+    pub fn unix_fds_enabled(&self) -> bool {
+        self.unix_fds_enabled
+    }
+
+    #[cold]
+    fn call_dbus_u32_with(
+        &mut self,
+        member: &str,
+        arg: &str,
+        on_other: impl FnMut(&mut Self, Message, Vec<RawFd>),
+    ) -> Result<u32, WireErr> {
+        let mut msg = Message::method_call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            member,
+        );
+        msg.signature = String::from("s");
+        let mut enc = Encoder::new(Endian::Little);
+        enc.write_str(arg);
+        msg.body = enc.into_vec();
+        let (reply, fds) = self.call_wait(&mut msg, &[], on_other)?;
+        for fd in fds {
+            sys::close_quiet(fd);
+        }
+        if reply.msg_type == MsgType::Error {
+            return Err(WireErr::AuthFailed);
+        }
+        reply.decoder().read_u32()
+    }
+
+    #[cold]
+    pub fn get_connection_unix_user_with(
+        &mut self,
+        name: &str,
+        on_other: impl FnMut(&mut Self, Message, Vec<RawFd>),
+    ) -> Result<u32, WireErr> {
+        self.call_dbus_u32_with("GetConnectionUnixUser", name, on_other)
+    }
+
+    #[cold]
+    pub fn get_connection_unix_process_id_with(
+        &mut self,
+        name: &str,
+        on_other: impl FnMut(&mut Self, Message, Vec<RawFd>),
+    ) -> Result<u32, WireErr> {
+        self.call_dbus_u32_with("GetConnectionUnixProcessID", name, on_other)
     }
 }
 

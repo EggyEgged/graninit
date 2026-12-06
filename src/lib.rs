@@ -32,6 +32,7 @@ pub mod heap;
 pub mod import;
 pub mod init;
 pub mod loader;
+pub mod logind;
 pub mod mountlocal;
 pub mod manager;
 pub mod online;

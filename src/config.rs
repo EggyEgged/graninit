@@ -764,7 +764,10 @@ pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
             }
             return Ok((kind, SockAddr::Abstract(abs_name.to_string())));
         }
-        if !rest.starts_with('/') || rest.len() < 2 || rest.contains('\0') {
+        if (!rest.starts_with('/') && !rest.starts_with("%t/") && !rest.starts_with("%h/"))
+            || rest.len() < 2
+            || rest.contains('\0')
+        {
             Err(format!("'{s}': the path must be absolute"))
         } else if rest.len() >= 108 && kind != SockKind::Fifo {
             Err(format!("'{s}': the path is too long for a socket"))
@@ -940,7 +943,7 @@ fn want_abs_paths(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> 
     for p in want_names(key, v, where_)? {
         // systemd's `-` ("fine if missing") is what happens anyway.
         let p = p.strip_prefix('-').unwrap_or(&p).to_string();
-        if !p.starts_with('/') || p.len() > 1000 || p.contains('\0') {
+        if (!p.starts_with('/') && !p.starts_with("%t/") && !p.starts_with("%h/")) || p.len() > 1000 || p.contains('\0') {
             return Err(format!("{where_}: '{key}': '{p}' is not an absolute path"));
         }
         out.push(p);
@@ -1295,7 +1298,10 @@ fn want_names(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
 }
 
 fn is_safe_abs_path(p: &str) -> bool {
-    p.starts_with('/') && !p.split('/').any(|c| c == "..") && !p.contains('\0') && p != "/"
+    (p.starts_with('/') || p.starts_with("%t/") || p.starts_with("%h/"))
+        && !p.split('/').any(|c| c == "..")
+        && !p.contains('\0')
+        && p != "/"
 }
 
 fn parse_octal_mode(s: &str) -> Option<u32> {
@@ -1567,6 +1573,93 @@ impl UnitCfg {
             }
         }
     }
+
+    /// Expands `%t` (`XDG_RUNTIME_DIR`), `%h` (`HOME`), `%u` (`USER`), `%U` (uid),
+    /// and `%%` across sockets, directories, commands, chdir, and env in `--user` mode.
+    pub fn expand_user_specifiers(&mut self, runtime: &str, home: &str, user: &str, uid: u32) {
+        let uid_s = format!("{uid}");
+        let expand_in = |s: &mut String| {
+            if let Some(out) = expand_user_str(s, runtime, home, user, &uid_s) {
+                *s = out;
+            }
+        };
+        for arg in &mut self.exec {
+            expand_in(arg);
+        }
+        if let Some(stop) = &mut self.exec_stop {
+            for arg in stop {
+                expand_in(arg);
+            }
+        }
+        if let Some(chdir) = &mut self.chdir {
+            expand_in(chdir);
+        }
+        for (_, v) in &mut self.env {
+            expand_in(v);
+        }
+        if let Some(extra) = self.extra.as_mut() {
+            for dir in &mut extra.create_dirs {
+                expand_in(dir);
+            }
+            if let Some(pf) = &mut extra.pid_file {
+                expand_in(pf);
+            }
+            for cmd in &mut extra.exec_pre {
+                for arg in cmd {
+                    expand_in(arg);
+                }
+            }
+            for cmd in &mut extra.exec_post {
+                for arg in cmd {
+                    expand_in(arg);
+                }
+            }
+            if let Some(reload) = &mut extra.exec_reload {
+                for arg in reload {
+                    expand_in(arg);
+                }
+            }
+            for cond in &mut extra.condition_path_exists {
+                expand_in(cond);
+            }
+            for sock in &mut extra.sockets {
+                match &mut sock.addr {
+                    SockAddr::Path(p) | SockAddr::Abstract(p) => expand_in(p),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn expand_user_str(s: &str, runtime: &str, home: &str, user: &str, uid: &str) -> Option<String> {
+    if !s.contains('%') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b't' => out.push_str(runtime),
+                b'h' => out.push_str(home),
+                b'u' => out.push_str(user),
+                b'U' => out.push_str(uid),
+                b'%' => out.push('%'),
+                other => {
+                    out.push('%');
+                    out.push(other as char);
+                }
+            }
+            i += 2;
+        } else {
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Some(out)
 }
 
 /// Valid unit names: short and free of separators, so they are safe as file
@@ -2599,5 +2692,36 @@ LANG = "en_US.UTF-8"
         assert!(one_unit(b"[b]\nexec = [\"/bin/true\"]\nready = \"dbus\"\n").is_err());
         assert!(one_unit(b"[b]\nexec = [\"/bin/true\"]\npid_file = \"/run/b.pid\"\n").is_err());
         assert!(one_unit(b"[b]\nexec = [\"/bin/true\"]\njitter_ms = 100\n").is_err());
+    }
+
+    #[test]
+    fn user_specifiers_expand_paths_sockets_commands_and_env() {
+        let mut u = one_unit(
+            b"[pw]\nexec = [\"/usr/bin/pipewire\", \"--dir=%t/pw\", \"%%\"]\n\
+            exec_pre = [[\"/bin/mkdir\", \"-p\", \"%t/pulse\"]]\n\
+            exec_stop = [\"/bin/rm\", \"-f\", \"%t/pid\"]\n\
+            chdir = \"%h/.local\"\n\
+            sockets = [{ listen = \"unix:%t/pipewire-0\" }, { listen = \"unix:@%u-pw\" }]\n\
+            create_dirs = [\"%t/pulse\", \"%h/.cache/app\"]\n\
+            env = { HOME = \"%h\", RUNTIME = \"%t\", UID = \"%U\", USER = \"%u\" }\n",
+        )
+        .unwrap();
+        u.expand_user_specifiers("/run/user/1000", "/home/alice", "alice", 1000);
+        assert_eq!(u.exec, ["/usr/bin/pipewire", "--dir=/run/user/1000/pw", "%"]);
+        assert_eq!(u.exec_pre()[0], ["/bin/mkdir", "-p", "/run/user/1000/pulse"]);
+        assert_eq!(u.exec_stop.as_deref().unwrap(), ["/bin/rm", "-f", "/run/user/1000/pid"]);
+        assert_eq!(u.chdir.as_deref(), Some("/home/alice/.local"));
+        assert_eq!(u.sockets()[0].addr, SockAddr::Path("/run/user/1000/pipewire-0".into()));
+        assert_eq!(u.sockets()[1].addr, SockAddr::Abstract("alice-pw".into()));
+        assert_eq!(u.create_dirs(), ["/run/user/1000/pulse", "/home/alice/.cache/app"]);
+        assert_eq!(
+            u.env,
+            vec![
+                ("HOME".into(), "/home/alice".into()),
+                ("RUNTIME".into(), "/run/user/1000".into()),
+                ("UID".into(), "1000".into()),
+                ("USER".into(), "alice".into()),
+            ]
+        );
     }
 }

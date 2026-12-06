@@ -262,6 +262,7 @@ pub fn run_in(argv: &[String], target: &Target) -> i32 {
                 return crate::dbus_bridge::run(&args[1..], target.user, ctl_opt);
             }
             Some("syslogd") => return crate::syslogd::run(&args[1..]),
+            Some("logind") => return crate::logind::run(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),
             _ => {}
         }
@@ -354,15 +355,31 @@ pub fn run_in(argv: &[String], target: &Target) -> i32 {
 
 /// One round trip over the control socket.
 pub fn ask(request: &str, path: &[u8]) -> Result<String, sys::Errno> {
+    ask_inner(request, path, None)
+}
+
+#[cold]
+pub fn ask_for_uid(request: &str, path: &[u8], expected_uid: u32) -> Result<String, sys::Errno> {
+    ask_inner(request, path, Some(expected_uid))
+}
+
+fn ask_inner(request: &str, path: &[u8], expected_uid: Option<u32>) -> Result<String, sys::Errno> {
     // Blocking socket: the reply arrives when PID 1 gets around to it.
     let fd = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET)?;
     sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_RCVBUF, 256 << 10)?;
     sys::set_recv_timeout(fd, 10_000)?;
     sys::connect(fd, &SockAddrUn::new(path)?)?;
     // A user's supervisor is that user's: whatever else answers is refused.
-    if path != PATH && sys::peer_cred(fd).map(|c| c.uid)? != sys::geteuid() {
-        sys::close_quiet(fd);
-        return Err(sys::Errno::PERM);
+    if path != PATH {
+        let peer = sys::peer_cred(fd).map(|c| c.uid)?;
+        let allowed = match expected_uid {
+            Some(uid) => peer == uid || (sys::geteuid() != 0 && peer == sys::geteuid()),
+            None => peer == sys::geteuid(),
+        };
+        if !allowed {
+            sys::close_quiet(fd);
+            return Err(sys::Errno::PERM);
+        }
     }
     sys::send(fd, request.as_bytes())?;
     let mut text = Vec::new();

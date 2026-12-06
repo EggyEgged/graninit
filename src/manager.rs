@@ -58,6 +58,15 @@ impl RunPaths {
             inherited_env: Vec::new(),
         }
     }
+
+    pub(crate) fn inherited_val(&self, key: &str) -> Option<&str> {
+        for (k, v) in &self.inherited_env {
+            if k == key && !v.is_empty() {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
 }
 
 /// Most variables `graninit --user import-env` can add, and how long they can be.
@@ -902,6 +911,23 @@ impl Manager {
         }
         if cfg.kind == Kind::Target {
             return Ok(Unit::new(cfg));
+        }
+        if self.rt.user {
+            let uid = sys::geteuid();
+            let runtime = self
+                .rt
+                .inherited_val("XDG_RUNTIME_DIR")
+                .unwrap_or_else(|| self.rt.dir.strip_suffix("/graninit").unwrap_or(&self.rt.dir));
+            let home = self.rt.inherited_val("HOME").unwrap_or("/");
+            let uid_fallback;
+            let user = match self.rt.inherited_val("USER").or_else(|| self.rt.inherited_val("LOGNAME")) {
+                Some(u) => u,
+                None => {
+                    uid_fallback = alloc::format!("{uid}");
+                    &uid_fallback
+                }
+            };
+            cfg.expand_user_specifiers(runtime, home, user, uid);
         }
         if !cfg.create_dirs().is_empty() {
             cfg.normalize_create_dirs(crate::config::run_alias_holds);

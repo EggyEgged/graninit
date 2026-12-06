@@ -40,9 +40,12 @@ C_EXPR = {
     "SIZEOF_CMSGHDR": "sizeof(struct cmsghdr)",
     "SIZEOF_STAT": "sizeof(struct stat)",
     "SIZEOF_STATFS": "sizeof(struct statfs)",
+    "SIZEOF_VT_MODE": "sizeof(struct vt_mode)",
+    "SIZEOF_VT_STAT": "sizeof(struct vt_stat)",
     "STAT_OFF_MODE": "offsetof(struct stat, st_mode)",
     "STAT_OFF_UID": "offsetof(struct stat, st_uid)",
     "STAT_OFF_GID": "offsetof(struct stat, st_gid)",
+    "STAT_OFF_RDEV": "offsetof(struct stat, st_rdev)",
     "STAT_OFF_SIZE": "offsetof(struct stat, st_size)",
     "IFLA_IFNAME": "(int)IFLA_IFNAME",  # an enum, not a macro
     "KCMP_VM": "(int)KCMP_VM",  # an enum too
@@ -85,6 +88,9 @@ UNVERIFIED = {
     # linux/include/linux/proc_ns.h (also visible as `readlink /proc/1/ns/pid`
     # on the host: pid:[4026531836])
     "PROC_PID_INIT_INO": (0xEFFFFFFC,),
+    # drm/drm.h (fallback when libdrm/kernel drm headers are absent)
+    "DRM_IOCTL_SET_MASTER": (0x641e,),
+    "DRM_IOCTL_DROP_MASTER": (0x641f,),
 }
 
 # `struct linux_dirent64` is private to the kernel (fs/readdir.c, fs/libfs.c);
@@ -143,6 +149,12 @@ C_HEADERS = r"""
 #include <time.h>
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
+#endif
+#include <linux/vt.h>
+#include <linux/kd.h>
+#include <linux/input.h>
+#if __has_include(<drm/drm.h>)
+#include <drm/drm.h>
 #endif
 """
 
