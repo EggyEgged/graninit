@@ -375,6 +375,18 @@ impl Manager {
                 }
                 self.ctl_import_env(names, out)
             }
+            "unset-env" if self.rt.user => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied", "");
+                }
+                self.ctl_unset_env(names, out)
+            }
+            "show-env" if self.rt.user => {
+                if !privileged {
+                    return refuse(out, EXIT_ERROR, verb, ": permission denied", "");
+                }
+                self.ctl_show_env(out)
+            }
             "poweroff" | "reboot" | "halt" | "kexec" if self.rt.user => {
                 refuse(out, EXIT_ERROR, verb, ": not available in a user session (use: graninit --user exit)", "")
             }

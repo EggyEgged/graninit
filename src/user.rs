@@ -267,6 +267,58 @@ impl Manager {
         (errors.is_empty(), if errors.is_empty() { EXIT_OK } else { EXIT_ERROR })
     }
 
+    /// `unset-env KEY...`: removes imported or inherited session variables.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ctl_unset_env(&mut self, args: &[&str], out: &mut Out) -> (bool, u32) {
+        if args.is_empty() {
+            return refuse(out, EXIT_ERROR, "usage: unset-env KEY...", "", "");
+        }
+        if self.shutdown.is_some() {
+            return refuse(out, EXIT_ERROR, "unset-env: a shutdown is in progress", "", "");
+        }
+        let mut i = 0usize;
+        while i < self.imported_env.len() {
+            if args.contains(&self.imported_env[i].0.as_str()) {
+                self.imported_env.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0usize;
+        while j < self.rt.inherited_env.len() {
+            if args.contains(&self.rt.inherited_env[j].0.as_str()) {
+                self.rt.inherited_env.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        let mut k = 0usize;
+        while k < self.cfg.env.len() {
+            if args.contains(&self.cfg.env[k].0.as_str()) {
+                self.cfg.env.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        let (_, _, _, errors) = self.reload_config();
+        kv(out, "removed", args.len() as u64);
+        (errors.is_empty(), if errors.is_empty() { EXIT_OK } else { EXIT_ERROR })
+    }
+
+    /// `show-env`: prints the user session's effective environment.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ctl_show_env(&self, out: &mut Out) -> (bool, u32) {
+        for (k, v) in &self.cfg.env {
+            out.push_str(k);
+            out.byte(b'=');
+            out.push_str(v);
+            out.byte(b'\n');
+        }
+        (true, EXIT_OK)
+    }
+
 
     /// What differs for a user session when `graninit.conf` leaves it unsaid:
     /// where units and logs are, quiet, and the variables the session has

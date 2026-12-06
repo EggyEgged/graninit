@@ -344,6 +344,23 @@ EOF
         fi
     fi
 
+    if [ -x /usr/local/bin/systemctl ]; then
+        SCTL=/usr/local/bin/systemctl
+        s_ok=0
+        s_detail=""
+        if installed /usr/bin/dbus-daemon /bin/dbus-daemon /usr/bin/dbus-broker-launch /usr/sbin/dbus-daemon; then
+            $SCTL is-active dbus >/dev/null 2>&1 || s_ok=1
+            s_detail="$s_detail dbus=$($SCTL is-active dbus 2>&1)"
+        fi
+        if [ -f /etc/graninit/services.d/20-system.gran ] && grep -q '^\[logind\]' /etc/graninit/services.d/20-system.gran 2>/dev/null; then
+            $SCTL is-active logind >/dev/null 2>&1 || s_ok=1
+            s_detail="$s_detail logind=$($SCTL is-active logind 2>&1)"
+        fi
+        sys_run=$($SCTL is-system-running 2>&1) || s_ok=1
+        s_detail="$s_detail system=${sys_run:-?}"
+        check systemctl_shim compat $s_ok "${s_detail# }"
+    fi
+
     ra=$($G stats --tsv 2>/dev/null | sed -n 's/^runtime_allocs=//p' | head -n1)
     rf=$($G stats --tsv 2>/dev/null | sed -n 's/^runtime_frees=//p' | head -n1)
     [ "$ra" = 0 ] && [ "$rf" = 0 ]

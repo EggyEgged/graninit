@@ -44,6 +44,7 @@ pub mod storage;
 pub mod supervise;
 pub mod sys;
 pub mod syslogd;
+pub mod systemctl;
 pub mod sysusers;
 pub mod time;
 pub mod tzif;

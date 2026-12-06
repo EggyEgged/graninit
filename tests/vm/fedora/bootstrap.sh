@@ -67,9 +67,10 @@ probe="$VM_DIR/probe/graninit-vm-probe"
 if command -v mkfs.btrfs >/dev/null 2>&1; then
     uns sh -eu -c '
         r=$1 bin=$2 probe=$3 uuid=$4 extra=$5
-        rm -rf "$r/etc/graninit" "$r/usr/local/sbin/graninit" "$r/usr/local/libexec/graninit-vm-probe"
+        rm -rf "$r/etc/graninit" "$r/usr/local/sbin/graninit" "$r/usr/local/bin/systemctl" "$r/usr/local/libexec/graninit-vm-probe"
         mkdir -p "$r/usr/local/sbin" "$r/usr/local/bin" "$r/usr/local/libexec"
         install -m 0755 "$bin" "$r/usr/local/sbin/graninit"
+        ln -sfn ../sbin/graninit "$r/usr/local/bin/systemctl"
         install -m 0755 "$probe" "$r/usr/local/libexec/graninit-vm-probe"
         printf "graninit-fedora\n" > "$r/etc/hostname"
         {

@@ -124,9 +124,10 @@ assemble() {
     log "installing graninit and the probe"
     uns sh -eu -c '
         r=$1 bin=$2 probe=$3 host=$4 uuid=$5 extra=$6
-        rm -rf "$r/etc/graninit" "$r/usr/local/sbin/graninit" "$r/usr/local/libexec/graninit-vm-probe"
-        mkdir -p "$r/usr/local/sbin" "$r/usr/local/libexec"
+        rm -rf "$r/etc/graninit" "$r/usr/local/sbin/graninit" "$r/usr/local/bin/systemctl" "$r/usr/local/libexec/graninit-vm-probe"
+        mkdir -p "$r/usr/local/sbin" "$r/usr/local/bin" "$r/usr/local/libexec"
         install -m 0755 "$bin" "$r/usr/local/sbin/graninit"
+        ln -sfn ../sbin/graninit "$r/usr/local/bin/systemctl"
         install -m 0755 "$probe" "$r/usr/local/libexec/graninit-vm-probe"
         printf "%s\n" "$host" > "$r/etc/hostname"
         printf "# Written by tests/vm (as a distribution installer would)\nUUID=%s / ext4 rw,relatime 0 1\n" "$uuid" > "$r/etc/fstab"

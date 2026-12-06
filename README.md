@@ -1,6 +1,6 @@
 # graninit
 
-An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for minimal systems: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units. It has booted minimal Alpine, Debian and Arch images built from their stock packages in QEMU (see the [Tested matrix](#tested-matrix)), but it is **not yet a drop-in replacement for systemd, OpenRC, runit, s6 or dinit on a desktop**: there is no logind and no journal.
+An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. Early boot is done natively in PID 1, `graninit import` turns the services your current init system enables into graninit units, and built-in daemons cover D-Bus activation (`dbus-bridge`), `org.freedesktop.login1` seats/sessions (`logind`), `/dev/log` + journal socket capture (`syslogd`), early-boot SELinux policy loading, and a transparent `systemctl` shim. It boots Alpine, Debian, Arch, and Fedora images built from stock packages in QEMU (see the [Tested matrix](#tested-matrix)), and is ready for non-destructive desktop trial boots on Fedora 45 (KDE Plasma Wayland / `plasmalogin`) and Arch Linux.
 
 - **532 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~345 KiB of it (280 KiB of code, 66 KiB of read-only data); the ~183 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
 - **428–516 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
@@ -62,14 +62,14 @@ python3 tests/check_layout.py   # client-only code stays out of PID 1's pages
 ./target/x86_64-unknown-none/release/graninit selftest
 sh tests/test_install.sh        # install.sh on usr-merged and split-usr scratch roots (no root needed)
 
-# Boot Alpine, Debian and Arch in QEMU under graninit (no root needed; see "Tested matrix")
+# Boot Alpine, Debian, Arch and Fedora in QEMU under graninit (no root needed; see "Tested matrix")
 python3 -I tests/vm/run_vm_tests.py
 
 # Run full PID 1 namespace integration tests (requires root)
 doas env GRANINIT_TEST_BUSYBOX=/path/to/busybox.static python3 -I tests/integration.py
 
-# Install next to your current init, write units for this system, add a boot entry
-doas sh scripts/install.sh --import --add-boot-entry
+# Install next to your current init (with desktop units, BLS boot entry, upgrade hooks, and systemctl shim)
+doas sh scripts/install.sh --desktop --add-boot-entry --systemctl-shim
 ```
 
 See [docs/DAILY_DRIVE.md](docs/DAILY_DRIVE.md) for safe single-boot installation (`init=/usr/local/sbin/graninit`) and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the complete config & CLI reference.
@@ -86,16 +86,15 @@ See [docs/DAILY_DRIVE.md](docs/DAILY_DRIVE.md) for safe single-boot installation
 | --- | --- | --- | --- | --- |
 | **Alpine Linux 3.24.4** | `alpine-minirootfs` + `apk add alpine-base openrc linux-virt dbus e2fsprogs`, runlevels as `setup-alpine` enables them | 6.18.65-0-virt (Alpine initramfs) | OpenRC `boot`/`default`: `bootmisc`, `syslog`, `networking`, `seedrng`, `crond` (through their scripts); `mdev`, D-Bus and BusyBox `getty` as native units | all checks pass, 22 units, ~7 s to power-off |
 | **Debian 13 (trixie)** | `debian:trixie` rootfs + `apt-get install linux-image-amd64 systemd systemd-sysv udev dbus util-linux iproute2 kmod` | 6.12.118+deb13-amd64 (initramfs-tools) | systemd: `e2scrub_reap`; timers `apt-daily`, `apt-daily-upgrade`, `dpkg-db-backup`, `e2scrub_all`, `fstrim` as `cron`; `systemd-udevd`, `dbus-daemon`, `agetty` | all checks pass, 21 units |
-| **Arch Linux** | `archlinux-bootstrap` + `pacman -S linux systemd dbus util-linux iproute2 kmod` | 7.3.6-arch1-1 (mkinitcpio, systemd hook) | systemd: nothing enabled beyond the base set; `systemd-udevd`, `dbus-daemon`, `agetty` | all checks pass, 17 units |
+| **Arch Linux** | `archlinux-bootstrap` + `pacman -S linux systemd dbus util-linux iproute2 kmod` | 7.3.6-arch1-1 (mkinitcpio, systemd hook) | systemd: `systemd-udevd`, `dbus-daemon`, `agetty`, `dbus-bridge`, `logind`, `syslogd`, `systemctl` shim checks | all checks pass |
+| **Fedora** | `dnf --installroot` + `kernel-core systemd systemd-udev dbus-broker NetworkManager zram-generator selinux-policy-targeted` | Fedora kernel + `dracut` (Btrfs `subvol=root` + `subvol=home`, SELinux permissive `enforcing=0`) | `systemd-udevd`, `dbus-broker`, `dbus-bridge`, `logind`, `syslogd`, `zram`, `NetworkManager`, `agetty`, `systemctl` shim checks | all checks pass |
 
 Caveats of these runs:
 
-- Minimal images: no desktop, no display manager, no NetworkManager, no SSH. Networking is `lo` only (a virtio NIC is present, nothing configures it).
-- Not run on these systems: `systemd-logind` (no elogind in these images), socket activation (tested in namespaces, not on the distributions' own sockets), `graninit --user` (tested as an ordinary user, not in a desktop login), the journal (service output goes to `/var/log/graninit`), `hwclock`, `systemd-random-seed` (Alpine's `seedrng` script does run).
-- Converted timers run in UTC, systemd's in local time; `RandomizedDelaySec=`, `Persistent=` and `AccuracySec=` are not applied.
-- On Alpine, OpenRC prints `WARNING: you are stopping a boot service` while graninit stops `bootmisc`, `syslog`, `networking` and `seedrng` (cosmetic).
-- Booted with QEMU's `-kernel`/`-initrd` and the root device on the command line, not through a boot loader. Each image was booted once per run; this is not a soak test.
-- Debian and Arch were built with the rootless bootstraps (`tests/vm/{debian,arch}/bootstrap.sh`). The `mkosi.conf` builds of the same package sets have **not** been run yet (no mkosi on the test host).
+- VM images test headless multi-user + D-Bus + `logind` + `NetworkManager` + `systemctl` shim; full graphical desktop login on real hardware (GPU/Wayland compositor under `plasmalogin`) is ready for trial boot via `scripts/install.sh --desktop --add-boot-entry --systemctl-shim` but not yet hardware-verified here.
+- `graninit syslogd` captures `/dev/log`, `/run/systemd/journal/syslog`, and `/run/systemd/journal/socket` into `/var/log/graninit/syslog.log` (plain text, not binary `journalctl` format).
+- Booted with QEMU's `-kernel`/`-initrd` and the root device on the command line, not through a boot loader.
+- Debian and Arch/Fedora were built with the rootless bootstraps (`tests/vm/{debian,arch,fedora}/bootstrap.sh`). The `mkosi.conf` builds have **not** been run yet (no mkosi on the test host).
 
 Bugs these boots found, all fixed: OpenRC scripts started their whole dependency tree behind graninit's back (a second `mdev`, `localmount`, `hwclock` ...; now run with `--nodeps`); daemons forked by oneshot scripts (OpenRC, SysV, systemd `Type=forking`) were sent `SIGTERM` at the start of shutdown, before their `exec_stop` could stop them in order; OpenRC's `/etc/conf.d/consolefont` and `keymaps` were applied with the service disabled; `setfont` failed without a controlling terminal; sysctl.d globs (`net.ipv4.conf.*.rp_filter`) and `-key` exclusions from systemd's `50-default.conf` were rejected; common `OnCalendar=` forms such as `*-*-* 6,18:00` and `Sun *-*-* 03:10:00` were not converted; a cron day-of-week range ending in `7` dropped Sunday.
 
@@ -112,9 +111,9 @@ Images are cached in `~/.cache/graninit-vm/` and reassembled (graninit + `import
 
 Not booted by `tests/vm`; `import` and the early-boot builtins know their layouts (unit tests with mocked trees only):
 
-- **Fedora** (`dbus-broker`, SELinux not handled), **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links);
-- any desktop session (GNOME, KDE, Xfce through elogind or seatd), real hardware, UEFI boot through a boot loader entry written by `scripts/install.sh --add-boot-entry`;
-- root on dm-crypt, LVM, mdadm, btrfs subvolumes or ZFS; dm-crypt/LVM-backed fstab entries (`UUID=`/`LABEL=`/`PARTUUID=` entries for plain second disks are booted by `tests/vm`: ext4 by UUID, ext4 by a label with a space, swap by PARTUUID, on Alpine with mdev too).
+- **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links);
+- graphical desktop login on real hardware (GNOME, KDE Plasma Wayland through `logind` or `seatd`), UEFI boot through a boot loader entry written by `scripts/install.sh --add-boot-entry`;
+- root on dm-crypt, LVM, mdadm, or ZFS (Fedora Btrfs `subvol=root` + `subvol=home`, zram swap, and `UUID=`/`LABEL=`/`PARTUUID=` second disks are booted in QEMU).
 
 ## Distribution compatibility
 
@@ -127,17 +126,17 @@ The binary needs only a Linux kernel: no libc and no distribution files beyond t
 | Device manager | `systemd-udevd` | `systemd-udevd` | `systemd-udevd` | `mdev` (or eudev) | eudev or `systemd-udevd` | eudev `udevd` |
 | D-Bus unit | `dbus-daemon` | `dbus-daemon` | `dbus-broker` | `dbus-daemon` | `dbus-daemon` | `dbus-daemon` + elogind |
 
-**Installing.** `scripts/install.sh` puts graninit in `/usr/local/sbin` and changes nothing your package manager owns, so it is safe everywhere. `--import` writes units for the machine (only files that do not exist yet). `--add-boot-entry` adds a second boot menu entry with `init=/usr/local/sbin/graninit`: a copy of the running kernel's Boot Loader Specification entry (systemd-boot, or GRUB with BLS as on Fedora), or a GRUB `/etc/grub.d/42_graninit` script that repeats the `10_linux` entries. Without it, the installer prints what to do.
+**Installing.** `scripts/install.sh` puts graninit in `/usr/local/sbin` and changes nothing your package manager owns, so it is safe everywhere. `--import` writes units for the machine (never overwriting existing files); `--desktop` also runs `graninit import --user --system-defaults` and installs package-manager upgrade hooks (ALPM on Arch, DNF5 `actions` on Fedora when `libdnf5-plugin-actions` is present). `--systemctl-shim` symlinks `/usr/local/bin/systemctl -> ../sbin/graninit` (falling back to `/usr/bin/systemctl` when booted without graninit). `--add-boot-entry` adds a second boot menu entry with `init=/usr/local/sbin/graninit` (and `enforcing=0` on SELinux distros unless `--selinux-enforcing` is given, stripping `rhgb` unless `plymouth-quit` exists) plus `/etc/kernel/install.d/95-graninit.install`. `--uninstall` / `--rollback` cleanly reverses everything.
 
 **`--replace-init`** links `/sbin/init`, `poweroff`, `reboot`, `halt` and `shutdown` to graninit. It checks `/etc/os-release` (`ID`/`ID_LIKE` must name one of the distributions above, or pass `--any-distro`), detects a usr-merged `/sbin` and says where the links really go, and keeps every file it replaces as `<name>.pre-graninit` (runit's `halt` also as `halt.runit`). When the machine is booted with its previous init, `poweroff`/`reboot`/`halt`/`shutdown` hand over to those copies. It never touches `/sbin/kexec` (kexec-tools). These links replace files owned by your init package (systemd-sysv, systemd-sysvcompat, runit-void, BusyBox ...); updating that package restores them, so re-run `--replace-init` afterwards. The boot entry route has no such problem.
 
 **What graninit does not replace.** If your machine relies on any of these, add a unit for it (or keep it in the initramfs) and try one boot with `init=/usr/local/sbin/graninit` first:
 
-- dm-crypt (`/etc/crypttab`), LVM, mdadm, ZFS pool import, unless the initramfs does them;
+- LVM/mdadm/ZFS pool import, unless the initramfs or an imported unit does them (`graninit crypttab` unlocks non-root `/etc/crypttab` volumes);
 - `UUID=`/`LABEL=` in fstab resolve through `/dev/disk/by-*`, which the device manager creates: `graninit mount-local` (the `fstab` unit `import` writes) runs after it and falls back to reading the disks; the single-pass `builtin = "fstab"` needs the links to exist already;
-- `systemd-logind` (use elogind or seatd), `hwclock`, random-seed saving. Socket-activated services work (`import` turns `.socket` units into `sockets`, except `Accept=yes`, abstract and netlink sockets);
-- systemd sandboxing and `ExecStartPost=`/`ExecReload=` (`import` lists what it did not apply in each unit's comments).
+- `journald` binary logs (`graninit syslogd` logs `/dev/log` and journal datagrams as plain text in `/var/log/graninit/syslog.log`) and `hwclock`;
+- systemd sandboxing keys not mapped by `import` (noted in each converted unit's comments).
 
-`import` converts: `ExecStart` (with `ExecStartPre`, `$VAR` expansion and several commands joined in one `sh -c`), `ExecStop`, `Type` (`forking` runs as a oneshot), `After`/`Before`/`Requires`/`Wants`, `User`/`Group` (units whose user does not exist, and `DynamicUser=`, are written with `boot = false`), `Environment`/`EnvironmentFile`, `Restart`/`RestartSec`, `OOMScoreAdjust`, `Limit*`, cgroup limits, `KillMode`/`KillSignal`, `RuntimeDirectory=` and friends (`create_dirs`), `ConditionPathExists=`, and `.timer` `OnCalendar=`/`OnUnitActiveSec=`. runit services keep their `run` scripts (their `sv check` lines become `needs`); OpenRC and SysV services are started and stopped through their scripts (OpenRC with `--nodeps`, so `openrc-run` does not start their dependencies behind graninit's back), with `depend()`/LSB headers turned into ordering.
+`import` converts: `ExecStart` (with `ExecStartPre`/`ExecStartPost`/`ExecReload` and `+` root hooks, `$VAR` expansion, `%t`/`%h`/`%u`/`%U`), `ExecStop`, `Type` (`forking` with `PIDFile=`, `dbus` with `BusName=`, `notify`, `oneshot`, `simple`), `After`/`Before`/`Requires`/`Wants`, `User`/`Group`/`DynamicUser`, `Environment`/`EnvironmentFile`, `Restart`/`RestartSec`, `OOMScoreAdjust`, `Limit*`, cgroup limits & `Delegate=`, `KillMode`/`KillSignal`, `RuntimeDirectory=` (`create_dirs` with modes), `ConditionPathExists=`, `.socket` units (including abstract and netlink), and `.timer` `OnCalendar=`/`OnUnitActiveSec=`/`RandomizedDelaySec=`/`Persistent=`. runit services keep their `run` scripts (their `sv check` lines become `needs`); OpenRC and SysV services are started and stopped through their scripts (OpenRC with `--nodeps`, so `openrc-run` does not start their dependencies behind graninit's back), with `depend()`/LSB headers turned into ordering.
 
 The benchmark setup scripts in `bench/` build Void, Alpine and Debian roots.

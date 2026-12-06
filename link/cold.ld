@@ -48,6 +48,7 @@ SECTIONS
         *(.text*_RNv*8graninit9dbus_wire* .text*_RNCNv*8graninit9dbus_wire* .text*_RINv*8graninit9dbus_wire*)
         *(.text*_RNv*8graninit11dbus_bridge* .text*_RNCNv*8graninit11dbus_bridge* .text*_RINv*8graninit11dbus_bridge*)
         *(.text*_RNv*8graninit7syslogd* .text*_RNCNv*8graninit7syslogd* .text*_RINv*8graninit7syslogd*)
+        *(.text*_RNv*8graninit9systemctl* .text*_RNCNv*8graninit9systemctl* .text*_RINv*8graninit9systemctl*)
         *(.text*_RNvNtCs*_8graninit6logind* .text*_RNCNvNtCs*_8graninit6logind* .text*_RNCNCNvNtCs*_8graninit6logind*)
         *(.text*_RNvMs_NtCs*_8graninit6logindNtB* .text*_RNvMs?_NtCs*_8graninit6logindNtB* .text*_RNCNvMs_NtCs*_8graninit6logind* .text*_RNCNvMs?_NtCs*_8graninit6logindNtB*)
         *(.text*_RNvNtCs*_8graninit5blkid* .text*_RNCNvNtCs*_8graninit5blkid* .text*_RNCNCNvNtCs*_8graninit5blkid*)
@@ -77,7 +78,7 @@ SECTIONS
         *(.rodata._RNv*8graninit6import* .rodata..Lswitch.table.*8graninit6import*)
         *(.rodata._RNv*8graninit8tmpfiles* .rodata._RNv*8graninit5admin* .rodata._RNv*8graninit4user*)
         *(.rodata._RNv*8graninit5tools* .rodata._RNv*8graninit6online* .rodata._RNv*8graninit10mountlocal* .rodata._RNv*8graninit5blkid*)
-        *(.rodata._RNv*8graninit7storage* .rodata._RNv*8graninit8sysusers* .rodata._RNv*8graninit9dbus_wire* .rodata._RNv*8graninit11dbus_bridge* .rodata._RNv*8graninit7syslogd* .rodata._RNv*8graninit6logind*)
+        *(.rodata._RNv*8graninit7storage* .rodata._RNv*8graninit8sysusers* .rodata._RNv*8graninit9dbus_wire* .rodata._RNv*8graninit11dbus_bridge* .rodata._RNv*8graninit7syslogd* .rodata._RNv*8graninit9systemctl* .rodata._RNv*8graninit6logind*)
         /* .rodata then starts on a page of its own. */
         . = ALIGN(4096);
     }

@@ -167,6 +167,9 @@ fn fallback_power(name: &str, argv: &[String]) -> Option<i32> {
 /// What `_start` runs when it is not PID 1: `graninit --user` (the supervisor
 /// of a user's session, or its client) or the ordinary client.
 pub fn run_entry(stack: *const usize, t0: u64, argv: &[String]) -> i32 {
+    if argv.first().is_some_and(|s| basename(s) == "systemctl") {
+        return unsafe { crate::systemctl::run(stack, argv) };
+    }
     if argv.get(1).map(String::as_str) == Some("--user") {
         // The environment is only looked at for these.
         let env = unsafe { crate::user::env_from_stack(stack) };

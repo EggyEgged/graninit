@@ -3302,6 +3302,190 @@ def logind_session_and_user_lifecycle(_t):
         ctl_srv.close()
 
 
+def systemctl_shim_and_fallback(t):
+    """systemctl symlink against live PID 1, graninit --user, and transparent fallback exec."""
+    import stat as pystat
+
+    units = {
+        "10-dbus.gran": unit("dbus", 'exec = ["/bin/graninit", "bench", "daemon", "dbus", "/marks"]'),
+        "20-web.gran": unit("web", 'exec = ["/bin/graninit", "bench", "daemon", "web", "/marks"]\nboot = false'),
+        "30-plasmalogin.gran": unit("plasmalogin", 'exec = ["/bin/graninit", "bench", "daemon", "plasmalogin", "/marks"]\nboot = false'),
+        "40-targets.gran": "[multi-user.target]\ntype = \"target\"\nwants = [\"dbus\"]\nafter = [\"dbus\"]\nboot = true\n",
+    }
+    rfs = Rootfs("systemctl", CONF, units)
+    os.makedirs(rfs.path("usr/local/bin"), exist_ok=True)
+    os.makedirs(rfs.path("usr/bin"), exist_ok=True)
+    os.makedirs(rfs.path("etc/systemd/system"), exist_ok=True)
+    os.makedirs(rfs.path("usr/lib/systemd/system"), exist_ok=True)
+    os.symlink("/bin/graninit", rfs.path("usr/local/bin/systemctl"))
+    os.symlink("/usr/lib/systemd/system/plasmalogin.service", rfs.path("etc/systemd/system/display-manager.service"))
+    write(rfs.path("usr/bin/systemctl"), "#!/bin/sh\necho \"FALLBACK_SYSTEMCTL:$*\"\n", 0o755)
+
+    m = Machine(rfs)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and m.ctl("ping").returncode != 0:
+        time.sleep(0.02)
+    rfs.marks(["dbus"])
+    m.wait_state("multi-user.target", ("active",))
+
+    def sctl(*args, user_uid=None, env=None):
+        cmd = ["nsenter", "--target", str(m.pid1), "--mount", f"--root={rfs.dir}", "--"]
+        if user_uid is not None:
+            cmd += ["setpriv", f"--reuid={user_uid}", f"--regid={user_uid}", "--clear-groups"]
+        if env:
+            cmd += ["env"] + [f"{k}={v}" for k, v in env.items()]
+        cmd += ["/usr/local/bin/systemctl", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+
+    # System mode: status, is-active, is-system-running, aliases, exit codes
+    r = sctl("is-system-running")
+    check(r.returncode == 0 and r.stdout.strip() == "running", f"is-system-running: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+
+    r = sctl("is-active", "dbus-broker.service")
+    check(r.returncode == 0 and r.stdout.strip() == "active", f"dbus-broker alias: {r.returncode} {r.stdout!r}")
+
+    r = sctl("is-active", "multi-user.target")
+    check(r.returncode == 0 and r.stdout.strip() == "active", f"target is-active: {r.returncode} {r.stdout!r}")
+
+    r = sctl("status", "web.service")
+    check(r.returncode == 3, f"inactive status exit code: expected 3, got {r.returncode} out={r.stdout!r}")
+
+    r = sctl("is-active", "web.service")
+    check(r.returncode == 3 and r.stdout.strip() == "inactive", f"inactive is-active: {r.returncode} {r.stdout!r}")
+
+    r = sctl("is-active", "does-not-exist.service")
+    check(r.returncode == 4 and r.stdout.strip() == "unknown", f"unknown is-active: {r.returncode} {r.stdout!r}")
+
+    r = sctl("status", "does-not-exist.service")
+    check(r.returncode == 4, f"unknown status: expected 4, got {r.returncode}")
+
+    # Start / stop + display-manager alias
+    r = sctl("start", "web.service")
+    check(r.returncode == 0, f"start web.service: {r.stderr!r}")
+    rfs.marks(["web"])
+    r = sctl("is-active", "web.service")
+    check(r.returncode == 0, f"web after start: {r.returncode} {r.stdout!r}")
+    r = sctl("status", "web.service")
+    check(r.returncode == 0 and "active (running)" in r.stdout, f"status web: {r.returncode} {r.stdout!r}")
+
+    r = sctl("start", "display-manager.service")
+    check(r.returncode == 0, f"start display-manager.service: {r.stderr!r}")
+    rfs.marks(["plasmalogin"])
+    r = sctl("is-active", "display-manager.service")
+    check(r.returncode == 0, f"display-manager alias is-active: {r.returncode}")
+
+    r = sctl("stop", "web.service")
+    check(r.returncode == 0, f"stop web.service: {r.stderr!r}")
+    m.wait_state("web", ("stopped",))
+
+    # enable / disable / is-enabled / daemon-reload / list-units / list-unit-files
+    r = sctl("is-enabled", "web.service")
+    check(r.returncode == 1 and r.stdout.strip() == "disabled", f"web initially disabled: {r.returncode} {r.stdout!r}")
+    r = sctl("enable", "web.service")
+    check(r.returncode == 0, f"enable web: {r.stderr!r}")
+    r = sctl("is-enabled", "web.service")
+    check(r.returncode == 0 and r.stdout.strip() == "enabled", f"web enabled: {r.returncode} {r.stdout!r}")
+    r = sctl("disable", "web.service")
+    check(r.returncode == 0, f"disable web: {r.stderr!r}")
+    r = sctl("is-enabled", "web.service")
+    check(r.returncode == 1 and r.stdout.strip() == "disabled", f"web disabled: {r.returncode} {r.stdout!r}")
+    r = sctl("daemon-reload")
+    check(r.returncode == 0, f"daemon-reload: {r.stderr!r}")
+    r = sctl("list-units", "--type=service", "--no-legend")
+    check(r.returncode == 0 and "dbus.service" in r.stdout, f"list-units: {r.stdout!r}")
+    r = sctl("list-unit-files", "--no-legend")
+    check(r.returncode == 0 and "web.service" in r.stdout and "multi-user.target" in r.stdout, f"list-unit-files: {r.stdout!r}")
+
+    st = m.stats()
+    check(st["runtime_allocs"] == "0" and st["runtime_frees"] == "0", f"PID 1 allocated during systemctl ops: {st}")
+    m.stop()
+
+    # User mode: systemctl --user against graninit --user
+    ubase = os.path.join(WORK, "systemctl-user")
+    shutil.rmtree(ubase, ignore_errors=True)
+    runtime, conf_d, state_d, marks_d = (os.path.join(ubase, d) for d in ("run", "config", "state", "marks"))
+    for d in (ubase, runtime, conf_d, state_d, marks_d):
+        os.makedirs(d, exist_ok=True)
+    uid = 1000
+    os.chmod(ubase, 0o755)
+    for d in (runtime, conf_d, state_d, marks_d):
+        os.chown(d, uid, uid)
+    os.chmod(runtime, 0o700)
+    os.chmod(marks_d, 0o777)
+    ubin = os.path.join(ubase, "graninit")
+    ushim = os.path.join(ubase, "systemctl")
+    ush = os.path.join(ubase, "busybox")
+    shutil.copy2(BIN, ubin)
+    shutil.copy2(BUSYBOX, ush)
+    os.symlink("graninit", ushim)
+    svc_d = os.path.join(conf_d, "graninit", "services.d")
+    write(os.path.join(svc_d, "10-ubus.gran"), unit("ubus", f'exec = ["{ubin}", "bench", "daemon", "ubus", "{marks_d}"]'))
+    write(os.path.join(svc_d, "20-uenv.gran"), unit("uenv", f'exec = ["{ush}", "sh", "-c", "echo \\"$MY_VAR|$DROP_VAR\\" > {marks_d}/uenv"]\ntype = "oneshot"\nboot = false'))
+    subprocess.run(["chown", "-R", f"{uid}:{uid}", os.path.join(conf_d, "graninit")], check=True)
+    uenv = {"HOME": ubase, "XDG_RUNTIME_DIR": runtime, "XDG_CONFIG_HOME": conf_d, "XDG_STATE_HOME": state_d, "PATH": "/usr/bin:/bin", "MY_VAR": "from-shim", "DROP_VAR": "will-unset"}
+
+    def u_sctl(args):
+        cmd = ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "-i"] + [f"{k}={v}" for k, v in uenv.items()] + [ushim, "--user"] + args
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+
+    sup = subprocess.Popen(
+        ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "-i"] + [f"{k}={v}" for k, v in uenv.items()] + [ubin, "--user"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    try:
+        usock = os.path.join(runtime, "graninit", "control")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not os.path.exists(usock):
+            time.sleep(0.02)
+        check(os.path.exists(usock), "user supervisor socket missing")
+        r = u_sctl(["is-active", "ubus.service"])
+        check(r.returncode == 0 and r.stdout.strip() == "active", f"user is-active: {r.returncode} {r.stdout!r}")
+        r = u_sctl(["import-environment", "MY_VAR", "DROP_VAR"])
+        check(r.returncode == 0, f"user import-environment: {r.stderr!r}")
+        r = u_sctl(["show-environment"])
+        check(r.returncode == 0 and "MY_VAR=from-shim" in r.stdout, f"user show-environment: {r.stdout!r}")
+        r = u_sctl(["unset-environment", "DROP_VAR"])
+        check(r.returncode == 0, f"user unset-environment: {r.stderr!r}")
+        r = u_sctl(["start", "uenv.service"])
+        check(r.returncode == 0, f"user start uenv: {r.stderr!r}")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not os.path.exists(os.path.join(marks_d, "uenv")):
+            time.sleep(0.02)
+        check(open(os.path.join(marks_d, "uenv")).read().strip() == "from-shim|", f"user env after import/unset: {open(os.path.join(marks_d, 'uenv')).read()!r}")
+        r = u_sctl(["exit"])
+        check(r.returncode == 0, f"user exit: {r.stderr!r}")
+        sup.wait(timeout=5)
+    finally:
+        if sup.poll() is None:
+            sup.kill()
+            sup.wait()
+
+    # Fallback exec when no control socket exists (clean chroot without PID 1 /run/graninit/control)
+    fb_root = os.path.join(WORK, "systemctl-fallback")
+    shutil.rmtree(fb_root, ignore_errors=True)
+    for d in ("bin", "usr/bin", "usr/local/bin", "proc", "run"):
+        os.makedirs(os.path.join(fb_root, d), exist_ok=True)
+    shutil.copy2(BIN, os.path.join(fb_root, "bin/graninit"))
+    shutil.copy2(BUSYBOX, os.path.join(fb_root, "bin/busybox"))
+    os.symlink("busybox", os.path.join(fb_root, "bin/sh"))
+    os.symlink("/bin/graninit", os.path.join(fb_root, "usr/local/bin/systemctl"))
+    write(os.path.join(fb_root, "usr/bin/systemctl"), "#!/bin/sh\necho \"FALLBACK_OK:$*\"\n", 0o755)
+    r = subprocess.run(
+        ["unshare", "--mount", "--pid", "--fork", "--kill-child", "--", "/bin/sh", "-c", f"mount -t proc proc {fb_root}/proc && chroot {fb_root} /usr/local/bin/systemctl --some-flag foo.service; rc=$?; exit $rc"],
+        capture_output=True, text=True, timeout=10,
+    )
+    check(r.returncode == 0 and "FALLBACK_OK:--some-flag foo.service" in r.stdout, f"fallback exec failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+
+    # Anti-loop guard: /usr/bin/systemctl pointing to same graninit inode must NOT loop
+    os.unlink(os.path.join(fb_root, "usr/bin/systemctl"))
+    os.symlink("/bin/graninit", os.path.join(fb_root, "usr/bin/systemctl"))
+    r = subprocess.run(
+        ["unshare", "--mount", "--pid", "--fork", "--kill-child", "--", "/bin/sh", "-c", f"mount -t proc proc {fb_root}/proc && chroot {fb_root} /usr/local/bin/systemctl status; rc=$?; exit $rc"],
+        capture_output=True, text=True, timeout=10,
+    )
+    check(r.returncode == 1 and "no fallback systemctl found" in r.stderr, f"anti-loop guard failed: rc={r.returncode} err={r.stderr!r}")
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -3353,6 +3537,7 @@ SCENARIOS = [
     syslogd_dev_log_capture,
     user_mode_percent_t_socket,
     logind_session_and_user_lifecycle,
+    systemctl_shim_and_fallback,
 ]
 
 
