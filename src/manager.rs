@@ -94,22 +94,60 @@ pub enum Virt {
 /// blocking and close-on-exec: PID 1 only waits for them to become readable,
 /// and the child gets its copies through `dup3`, which clears the flag.
 /// Allocation-free apart from `mkdirs_nofollow`'s stack buffers; boot/reload only.
-fn resolve_sock_owner(spec: &crate::config::SocketSpec, path: &[u8]) {
+/// Opens the existing parent directory of `path` component-by-component with
+/// `O_NOFOLLOW`, returning `(parent_dirfd, leaf_name)`.
+fn open_parent_nofollow(path: &[u8]) -> sys::Res<(RawFd, &[u8])> {
+    let Some(slash) = path.iter().rposition(|&b| b == b'/') else {
+        return Err(sys::Errno::INVAL);
+    };
+    let leaf = &path[slash + 1..];
+    if leaf.is_empty() || leaf == b"." || leaf == b".." {
+        return Err(sys::Errno::INVAL);
+    }
+    if slash > 0 {
+        sys::mkdirs_nofollow(&path[..slash], 0o755, None)?;
+    }
+    let mut dir = sys::open(b"/", sys::o::PATH | sys::o::DIRECTORY | sys::o::CLOEXEC, 0)?;
+    if slash > 0 {
+        for comp in path[..slash]
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty() && *c != b".")
+        {
+            if comp == b".." {
+                sys::close_quiet(dir);
+                return Err(sys::Errno::INVAL);
+            }
+            match sys::open_dir_nofollow(dir, comp, sys::o::PATH) {
+                Ok(next) => {
+                    sys::close_quiet(dir);
+                    dir = next;
+                }
+                Err(e) => {
+                    sys::close_quiet(dir);
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok((dir, leaf))
+}
+
+fn resolve_uid_gid(spec: &crate::config::SocketSpec) -> Option<(u32, u32)> {
     if spec.user.is_none() && spec.group.is_none() {
-        return;
+        return None;
     }
     let (uid, gid) = match &spec.user {
         Some(u) => match crate::builtins::resolve_user(u, spec.group.as_deref()) {
             Ok((u, g, _)) => (u, if spec.group.is_some() { g } else { u32::MAX }),
-            Err(_) => return,
+            Err(_) => return None,
         },
         None => {
-            let Some(g) = &spec.group else { return };
+            let g = spec.group.as_ref()?;
             let gid = match g.parse::<u32>() {
                 Ok(id) => id,
                 Err(_) => {
-                    let Ok(text) = sys::read_file(b"/etc/group", 4 << 20) else { return };
-                    let Some(found) = text.split(|&b| b == b'\n').find_map(|line| {
+                    let text = sys::read_file(b"/etc/group", 4 << 20).ok()?;
+                    text.split(|&b| b == b'\n').find_map(|line| {
                         let mut parts = line.split(|&b| b == b':');
                         let (Some(name), Some(_pw), Some(id_b)) = (parts.next(), parts.next(), parts.next()) else {
                             return None;
@@ -119,16 +157,24 @@ fn resolve_sock_owner(spec: &crate::config::SocketSpec, path: &[u8]) {
                         } else {
                             None
                         }
-                    }) else {
-                        return;
-                    };
-                    found
+                    })?
                 }
             };
             (u32::MAX, gid)
         }
     };
-    let _ = sys::fchownat(sys::AT_FDCWD, path, uid, gid, sys::AT_SYMLINK_NOFOLLOW);
+    Some((uid, gid))
+}
+
+fn resolve_sock_owner(spec: &crate::config::SocketSpec, dirfd: RawFd, leaf: &[u8], expected_ifmt: u32) {
+    let Some((uid, gid)) = resolve_uid_gid(spec) else {
+        return;
+    };
+    if let Ok(st) = sys::fstatat_in(dirfd, leaf, sys::AT_SYMLINK_NOFOLLOW) {
+        if st.mode & 0o170000 == expected_ifmt {
+            let _ = sys::fchownat(dirfd, leaf, uid, gid, sys::AT_SYMLINK_NOFOLLOW);
+        }
+    }
 }
 
 fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
@@ -136,9 +182,7 @@ fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
     let stream_like = matches!(spec.kind, SockKind::UnixStream | SockKind::UnixSeq | SockKind::Tcp);
     let fd = match (spec.kind, &spec.addr) {
         (SockKind::Fifo, SockAddr::Path(p)) => {
-            let fd = open_fifo(p.as_bytes(), spec.mode)?;
-            resolve_sock_owner(spec, p.as_bytes());
-            return Ok(fd);
+            return open_fifo(p.as_bytes(), spec.mode, spec);
         }
         (SockKind::UnixStream | SockKind::UnixDgram | SockKind::UnixSeq, SockAddr::Path(p)) => {
             let ty = match spec.kind {
@@ -146,19 +190,27 @@ fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
                 SockKind::UnixDgram => sys::SOCK_DGRAM,
                 _ => sys::SOCK_SEQPACKET,
             };
-            prepare_path(p.as_bytes(), |st| {
-                (st.mode & 0o170000 == 0o140000) || (st.is_symlink() && sys::stat(p.as_bytes()).is_err())
+            let (dirfd, leaf) = prepare_path(p.as_bytes(), |df, lf, st| {
+                (st.mode & 0o170000 == 0o140000) || (st.is_symlink() && sys::fstatat_in(df, lf, 0).is_err())
             })?;
-            let fd = sys::socket_raw(sys::AF_UNIX, ty)?;
+            let fd = match sys::socket_raw(sys::AF_UNIX, ty) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    sys::close_quiet(dirfd);
+                    return Err(e);
+                }
+            };
             // Created with exactly its mode: nobody connects through a wider one meanwhile.
             let old = sys::umask(0o777 & !spec.mode);
             let r = sys::SockAddrUn::new(p.as_bytes()).and_then(|sa| sys::bind(fd, &sa));
             sys::umask(old);
             if let Err(e) = r {
                 sys::close_quiet(fd);
+                sys::close_quiet(dirfd);
                 return Err(e);
             }
-            resolve_sock_owner(spec, p.as_bytes());
+            resolve_sock_owner(spec, dirfd, leaf, 0o140000);
+            sys::close_quiet(dirfd);
             fd
         }
         (SockKind::UnixStream | SockKind::UnixDgram | SockKind::UnixSeq, SockAddr::Abstract(name)) => {
@@ -213,42 +265,75 @@ fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
     Ok(fd)
 }
 
-/// Makes the directory of `path` and clears a stale entry of the kind
-/// `stale` accepts; anything else in the way is an error.
-fn prepare_path(path: &[u8], stale: impl Fn(&sys::Stat) -> bool) -> sys::Res<()> {
-    if let Some(slash) = path.iter().rposition(|&b| b == b'/') {
-        if slash > 0 {
-            sys::mkdirs_nofollow(&path[..slash], 0o755, None)?;
+/// Makes the directory of `path` and clears a stale entry of the kind `stale`
+/// accepts relative to its `O_NOFOLLOW` parent descriptor, returning `(dirfd, leaf)`.
+fn prepare_path(path: &[u8], stale: impl Fn(RawFd, &[u8], &sys::Stat) -> bool) -> sys::Res<(RawFd, &[u8])> {
+    let (dirfd, leaf) = open_parent_nofollow(path)?;
+    match sys::fstatat_in(dirfd, leaf, sys::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) if stale(dirfd, leaf, &st) => {
+            if let Err(e) = sys::unlinkat(dirfd, leaf, 0) {
+                sys::close_quiet(dirfd);
+                return Err(e);
+            }
+            Ok((dirfd, leaf))
         }
-    }
-    match sys::lstat(path) {
-        Ok(st) if stale(&st) => sys::unlink(path),
-        Ok(_) => Err(sys::Errno::EXIST),
-        Err(sys::Errno::NOENT) => Ok(()),
-        Err(e) => Err(e),
+        Ok(_) => {
+            sys::close_quiet(dirfd);
+            Err(sys::Errno::EXIST)
+        }
+        Err(sys::Errno::NOENT) => Ok((dirfd, leaf)),
+        Err(e) => {
+            sys::close_quiet(dirfd);
+            Err(e)
+        }
     }
 }
 
-fn open_fifo(path: &[u8], mode: u32) -> sys::Res<RawFd> {
-    if let Some(slash) = path.iter().rposition(|&b| b == b'/') {
-        if slash > 0 {
-            sys::mkdirs_nofollow(&path[..slash], 0o755, None)?;
+fn open_fifo(path: &[u8], mode: u32, spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
+    let (dirfd, leaf) = open_parent_nofollow(path)?;
+    let me = sys::geteuid();
+    let wanted_uid = resolve_uid_gid(spec).map(|(u, _)| u).filter(|&u| u != u32::MAX);
+    match sys::fstatat_in(dirfd, leaf, sys::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) if st.mode & 0o170000 == sys::S_IFIFO => {
+            if st.uid != me && st.uid != 0 && wanted_uid != Some(st.uid) {
+                sys::close_quiet(dirfd);
+                return Err(sys::Errno::PERM);
+            }
         }
-    }
-    match sys::lstat(path) {
-        Ok(st) if st.mode & 0o170000 == sys::S_IFIFO => {}
-        Ok(_) => return Err(sys::Errno::EXIST),
+        Ok(_) => {
+            sys::close_quiet(dirfd);
+            return Err(sys::Errno::EXIST);
+        }
         Err(sys::Errno::NOENT) => {
             let old = sys::umask(0);
-            let r = sys::mkfifoat(sys::AT_FDCWD, path, mode);
+            let r = sys::mkfifoat(dirfd, leaf, mode);
             sys::umask(old);
-            r?;
+            if let Err(e) = r {
+                sys::close_quiet(dirfd);
+                return Err(e);
+            }
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            sys::close_quiet(dirfd);
+            return Err(e);
+        }
     }
-    // Read-write: never blocks on open, and the FIFO never reports end-of-file.
-    let fd = sys::open(path, sys::o::RDWR | sys::o::NOFOLLOW | sys::o::CLOEXEC, 0)?;
+    // Read-write via dirfd with O_NOFOLLOW: never follows symlinks or blocks on open.
+    let fd = match sys::openat(dirfd, leaf, sys::o::RDWR | sys::o::NOFOLLOW | sys::o::CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(e) => {
+            sys::close_quiet(dirfd);
+            return Err(e);
+        }
+    };
+    if !matches!(sys::fstat(fd), Ok(st) if st.mode & 0o170000 == sys::S_IFIFO) {
+        sys::close_quiet(fd);
+        sys::close_quiet(dirfd);
+        return Err(sys::Errno::INVAL);
+    }
     let _ = sys::chmod(fd, mode);
+    resolve_sock_owner(spec, dirfd, leaf, sys::S_IFIFO);
+    sys::close_quiet(dirfd);
     Ok(fd)
 }
 
@@ -880,8 +965,8 @@ impl Manager {
 
         let edges = link_units(&mut units);
 
-        self.pending = Vec::with_capacity(edges + units.len().max(64));
-        self.pids = PidMap::with_capacity(units.len() + 16);
+        self.pending = Vec::with_capacity(edges + units.len() + 64);
+        self.pids = PidMap::with_capacity(units.len() * 2 + 16);
         self.cyclic = loaded.cyclic;
         for &idx in &self.cyclic {
             if let Some(unit) = units.get_mut(idx as usize) {
@@ -901,6 +986,16 @@ impl Manager {
     }
 
     fn build_unit(&mut self, cfg: UnitCfg, shared_env: &Rc<EnvBlock>, used_dyn_uids: &mut Vec<u32>) -> Result<Unit, String> {
+        self.build_unit_with_dyn(cfg, shared_env, used_dyn_uids, None)
+    }
+
+    fn build_unit_with_dyn(
+        &mut self,
+        cfg: UnitCfg,
+        shared_env: &Rc<EnvBlock>,
+        used_dyn_uids: &mut Vec<u32>,
+        fixed_dyn_uid: Option<u32>,
+    ) -> Result<Unit, String> {
         let name = cfg.name.clone();
         let mut cfg = cfg;
         if cfg.masked {
@@ -914,15 +1009,25 @@ impl Manager {
         }
         if self.rt.user {
             let uid = sys::geteuid();
-            let runtime = self
+            let raw_rt = self
                 .rt
                 .inherited_val("XDG_RUNTIME_DIR")
                 .unwrap_or_else(|| self.rt.dir.strip_suffix("/graninit").unwrap_or(&self.rt.dir));
-            let home = self.rt.inherited_val("HOME").unwrap_or("/");
+            let runtime = if raw_rt.starts_with('/') && !raw_rt.split('/').any(|c| c == "..") && !raw_rt.contains('\0') {
+                raw_rt
+            } else {
+                self.rt.dir.strip_suffix("/graninit").unwrap_or(&self.rt.dir)
+            };
+            let raw_home = self.rt.inherited_val("HOME").unwrap_or("/");
+            let home = if raw_home.starts_with('/') && !raw_home.split('/').any(|c| c == "..") && !raw_home.contains('\0') {
+                raw_home
+            } else {
+                "/"
+            };
             let uid_fallback;
             let user = match self.rt.inherited_val("USER").or_else(|| self.rt.inherited_val("LOGNAME")) {
-                Some(u) => u,
-                None => {
+                Some(u) if !u.is_empty() && !u.contains('/') && !u.contains("..") && !u.contains('\0') => u,
+                _ => {
                     uid_fallback = alloc::format!("{uid}");
                     &uid_fallback
                 }
@@ -941,11 +1046,38 @@ impl Manager {
         let wd_ms = u.cfg.watchdog_ms();
         let needs_notify_env = matches!(u.cfg.ready, Ready::Notify | Ready::Forking) || wd_ms > 0;
         let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || needs_notify_env || has_sockets;
+        let has_root_hook = u
+            .cfg
+            .exec_pre()
+            .iter()
+            .chain(u.cfg.exec_post().iter())
+            .chain(u.cfg.exec_reload())
+            .any(|argv| argv.first().is_some_and(|p| parse_hook_prefixes(p).1));
         // What the helper commands get: the same, minus LISTEN_*: they are not
         // handed the sockets, so they must not think they have them.
+        // `+` root hooks additionally omit service-controlled `env_file`.
         let mut hook_env: Option<Rc<EnvBlock>> = None;
+        let mut root_hook_env: Option<Rc<EnvBlock>> = None;
         let env_block = if needs_custom_env {
             let mut env = self.cfg.env.clone();
+            if has_root_hook && !u.cfg.env_file.is_empty() {
+                let mut r_env = self.cfg.env.clone();
+                for (k, v) in &u.cfg.env {
+                    if let Some(pos) = r_env.iter().position(|(ek, _)| ek == k) {
+                        r_env[pos].1 = v.clone();
+                    } else {
+                        r_env.push((k.clone(), v.clone()));
+                    }
+                }
+                if !r_env.iter().any(|(k, _)| k == "PATH") {
+                    r_env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
+                }
+                if needs_notify_env {
+                    let path = format!("{}/{name}", self.rt.notify);
+                    r_env.push(("NOTIFY_SOCKET".to_string(), path));
+                }
+                root_hook_env = Some(EnvBlock::new(&r_env).map_err(|e| format!("{name}: {e}"))?);
+            }
             if !u.cfg.env_file.is_empty() {
                 crate::builtins::load_env_files(&u.cfg.env_file, &mut env).map_err(|e| format!("{name}: {e}"))?;
             }
@@ -1029,15 +1161,21 @@ impl Manager {
             match crate::builtins::resolve_user(&user, u.cfg.group.as_deref()) {
                 Ok(ids) => Some(ids),
                 Err(_) if u.cfg.dynamic_user() => {
-                    let uid = allocate_dynamic_uid_system(&name, used_dyn_uids)
-                        .ok_or_else(|| format!("{name}: no free dynamic UID in 61184..=65519"))?;
+                    let uid = match fixed_dyn_uid {
+                        Some(p) => p,
+                        None => allocate_dynamic_uid_system(&name, used_dyn_uids)
+                            .ok_or_else(|| format!("{name}: cannot allocate dynamic UID in 61184..=65519"))?,
+                    };
                     Some((uid, uid, Vec::new()))
                 }
                 Err(e) => return Err(format!("{name}: {e}")),
             }
         } else if u.cfg.dynamic_user() {
-            let uid = allocate_dynamic_uid_system(&name, used_dyn_uids)
-                .ok_or_else(|| format!("{name}: no free dynamic UID in 61184..=65519"))?;
+            let uid = match fixed_dyn_uid {
+                Some(p) => p,
+                None => allocate_dynamic_uid_system(&name, used_dyn_uids)
+                    .ok_or_else(|| format!("{name}: cannot allocate dynamic UID in 61184..=65519"))?,
+            };
             Some((uid, uid, Vec::new()))
         } else {
             None
@@ -1072,34 +1210,34 @@ impl Manager {
                 Some(s) => (s.user.clone(), s.nice, s.oom_score_adj, s.umask, s.rlimits.clone(), s.chdir.clone()),
                 None => (None, None, crate::exec::DEFAULT_OOM_SCORE_ADJ, None, Vec::new(), None),
             };
+            let non_root_env = hook_env.clone().unwrap_or_else(|| Rc::clone(&env_block));
+            let plus_root_env = root_hook_env.unwrap_or_else(|| Rc::clone(&non_root_env));
             let mk = |argv: &Vec<String>, what: &str| -> Result<(ExecSetup, bool), String> {
                 let mut argv = argv.clone();
                 let mut ignore = false;
                 let mut as_root = false;
                 if let Some(p) = argv.first_mut() {
-                    while let Some(&b) = p.as_bytes().first() {
-                        if b == b'-' && !ignore {
-                            ignore = true;
-                            *p = p[1..].to_string();
-                        } else if b == b'+' && !as_root {
-                            as_root = true;
-                            *p = p[1..].to_string();
-                        } else {
-                            break;
-                        }
-                    }
+                    let (ign, root, stripped) = parse_hook_prefixes(p);
+                    ignore = ign;
+                    as_root = root;
+                    *p = stripped.to_string();
                 }
                 resolve(&mut argv, &path_env);
-                let mut s = ExecSetup::with_env(&argv, hook_env.clone().unwrap_or_else(|| Rc::clone(&env_block))).map_err(|e| format!("{name}: {what}: {e}"))?;
+                let chosen_env = if as_root {
+                    Rc::clone(&plus_root_env)
+                } else {
+                    Rc::clone(&non_root_env)
+                };
+                let mut s = ExecSetup::with_env(&argv, chosen_env).map_err(|e| format!("{name}: {what}: {e}"))?;
                 if !as_root {
                     s.user = user.clone();
                     s.sandbox = make_sandbox(&u.cfg)?;
+                    s.chdir = chdir.clone();
                 }
                 s.nice = nice;
                 s.oom_score_adj = oom;
                 s.umask = umask;
                 s.rlimits = rlimits.clone();
-                s.chdir = chdir.clone();
                 Ok((s, ignore))
             };
             let mut hooks = Hooks::default();
@@ -1150,8 +1288,20 @@ impl Manager {
             match crate::cgroups::setup_unit(&u.cfg.name, &u.cfg.cgroups, &controllers) {
                 Ok(procs_nul) => {
                     u.has_cgroup = true;
+                    let boxed = procs_nul.into_boxed_slice();
                     if let Some(setup) = u.setup.as_mut() {
-                        setup.cgroup_procs = Some(procs_nul.into_boxed_slice());
+                        setup.cgroup_procs = Some(boxed.clone());
+                    }
+                    if let Some(hooks) = u.hooks.as_mut() {
+                        for (s, _) in &mut hooks.pre {
+                            s.cgroup_procs = Some(boxed.clone());
+                        }
+                        for (s, _) in &mut hooks.post {
+                            s.cgroup_procs = Some(boxed.clone());
+                        }
+                        if let Some(s) = &mut hooks.reload {
+                            s.cgroup_procs = Some(boxed);
+                        }
                     }
                 }
                 Err(e) => msgs.push(format!("{}: cgroup setup failed: {e}", u.cfg.name)),
@@ -2292,8 +2442,40 @@ impl Manager {
 
         let mut new_units = Vec::with_capacity(cfgs.len());
         let mut used_dyn_uids: Vec<u32> = Vec::new();
+        let mut live_dyn_by_name: Vec<(String, u32)> = Vec::new();
+        for old in &self.units {
+            let live = old.pid != 0 || old.hook_pid != 0 || old.out_fd.is_some() || old.notify.is_some();
+            if live && old.cfg.dynamic_user() {
+                if let Some(uid) = old.setup.as_ref().and_then(|s| s.user.as_ref()).map(|u| u.0) {
+                    if (DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX).contains(&uid) {
+                        if !used_dyn_uids.contains(&uid) {
+                            used_dyn_uids.push(uid);
+                        }
+                        live_dyn_by_name.push((old.cfg.name.clone(), uid));
+                    }
+                }
+            }
+        }
         for cfg in cfgs {
             let name = cfg.name.clone();
+            // If this unit is still running with an assigned DynamicUser UID, preserve it across reload
+            // without letting new/other units collide with it.
+            let preserved_uid = live_dyn_by_name.iter().find(|(n, _)| n == &name).map(|(_, u)| *u);
+            if let (true, Some(puid)) = (cfg.dynamic_user(), preserved_uid) {
+                match self.build_unit_with_dyn(cfg, &shared_env, &mut used_dyn_uids, Some(puid)) {
+                    Ok(unit) => new_units.push(unit),
+                    Err(e) => {
+                        errors.push(e);
+                        let mut c = UnitCfg::new(&name, "built-in");
+                        c.boot = false;
+                        let mut unit = Unit::new(c);
+                        unit.state = State::Failed;
+                        unit.last = Last::Invalid;
+                        new_units.push(unit);
+                    }
+                }
+                continue;
+            }
             match self.build_unit(cfg, &shared_env, &mut used_dyn_uids) {
                 Ok(unit) => new_units.push(unit),
                 Err(e) => {
@@ -2341,12 +2523,15 @@ impl Manager {
                     }
                 }
                 // Preserve live runtime state and open descriptors.
-                if (dst.last != Last::Invalid && dst.last != Last::Masked) || old.pid != 0 {
+                if (dst.last != Last::Invalid && dst.last != Last::Masked) || old.pid != 0 || old.hook_pid != 0 {
                     dst.state = old.state;
                     dst.want = old.want;
                     dst.pid = old.pid;
                     dst.hook = old.hook;
                     dst.hook_pid = old.hook_pid;
+                    dst.hook_deadline = old.hook_deadline;
+                    dst.fork_deadline = old.fork_deadline;
+                    dst.main_pid_hint = old.main_pid_hint;
                     dst.started_at = old.started_at;
                     dst.ready_at = old.ready_at;
                     dst.restarts = old.restarts;
@@ -2376,7 +2561,7 @@ impl Manager {
                     dst.log_warned = old.log_warned;
                     dst.cfg.output = old.cfg.output;
                 }
-            } else if old.pid != 0 || old.out_fd.is_some() || old.notify.is_some() {
+            } else if old.pid != 0 || old.hook_pid != 0 || old.out_fd.is_some() || old.notify.is_some() {
                 // Keep live deleted units supervised until stopped.
                 let pos = new_units.len();
                 let old_slot = old.partial_slot as usize;
@@ -2433,7 +2618,7 @@ impl Manager {
         let edges = link_units(&mut new_units);
 
         // Rebuild pid map, fd->unit index table, and live/starting counts.
-        self.pids = PidMap::with_capacity(new_units.len() + 16);
+        self.pids = PidMap::with_capacity(new_units.len() * 2 + 16);
         self.live = 0;
         self.starting = 0;
         self.groups_stopping = 0;
@@ -2476,7 +2661,7 @@ impl Manager {
             }
         }
 
-        self.pending = Vec::with_capacity(edges + 64);
+        self.pending = Vec::with_capacity(edges + new_units.len() + 64);
         self.cyclic = loaded.cyclic;
         for &idx in &self.cyclic {
             if let Some(unit) = new_units.get_mut(idx as usize) {
@@ -2507,6 +2692,24 @@ impl Manager {
 
 const DYNAMIC_UID_MIN: u32 = 61_184;
 const DYNAMIC_UID_MAX: u32 = 65_519;
+
+fn parse_hook_prefixes(raw: &str) -> (bool, bool, &str) {
+    let mut s = raw;
+    let mut ignore = false;
+    let mut as_root = false;
+    while let Some(&b) = s.as_bytes().first() {
+        if b == b'-' && !ignore {
+            ignore = true;
+            s = &s[1..];
+        } else if b == b'+' && !as_root {
+            as_root = true;
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    (ignore, as_root, s)
+}
 
 /// Deterministic unused UID/GID in systemd's DynamicUser range `61184..=65519`.
 pub fn allocate_dynamic_uid(name: &str, passwd: &[u8], group: &[u8], used: &mut Vec<u32>) -> Option<u32> {
@@ -2544,9 +2747,17 @@ pub fn allocate_dynamic_uid(name: &str, passwd: &[u8], group: &[u8], used: &mut 
     None
 }
 
+fn read_account_file_or_empty(path: &[u8]) -> Option<Vec<u8>> {
+    match sys::read_file(path, 4 << 20) {
+        Ok(b) => Some(b),
+        Err(sys::Errno::NOENT) => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
 fn allocate_dynamic_uid_system(name: &str, used: &mut Vec<u32>) -> Option<u32> {
-    let passwd = sys::read_file(b"/etc/passwd", 4 << 20).unwrap_or_default();
-    let group = sys::read_file(b"/etc/group", 4 << 20).unwrap_or_default();
+    let passwd = read_account_file_or_empty(b"/etc/passwd")?;
+    let group = read_account_file_or_empty(b"/etc/group")?;
     allocate_dynamic_uid(name, &passwd, &group, used)
 }
 
@@ -2650,5 +2861,130 @@ mod bind_tests {
         let next = allocate_dynamic_uid("chronyd", passwd.as_bytes(), b"", &mut used2).unwrap();
         assert_ne!(next, first);
         assert!((DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX).contains(&next));
+
+        // Non-ENOENT errors (e.g. ENOTDIR) fail closed instead of returning empty bytes.
+        assert!(read_account_file_or_empty(b"/dev/null/passwd").is_none());
+        assert!(read_account_file_or_empty(b"/nonexistent_graninit_acct_path").is_some());
+    }
+
+    #[test]
+    fn fifo_refuses_symlinks_and_reload_preserves_deadlines_dyn_uid_and_root_hook_isolation() {
+        let d = dir("sec-b2");
+        std::fs::create_dir_all(format!("{d}/real")).unwrap();
+        let target_fifo = format!("{d}/real/target.fifo");
+        let sym_fifo = format!("{d}/link.fifo");
+        let a = open_fifo(target_fifo.as_bytes(), 0o600, &spec(SockKind::Fifo, SockAddr::Path(target_fifo.clone()), 0o600)).unwrap();
+        sys::close_quiet(a);
+        std::os::unix::fs::symlink(&target_fifo, &sym_fifo).unwrap();
+        assert_eq!(
+            open_fifo(sym_fifo.as_bytes(), 0o600, &spec(SockKind::Fifo, SockAddr::Path(sym_fifo.clone()), 0o600)).unwrap_err(),
+            sys::Errno::EXIST
+        );
+        std::os::unix::fs::symlink(format!("{d}/real"), format!("{d}/linkdir")).unwrap();
+        assert_eq!(
+            open_fifo(format!("{d}/linkdir/f").as_bytes(), 0o600, &spec(SockKind::Fifo, SockAddr::Path(format!("{d}/linkdir/f")), 0o600)).unwrap_err(),
+            sys::Errno::LOOP
+        );
+
+        // Reload preserves hook_deadline/fork_deadline/main_pid_hint, active_hooks, live dynamic UID, and isolates '+' root hooks.
+        let rt_root = format!("{d}/rt");
+        let conf_dir = format!("{d}/conf");
+        let svc_dir = format!("{conf_dir}/services.d");
+        std::fs::create_dir_all(&rt_root).unwrap();
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        let env_file = format!("{d}/svc.env");
+        std::fs::write(&env_file, "INJECTED_BY_ENV_FILE=pwned\n").unwrap();
+        std::fs::write(
+            format!("{conf_dir}/graninit.conf"),
+            format!("services_dir = [\"{svc_dir}\"]\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{svc_dir}/10-app.gran"),
+            format!(
+                "[alpha]\n\
+                 exec = [\"/bin/true\"]\n\
+                 ready = \"forking\"\n\
+                 dynamic_user = true\n\
+                 chdir = \"/tmp\"\n\
+                 env_file = [\"{env_file}\"]\n\
+                 exec_pre = [[\"+/bin/sh\", \"-c\", \"printf '%s|%s' \\\"$PWD\\\" \\\"${{INJECTED_BY_ENV_FILE:-none}}\\\"\"], [\"/bin/true\"]]\n"
+            ),
+        )
+        .unwrap();
+
+        let rt = RunPaths {
+            user: false,
+            dir: rt_root.clone(),
+            control: format!("{rt_root}/ctl").into_bytes(),
+            notify: format!("{rt_root}/notify"),
+            conf: format!("{conf_dir}/graninit.conf").into_bytes(),
+            overrides: format!("{conf_dir}/overrides.d"),
+            conf_home: conf_dir.clone(),
+            state_dir: format!("{d}/state"),
+            inherited_env: Vec::new(),
+        };
+        let mut gcfg = crate::config::GlobalCfg::default();
+        gcfg.services_dirs = vec![svc_dir.clone()];
+        let mut mgr = Manager::new_with(gcfg, 0, rt).unwrap();
+        mgr.silent = true;
+        let errs = mgr.load(false);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(mgr.pending.capacity() >= mgr.units.len() + 64);
+
+        let aidx = mgr.units.iter().position(|u| u.cfg.name == "alpha").unwrap();
+        // '+' hook omits chdir & env_file, normal hook keeps both.
+        let hooks = mgr.units[aidx].hooks.as_ref().unwrap();
+        assert!(hooks.pre[0].0.user.is_none());
+        assert!(hooks.pre[0].0.chdir.is_none());
+        assert!(hooks.pre[1].0.chdir.is_some());
+        let [p_r, p_w] = sys::pipe_for_output().unwrap();
+        let pid = hooks.pre[0].0.spawn(&[(mgr.devnull, 0), (p_w, 1), (p_w, 2)], None, false).unwrap();
+        sys::close_quiet(p_w);
+        let _ = sys::wait_pid(pid);
+        let mut out_buf = [0u8; 64];
+        let n = sys::read(p_r, &mut out_buf).unwrap_or(0);
+        sys::close_quiet(p_r);
+        let expect = alloc::format!("{}|none", std::env::current_dir().unwrap().display());
+        assert_eq!(&out_buf[..n], expect.as_bytes());
+
+        let live_uid = mgr.units[aidx].setup.as_ref().unwrap().user.as_ref().unwrap().0;
+        mgr.units[aidx].state = crate::unit::State::Starting;
+        mgr.units[aidx].pid = 0;
+        mgr.units[aidx].hook = crate::unit::Hook::Pre(0);
+        mgr.units[aidx].hook_pid = 12345;
+        mgr.set_hook_deadline(aidx as u32, 999_999_999);
+        mgr.units[aidx].fork_deadline = 888_888_888;
+        mgr.units[aidx].main_pid_hint = 777;
+
+        let _ = mgr.reload_config_inner();
+        let aidx2 = mgr.units.iter().position(|u| u.cfg.name == "alpha").unwrap();
+        assert_eq!(mgr.units[aidx2].hook_deadline, 999_999_999);
+        assert_eq!(mgr.units[aidx2].fork_deadline, 888_888_888);
+        assert_eq!(mgr.units[aidx2].main_pid_hint, 777);
+        assert_eq!(mgr.active_hooks, 1);
+        assert!(mgr.pending.capacity() >= mgr.units.len() + 64);
+        assert_eq!(mgr.units[aidx2].setup.as_ref().unwrap().user.as_ref().unwrap().0, live_uid);
+
+        // Deleted live dynamic_user unit reserves its UID across reload so a new unit won't collide.
+        mgr.units[aidx2].pid = 23456;
+        std::fs::remove_file(format!("{svc_dir}/10-app.gran")).unwrap();
+        std::fs::write(
+            format!("{svc_dir}/20-beta.gran"),
+            "[beta]\nexec = [\"/bin/true\"]\ndynamic_user = true\n",
+        )
+        .unwrap();
+        let _ = mgr.reload_config_inner();
+        let alpha_u = mgr.units.iter().find(|u| u.cfg.name == "alpha").unwrap();
+        let beta_u = mgr.units.iter().find(|u| u.cfg.name == "beta").unwrap();
+        assert_ne!(
+            alpha_u.setup.as_ref().unwrap().user.as_ref().unwrap().0,
+            beta_u.setup.as_ref().unwrap().user.as_ref().unwrap().0
+        );
+
+        for fd in [mgr.sigfd, mgr.epfd, mgr.devnull] {
+            sys::close_quiet(fd);
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -539,7 +539,12 @@ pub fn parse_mount_opts(opts: &str) -> (usize, String, bool) {
     let mut skip = false;
     for opt in opts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match opt {
-            "defaults" | "auto" | "nofail" | "user" | "nouser" | "users" | "async" | "suid" | "dev" | "exec" | "rw" => {}
+            "defaults" | "auto" | "nofail" | "user" | "nouser" | "users" => {}
+            "rw" => flags &= !sys::MS_RDONLY,
+            "suid" => flags &= !sys::MS_NOSUID,
+            "dev" => flags &= !sys::MS_NODEV,
+            "exec" => flags &= !sys::MS_NOEXEC,
+            "async" => flags &= !sys::MS_SYNCHRONOUS,
             "noauto" | "_netdev" => skip = true,
             "ro" => flags |= sys::MS_RDONLY,
             "nosuid" => flags |= sys::MS_NOSUID,
@@ -921,6 +926,13 @@ pub enum Scope {
 /// anything is checked or mounted (waiting for udev, reading superblocks).
 pub type Resolver<'a> = &'a dyn Fn(&mut [MountJob], &mut [(String, bool)]);
 
+fn should_skip_pre_udev_fsck(scope: Scope, spec: &str, root_ro: bool) -> bool {
+    scope == Scope::RootOnly
+        && root_ro
+        && spec.starts_with('/')
+        && matches!(sys::stat(spec.as_bytes()), Err(Errno::NOENT))
+}
+
 pub fn mount_fstab_scoped(path: &[u8], io: FsckIo, scope: Scope, resolve: Option<Resolver>) -> Res<(usize, Vec<String>)> {
     let text = match sys::read_file(path, 1 << 20) {
         Ok(t) => t,
@@ -960,7 +972,9 @@ pub fn mount_fstab_scoped(path: &[u8], io: FsckIo, scope: Scope, resolve: Option
     } else if let Some(root) = &plan.root {
         let read_only = sys::fs_flags(b"/").map_or(false, |f| f & sys::ST_RDONLY != 0);
         if root.wants_fsck() && read_only {
-            if let Some(fsck) = find_fsck(&mut errors) {
+            if should_skip_pre_udev_fsck(scope, root.spec.as_str(), read_only) {
+                errors.push(format!("fstab: {} missing before udev; skipping pre-udev fsck", root.spec));
+            } else if let Some(fsck) = find_fsck(&mut errors) {
                 match run_fsck(&fsck, &[root.spec.as_str()], io).pop() {
                     Some(FsckOutcome::Failed(code)) => {
                         root_ok = false;
@@ -1581,5 +1595,22 @@ mod tests {
                 ("QUOTED".to_string(), "single".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn mount_opts_clear_negated_flags_and_pre_udev_fsck_skips_missing() {
+        let (f, _, _) = parse_mount_opts("ro,rw");
+        assert_eq!(f & sys::MS_RDONLY, 0);
+        let (f2, _, _) = parse_mount_opts("rw,ro");
+        assert_ne!(f2 & sys::MS_RDONLY, 0);
+        let (f3, _, _) = parse_mount_opts("nosuid,nodev,noexec,sync,suid,dev,exec,async");
+        assert_eq!(
+            f3 & (sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC | sys::MS_SYNCHRONOUS),
+            0
+        );
+
+        assert!(should_skip_pre_udev_fsck(Scope::RootOnly, "/dev/disk/by-uuid/nonexistent-graninit-test", true));
+        assert!(!should_skip_pre_udev_fsck(Scope::All, "/dev/disk/by-uuid/nonexistent-graninit-test", true));
+        assert!(!should_skip_pre_udev_fsck(Scope::RootOnly, "/", true));
     }
 }

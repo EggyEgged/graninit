@@ -48,7 +48,9 @@ pub unsafe fn env_from_stack(stack: *const usize) -> Vec<(String, String)> {
         }
         let bytes = unsafe { core::slice::from_raw_parts(s, len) };
         if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
-            out.push((String::from_utf8_lossy(&bytes[..eq]).into_owned(), String::from_utf8_lossy(&bytes[eq + 1..]).into_owned()));
+            if &bytes[..eq] != b"GRANINIT_SELINUX_REEXEC" {
+                out.push((String::from_utf8_lossy(&bytes[..eq]).into_owned(), String::from_utf8_lossy(&bytes[eq + 1..]).into_owned()));
+            }
         }
         p = unsafe { p.add(1) };
     }
@@ -88,8 +90,8 @@ impl Dirs {
         let config = under_home("XDG_CONFIG_HOME", ".config")?;
         let state = under_home("XDG_STATE_HOME", ".local/state")?;
         for (what, d) in [("XDG_RUNTIME_DIR", &runtime), ("XDG_CONFIG_HOME", &config), ("XDG_STATE_HOME", &state)] {
-            if !d.starts_with('/') || d.contains('\0') || d.len() > 200 {
-                return Err(format!("{what} must be an absolute path"));
+            if !d.starts_with('/') || d.contains('\0') || d.len() > 200 || d.split('/').any(|c| c == "..") {
+                return Err(format!("{what} must be a safe absolute path without '..'"));
             }
         }
         Ok(Dirs { runtime: runtime.trim_end_matches('/').to_string(), config: config.trim_end_matches('/').to_string(), state: state.trim_end_matches('/').to_string() })
@@ -415,6 +417,9 @@ mod tests {
         assert_eq!(d.runtime, format!("/run/user/{}", sys::geteuid()));
         assert!(Dirs::from_env(&env(&[])).unwrap_err().contains("HOME"));
         assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_RUNTIME_DIR", "relative")])).unwrap_err().contains("absolute"));
+        assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_RUNTIME_DIR", "/run/user/1000/../../tmp")])).is_err());
+        assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/home/u/../other")])).is_err());
+        assert!(Dirs::from_env(&env(&[("HOME", "/h/../../etc")])).is_err());
         assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "")])).is_ok(), "an empty variable counts as unset");
     }
 
@@ -425,7 +430,8 @@ mod tests {
         let e1 = b"HOME=/h\0";
         let e2 = b"EMPTY=\0";
         let e3 = b"NOEQUALS\0";
-        let stack: [usize; 7] = [1, a.as_ptr() as usize, 0, e1.as_ptr() as usize, e2.as_ptr() as usize, e3.as_ptr() as usize, 0];
+        let e4 = b"GRANINIT_SELINUX_REEXEC=1\0";
+        let stack: [usize; 8] = [1, a.as_ptr() as usize, 0, e1.as_ptr() as usize, e2.as_ptr() as usize, e3.as_ptr() as usize, e4.as_ptr() as usize, 0];
         let env = unsafe { env_from_stack(stack.as_ptr()) };
         assert_eq!(env, vec![("HOME".to_string(), "/h".to_string()), ("EMPTY".to_string(), String::new())]);
     }

@@ -3958,6 +3958,145 @@ ready_timeout_ms = 3000
         rthr.join(timeout=2)
 
 
+def security_batch2_regressions(_t):
+    """End-to-end regressions for user UTF-8/%t.. traversal, foreign/symlink FIFO, reload hook/DynamicUser, and '+' hook isolation."""
+    # Part A: graninit --user with '%é' UTF-8 specifier and '%t/../../tmp/evil.sock' traversal rejection
+    ubase = os.path.join(WORK, "sec-b2-user")
+    shutil.rmtree(ubase, ignore_errors=True)
+    runtime, conf_d, state_d, marks_d = (os.path.join(ubase, d) for d in ("run", "config", "state", "marks"))
+    for d in (ubase, runtime, conf_d, state_d, marks_d):
+        os.makedirs(d, exist_ok=True)
+    uid = 1000
+    os.chmod(ubase, 0o755)
+    for d in (runtime, conf_d, state_d, marks_d):
+        os.chown(d, uid, uid)
+    os.chmod(runtime, 0o700)
+    os.chmod(marks_d, 0o777)
+    ubin = os.path.join(ubase, "graninit")
+    ush = os.path.join(ubase, "busybox")
+    shutil.copy2(BIN, ubin)
+    shutil.copy2(BUSYBOX, ush)
+    svc_d = os.path.join(conf_d, "graninit", "services.d")
+    write(os.path.join(svc_d, "10-utf8.gran"), unit("utf8", f'exec = ["{ush}", "sh", "-c", "printf \'%s\' \\"%é-%u\\" > {marks_d}/utf8.tmp && {ush} mv {marks_d}/utf8.tmp {marks_d}/utf8; exec {ush} sleep 30"]'))
+    write(os.path.join(svc_d, "20-trav.gran"), unit("trav", f'exec = ["{ush}", "sleep", "30"]\nsockets = [{{ listen = "unix:%t/../../tmp/evil.sock" }}]'))
+    subprocess.run(["chown", "-R", f"{uid}:{uid}", os.path.join(conf_d, "graninit")], check=True)
+    uenv = {"HOME": ubase, "XDG_RUNTIME_DIR": runtime, "XDG_CONFIG_HOME": conf_d, "XDG_STATE_HOME": state_d, "PATH": "/usr/bin:/bin", "USER": "alice"}
+
+    sup = subprocess.Popen(
+        ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "-i"] + [f"{k}={v}" for k, v in uenv.items()] + [ubin, "--user"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        usock = os.path.join(runtime, "graninit", "control")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(usock):
+            if sup.poll() is not None:
+                raise Fail(f"user supervisor exited: {sup.stderr.read().decode()}")
+            time.sleep(0.02)
+        check(os.path.exists(usock), "user supervisor control socket missing")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(os.path.join(marks_d, "utf8")):
+            time.sleep(0.02)
+        check(open(os.path.join(marks_d, "utf8")).read() == "%é-alice", f"bad utf8 specifier output: {open(os.path.join(marks_d, 'utf8')).read()!r}")
+        st_r = subprocess.run(
+            ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "-i"] + [f"{k}={v}" for k, v in uenv.items()] + [ubin, "--user", "status", "trav", "--tsv"],
+            capture_output=True, text=True, timeout=10,
+        )
+        check(st_r.returncode != 0 and "no such unit: trav" in st_r.stderr and not os.path.exists("/tmp/evil.sock"), f"traversal unit should be rejected at load without socket: rc={st_r.returncode} out={st_r.stdout!r} err={st_r.stderr!r}")
+        ex_r = subprocess.run(
+            ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "-i"] + [f"{k}={v}" for k, v in uenv.items()] + [ubin, "--user", "exit"],
+            capture_output=True, text=True, timeout=10,
+        )
+        check(ex_r.returncode == 0, f"user exit failed: {ex_r.stderr}")
+        sup.wait(timeout=5)
+    finally:
+        if sup.poll() is None:
+            sup.kill()
+            sup.wait()
+
+    # Part B: PID 1 FIFO ownership/symlink guard, '+' root hook isolation + timeout, daemon-reload hook_deadline + DynamicUser UID collision guard
+    rfs = Rootfs(
+        "sec-b2-pid1",
+        CONF,
+        {
+            "10-fifo.gran": """[foreignfifo]
+exec = ["/bin/busybox", "sleep", "30"]
+sockets = [{ listen = "fifo:/run/foreign.fifo", mode = "0600" }]
+
+[symfifo]
+exec = ["/bin/busybox", "sleep", "30"]
+sockets = [{ listen = "fifo:/run/sym.fifo", mode = "0600" }]
+""",
+            "20-hooks.gran": """[plushook]
+dynamic_user = true
+chdir = "/var/tmp"
+env_file = ["/etc/svc.env"]
+exec_pre = [["+/bin/sh", "-c", "printf '%s|%s' \\"$PWD\\" \\"${PWNED_ENV:-clean}\\" > /marks/plus_hook.tmp && /bin/busybox mv /marks/plus_hook.tmp /marks/plus_hook"]]
+exec = ["/bin/busybox", "sleep", "30"]
+
+[plushook_to]
+hook_timeout_ms = 300
+exec_pre = [["+/bin/busybox", "sleep", "30"]]
+exec = ["/bin/true"]
+
+[slowhook]
+boot = false
+hook_timeout_ms = 500
+exec_pre = [["/bin/busybox", "sleep", "30"]]
+exec = ["/bin/busybox", "sleep", "30"]
+""",
+            "30-dyn.gran": """[dyn1]
+dynamic_user = true
+exec = ["/bin/sh", "-c", "/bin/busybox id -u > /marks/d1.tmp && /bin/busybox mv /marks/d1.tmp /marks/d1; exec /bin/busybox sleep 30"]
+""",
+        },
+    )
+    os.makedirs(rfs.path("var/tmp"), exist_ok=True)
+    os.makedirs(rfs.path("run"), exist_ok=True)
+    write(rfs.path("etc/svc.env"), "PWNED_ENV=1\n", 0o644)
+    os.mkfifo(rfs.path("run/foreign.fifo"), 0o666)
+    os.chown(rfs.path("run/foreign.fifo"), 1000, 1000)
+    os.mkfifo(rfs.path("run/real.fifo"), 0o600)
+    os.symlink("/run/real.fifo", rfs.path("run/sym.fifo"))
+
+    m = Machine(rfs, cgroup=False)
+    try:
+        wait_ctl(m)
+        rfs.marks(["plus_hook", "d1"], timeout=4.0)
+        check(rfs.mark_text("plus_hook") == "/|clean", f"'+' hook leaked chdir or env_file: {rfs.mark_text('plus_hook')!r}")
+
+        m.wait_state("foreignfifo", ("failed",), timeout=3.0)
+        m.wait_state("symfifo", ("failed",), timeout=3.0)
+        m.wait_state("plushook_to", ("failed",), timeout=3.0)
+
+        # daemon-reload during active hook_deadline on slowhook must keep deadline active
+        check(m.ctl("start", "slowhook").returncode == 0, "start slowhook failed")
+        m.wait_state("slowhook", ("starting",), timeout=2.0)
+        time.sleep(0.1)
+        t_start = time.monotonic()
+        check(m.ctl("daemon-reload").returncode == 0, "daemon-reload failed")
+        m.wait_state("slowhook", ("failed",), timeout=2.0)
+        check(time.monotonic() - t_start < 1.5, "slowhook hook_deadline lost across daemon-reload")
+
+        # Deleted live dyn1 keeps its UID reserved across daemon-reload against new dyn2
+        d1_uid = int(rfs.mark_text("d1").strip())
+        os.unlink(rfs.path("etc/graninit/services.d/30-dyn.gran"))
+        write(
+            rfs.path("etc/graninit/services.d/31-dyn2.gran"),
+            "[dyn2]\ndynamic_user = true\nexec = [\"/bin/sh\", \"-c\", \"/bin/busybox id -u > /marks/d2.tmp && /bin/busybox mv /marks/d2.tmp /marks/d2; exec /bin/busybox sleep 30\"]\n",
+        )
+        check(m.ctl("daemon-reload").returncode == 0, "second daemon-reload failed")
+        check(m.ctl("start", "dyn2").returncode == 0, "start dyn2 failed")
+        rfs.marks(["d2"], timeout=3.0)
+        d2_uid = int(rfs.mark_text("d2").strip())
+        check(d1_uid != d2_uid, f"DynamicUser UID collided across reload: {d1_uid} == {d2_uid}")
+
+        s = m.stats()
+        check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated: {s}")
+    finally:
+        m.stop()
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -4011,6 +4150,7 @@ SCENARIOS = [
     logind_session_and_user_lifecycle,
     systemctl_shim_and_fallback,
     security_batch1_regressions,
+    security_batch2_regressions,
 ]
 
 

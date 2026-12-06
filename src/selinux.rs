@@ -8,6 +8,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::boot::Cmdline;
 use crate::sys::{self, RawFd};
@@ -19,6 +20,20 @@ const SELINUX_POLICY: &[u8] = b"/sys/fs/selinux/policy";
 const SELINUX_POLICYVERS: &[u8] = b"/sys/fs/selinux/policyvers";
 const SELINUX_ENFORCE: &[u8] = b"/sys/fs/selinux/enforce";
 const SELF_ATTR_CURRENT: &[u8] = b"/proc/self/attr/current";
+const REEXEC_MARKER_KEY: &[u8] = b"GRANINIT_SELINUX_REEXEC=";
+const REEXEC_MARKER: &[u8] = b"GRANINIT_SELINUX_REEXEC=1";
+const PROC_REEXEC_CAP: usize = 64 * 1024;
+
+/// Fatal early-boot SELinux error returned when enforcing mode cannot load or enforce policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeError(pub String);
+
+impl fmt::Display for SeError {
+    #[cold]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -113,6 +128,20 @@ pub fn is_init_context(attr: &[u8]) -> bool {
 }
 
 #[cold]
+fn policy_fd_or_err_indicates_loaded(res: sys::Res<RawFd>) -> bool {
+    match res {
+        Ok(fd) => {
+            let mut head = [0u8; 4];
+            let n = sys::read(fd, &mut head).unwrap_or(0);
+            sys::close_quiet(fd);
+            n >= 4
+        }
+        Err(sys::Errno::ACCES | sys::Errno::PERM) => true,
+        Err(_) => false,
+    }
+}
+
+#[cold]
 fn is_already_loaded() -> bool {
     let mut attr = [0u8; 256];
     if let Ok(n) = sys::read_into_at(sys::AT_FDCWD, SELF_ATTR_CURRENT, &mut attr) {
@@ -120,15 +149,7 @@ fn is_already_loaded() -> bool {
             return true;
         }
     }
-    if let Ok(fd) = sys::open(SELINUX_POLICY, sys::o::RDONLY, 0) {
-        let mut head = [0u8; 4];
-        let n = sys::read(fd, &mut head).unwrap_or(0);
-        sys::close_quiet(fd);
-        if n >= 4 {
-            return true;
-        }
-    }
-    false
+    policy_fd_or_err_indicates_loaded(sys::open(SELINUX_POLICY, sys::o::RDONLY, 0))
 }
 
 #[cold]
@@ -247,117 +268,207 @@ fn load_policy_file(path: &str) -> Result<(), String> {
 }
 
 #[cold]
+fn read_proc_nul_capped(path: &[u8], cap: usize) -> Vec<u8> {
+    let Ok(fd) = sys::open(path, sys::o::RDONLY | sys::o::CLOEXEC, 0) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while out.len() < cap {
+        let want = chunk.len().min(cap - out.len());
+        match sys::read(fd, &mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(sys::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+    sys::close_quiet(fd);
+    out
+}
+
+#[cold]
+fn has_reexec_marker(env_raw: &[u8]) -> bool {
+    env_raw
+        .split(|&b| b == 0)
+        .any(|entry| entry == REEXEC_MARKER || entry.starts_with(REEXEC_MARKER_KEY))
+}
+
+/// Builds explicitly NUL-terminated `argv` and `envp` byte arenas so every slice
+/// passed to `execve(2)` has a guaranteed trailing NUL even on unterminated `/proc` reads.
+#[cold]
+fn build_reexec_arenas(
+    exe: &[u8],
+    cmd_raw: &[u8],
+    env_raw: &[u8],
+) -> (Vec<u8>, Vec<usize>, Vec<u8>, Vec<usize>) {
+    let mut cmd_arena = Vec::with_capacity(exe.len() + 1 + cmd_raw.len().min(4096));
+    let mut cmd_offs = Vec::new();
+    cmd_offs.push(0);
+    cmd_arena.extend_from_slice(exe);
+    cmd_arena.push(0);
+
+    let mut first = true;
+    for part in cmd_raw.split(|&b| b == 0) {
+        if first {
+            first = false;
+            continue;
+        }
+        if !part.is_empty() && cmd_offs.len() < 256 {
+            cmd_offs.push(cmd_arena.len());
+            cmd_arena.extend_from_slice(part);
+            cmd_arena.push(0);
+        }
+    }
+
+    let mut env_arena = Vec::with_capacity(env_raw.len() + REEXEC_MARKER.len() + 2);
+    let mut env_offs = Vec::new();
+    for part in env_raw.split(|&b| b == 0) {
+        if !part.is_empty() && !part.starts_with(REEXEC_MARKER_KEY) && env_offs.len() < 1024 {
+            env_offs.push(env_arena.len());
+            env_arena.extend_from_slice(part);
+            env_arena.push(0);
+        }
+    }
+    env_offs.push(env_arena.len());
+    env_arena.extend_from_slice(REEXEC_MARKER);
+    env_arena.push(0);
+
+    (cmd_arena, cmd_offs, env_arena, env_offs)
+}
+
+#[cold]
 fn reexec_pid1() -> Result<(), sys::Errno> {
     let exe_vec = match sys::readlinkat(sys::AT_FDCWD, b"/proc/self/exe")? {
         Some(v) if !v.is_empty() && !v.ends_with(b" (deleted)") => v,
         _ => b"/proc/self/exe".to_vec(),
     };
-    let mut exe_c = Vec::with_capacity(exe_vec.len() + 1);
-    exe_c.extend_from_slice(&exe_vec);
-    exe_c.push(0);
+    let cmd_raw = read_proc_nul_capped(b"/proc/self/cmdline", PROC_REEXEC_CAP);
+    let env_raw = read_proc_nul_capped(b"/proc/self/environ", PROC_REEXEC_CAP);
+    let (cmd_arena, cmd_offs, env_arena, env_offs) =
+        build_reexec_arenas(&exe_vec, &cmd_raw, &env_raw);
 
-    let mut cmd_raw = [0u8; 2048];
-    let cmd_len =
-        sys::read_into_at(sys::AT_FDCWD, b"/proc/self/cmdline", &mut cmd_raw).unwrap_or(0);
-    let mut argv: Vec<*const u8> = Vec::with_capacity(66);
-    argv.push(exe_c.as_ptr());
-    // Skip argv[0] from /proc/self/cmdline and preserve flags passed to PID 1.
-    let mut first = true;
-    for part in cmd_raw[..cmd_len].split(|&b| b == 0) {
-        if first {
-            first = false;
-            continue;
-        }
-        if !part.is_empty() && argv.len() < 64 {
-            argv.push(part.as_ptr());
-        }
+    let mut argv: Vec<*const u8> = Vec::with_capacity(cmd_offs.len() + 1);
+    for off in cmd_offs {
+        argv.push(unsafe { cmd_arena.as_ptr().add(off) });
     }
     argv.push(core::ptr::null());
 
-    let mut env_raw = [0u8; 4096];
-    let env_len =
-        sys::read_into_at(sys::AT_FDCWD, b"/proc/self/environ", &mut env_raw).unwrap_or(0);
-    let mut envp: Vec<*const u8> = Vec::with_capacity(66);
-    for part in env_raw[..env_len].split(|&b| b == 0) {
-        if !part.is_empty() && envp.len() < 64 {
-            envp.push(part.as_ptr());
-        }
+    let mut envp: Vec<*const u8> = Vec::with_capacity(env_offs.len() + 1);
+    for off in env_offs {
+        envp.push(unsafe { env_arena.as_ptr().add(off) });
     }
     envp.push(core::ptr::null());
 
-    // Safety: all pointers point into NUL-terminated slices (`exe_c`, `cmd_raw`,
-    // `env_raw`) kept alive for the call, and both arrays end with NULL.
+    // Safety: all pointers point into NUL-terminated entries inside `cmd_arena`
+    // and `env_arena` kept alive for the call, and both arrays end with NULL.
     unsafe { sys::execve(argv.as_ptr(), envp.as_ptr()) }
+}
+
+#[cold]
+fn write_kmsg_error(msg: &str) {
+    if let Ok(fd) = sys::open(b"/dev/kmsg", sys::o::WRONLY | sys::o::CLOEXEC, 0) {
+        let line = format!("<3>{msg}\n");
+        let _ = sys::write_all(fd, line.as_bytes());
+        sys::close_quiet(fd);
+    }
+}
+
+#[cold]
+fn fail_or_warn(enforce: bool, msg: String, warnings: &mut Vec<String>) -> Result<(), SeError> {
+    if enforce {
+        write_kmsg_error(&msg);
+        warnings.push(msg.clone());
+        Err(SeError(msg))
+    } else {
+        warnings.push(msg);
+        Ok(())
+    }
 }
 
 /// Early-boot SELinux initialization for PID 1.
 ///
-/// Never fails boot catastrophically: if SELinux is absent, disabled, or
-/// already loaded it returns cleanly; any policy/enforce/re-exec issues are
-/// appended to `warnings`.
+/// In permissive/disabled modes (`enforcing=0` or `SELINUX=permissive|disabled`),
+/// issues are recorded in `warnings` and boot continues. When enforcing mode is
+/// required, policy load or `enforce=1` failure logs to `/dev/kmsg` and returns
+/// `Err(SeError)` so `init::run` drops to the emergency shell instead of booting
+/// unconfined.
 #[cold]
 #[inline(never)]
-pub fn init_early(opts: &Cmdline, warnings: &mut Vec<String>) {
+pub fn init_early(opts: &Cmdline, warnings: &mut Vec<String>) -> Result<(), SeError> {
     if opts.selinux == Some(false) {
-        return;
+        return Ok(());
     }
     let cfg_text = match sys::read_file(SELINUX_CONFIG, 64 * 1024) {
         Ok(b) => match String::from_utf8(b) {
             Ok(s) => s,
             Err(_) => {
-                warnings.push("selinux: /etc/selinux/config is not valid UTF-8".to_string());
-                return;
+                return fail_or_warn(
+                    opts.enforcing == Some(true),
+                    "selinux: /etc/selinux/config is not valid UTF-8".to_string(),
+                    warnings,
+                );
             }
         },
-        Err(sys::Errno::NOENT) => return,
+        Err(sys::Errno::NOENT) => {
+            return if opts.enforcing == Some(true) {
+                fail_or_warn(true, "selinux: enforcing requested but /etc/selinux/config is missing".to_string(), warnings)
+            } else {
+                Ok(())
+            };
+        }
         Err(e) => {
-            warnings.push(format!("selinux: read /etc/selinux/config: {e}"));
-            return;
+            return fail_or_warn(
+                opts.enforcing == Some(true),
+                format!("selinux: read /etc/selinux/config: {e}"),
+                warnings,
+            );
         }
     };
     let cfg = parse_config(&cfg_text);
     if cfg.mode == Mode::Disabled {
-        return;
+        return Ok(());
     }
+    let enforce = should_enforce(cfg.mode, opts.enforcing);
 
     if !mount_selinuxfs(warnings) {
-        return;
+        return fail_or_warn(enforce, "selinux: cannot mount selinuxfs".to_string(), warnings);
     }
     if is_already_loaded() {
-        return;
+        return Ok(());
     }
 
     let max_vers = match read_policyvers() {
         Ok(v) => v,
-        Err(e) => {
-            warnings.push(e);
-            return;
-        }
+        Err(e) => return fail_or_warn(enforce, e, warnings),
     };
     let policy_path = match find_policy_path(&cfg.policy_type, max_vers) {
         Ok(p) => p,
-        Err(e) => {
-            warnings.push(e);
-            return;
-        }
+        Err(e) => return fail_or_warn(enforce, e, warnings),
     };
     if let Err(e) = load_policy_file(&policy_path) {
-        warnings.push(e);
-        return;
+        return fail_or_warn(enforce, e, warnings);
     }
 
-    let enforce = should_enforce(cfg.mode, opts.enforcing);
     let val = if enforce { b"1" } else { b"0" };
     if let Err(e) = sys::write_attr(SELINUX_ENFORCE, val) {
-        warnings.push(format!(
-            "selinux: set enforce={}: {e}",
-            if enforce { 1 } else { 0 }
-        ));
+        return fail_or_warn(
+            enforce,
+            format!("selinux: set enforce={}: {e}", if enforce { 1 } else { 0 }),
+            warnings,
+        );
+    }
+
+    let env_raw = read_proc_nul_capped(b"/proc/self/environ", PROC_REEXEC_CAP);
+    if has_reexec_marker(&env_raw) {
+        warnings.push("selinux: GRANINIT_SELINUX_REEXEC=1 already set; skipping re-exec (verify init_exec_t label)".to_string());
+        return Ok(());
     }
 
     if let Err(e) = reexec_pid1() {
         warnings.push(format!("selinux: re-exec PID 1: {e}"));
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -412,5 +523,35 @@ mod tests {
         assert!(!is_init_context(b"system_u:system_r:kernel_t:s0\0"));
         assert!(!is_init_context(b"kernel"));
         assert!(!is_init_context(b""));
+    }
+
+    #[test]
+    fn reexec_arenas_terminate_unterminated_inputs_and_enforce_fails_closed() {
+        // Unterminated cmdline and >4 KiB unterminated environ with stale marker
+        let cmd_raw = b"/sbin/init\0--debug";
+        let mut env_raw = alloc::vec![b'A'; 5000];
+        env_raw[4..5].copy_from_slice(b"=");
+        env_raw.extend_from_slice(b"\0GRANINIT_SELINUX_REEXEC=0\0LAST=val");
+        let (ca, co, ea, eo) = build_reexec_arenas(b"/sbin/graninit", cmd_raw, &env_raw);
+        assert_eq!(co.len(), 2);
+        let c1 = unsafe { core::ffi::CStr::from_ptr(ca.as_ptr().add(co[1]) as *const i8) };
+        assert_eq!(c1.to_bytes(), b"--debug");
+        assert_eq!(eo.len(), 3);
+        let e_last = unsafe { core::ffi::CStr::from_ptr(ea.as_ptr().add(eo[1]) as *const i8) };
+        assert_eq!(e_last.to_bytes(), b"LAST=val");
+        let e_mark = unsafe { core::ffi::CStr::from_ptr(ea.as_ptr().add(eo[2]) as *const i8) };
+        assert_eq!(e_mark.to_bytes(), REEXEC_MARKER);
+        assert!(has_reexec_marker(&ea));
+
+        // EACCES / EPERM treated as already loaded.
+        assert!(policy_fd_or_err_indicates_loaded(Err(sys::Errno::ACCES)));
+        assert!(policy_fd_or_err_indicates_loaded(Err(sys::Errno::PERM)));
+        assert!(!policy_fd_or_err_indicates_loaded(Err(sys::Errno::NOENT)));
+
+        // Fail closed when enforcing=true, warn-and-continue when permissive.
+        let mut w = Vec::new();
+        assert!(fail_or_warn(true, "load failed".into(), &mut w).is_err());
+        assert!(fail_or_warn(false, "load failed".into(), &mut w).is_ok());
+        assert_eq!(w.len(), 2);
     }
 }

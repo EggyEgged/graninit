@@ -767,8 +767,9 @@ pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
         if (!rest.starts_with('/') && !rest.starts_with("%t/") && !rest.starts_with("%h/"))
             || rest.len() < 2
             || rest.contains('\0')
+            || rest.split('/').any(|c| c == "..")
         {
-            Err(format!("'{s}': the path must be absolute"))
+            Err(format!("'{s}': the path must be absolute without '..'"))
         } else if rest.len() >= 108 && kind != SockKind::Fifo {
             Err(format!("'{s}': the path is too long for a socket"))
         } else {
@@ -855,6 +856,11 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
         let Some((kind, addr)) = listen else {
             return Err(format!("{where_}: every socket needs listen = \"kind:address\""));
         };
+        if (mode.is_some() || user.is_some() || group.is_some())
+            && matches!(addr, SockAddr::Abstract(_) | SockAddr::Netlink { .. })
+        {
+            return Err(format!("{where_}: sockets: 'mode', 'user' and 'group' do not apply to abstract or netlink sockets"));
+        }
         if v6only && !matches!(addr, SockAddr::V6(..)) {
             return Err(format!("{where_}: sockets: ipv6_only only applies to tcp6 and udp6"));
         }
@@ -943,8 +949,12 @@ fn want_abs_paths(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> 
     for p in want_names(key, v, where_)? {
         // systemd's `-` ("fine if missing") is what happens anyway.
         let p = p.strip_prefix('-').unwrap_or(&p).to_string();
-        if (!p.starts_with('/') && !p.starts_with("%t/") && !p.starts_with("%h/")) || p.len() > 1000 || p.contains('\0') {
-            return Err(format!("{where_}: '{key}': '{p}' is not an absolute path"));
+        if (!p.starts_with('/') && !p.starts_with("%t/") && !p.starts_with("%h/"))
+            || p.len() > 1000
+            || p.contains('\0')
+            || p.split('/').any(|c| c == "..")
+        {
+            return Err(format!("{where_}: '{key}': '{p}' is not a safe absolute path"));
         }
         out.push(p);
     }
@@ -1636,27 +1646,29 @@ fn expand_user_str(s: &str, runtime: &str, home: &str, user: &str, uid: &str) ->
     if !s.contains('%') {
         return None;
     }
-    let bytes = s.as_bytes();
+    let safe_user = if user.is_empty() || user.contains('/') || user.contains("..") || user.contains('\0') {
+        uid
+    } else {
+        user
+    };
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b't' => out.push_str(runtime),
-                b'h' => out.push_str(home),
-                b'u' => out.push_str(user),
-                b'U' => out.push_str(uid),
-                b'%' => out.push('%'),
-                other => {
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('t') => out.push_str(runtime),
+                Some('h') => out.push_str(home),
+                Some('u') => out.push_str(safe_user),
+                Some('U') => out.push_str(uid),
+                Some('%') => out.push('%'),
+                Some(other) => {
                     out.push('%');
-                    out.push(other as char);
+                    out.push(other);
                 }
+                None => out.push('%'),
             }
-            i += 2;
         } else {
-            let ch = s[i..].chars().next()?;
             out.push(ch);
-            i += ch.len_utf8();
         }
     }
     Some(out)
@@ -2723,5 +2735,48 @@ LANG = "en_US.UTF-8"
                 ("USER".into(), "alice".into()),
             ]
         );
+    }
+
+    #[test]
+    fn user_specifiers_utf8_no_panic_and_traversal_and_socket_meta_rejected() {
+        // Multi-byte UTF-8 after '%' never panics, and unsafe %u falls back to uid.
+        assert_eq!(
+            expand_user_str("--arg=%é-ok-%u-%%-%U", "/run/u/1", "/h/u", "alice", "1000").as_deref(),
+            Some("--arg=%é-ok-alice-%-1000")
+        );
+        assert_eq!(
+            expand_user_str("--user=%u", "/run/u/1", "/h/u", "../evil", "1000").as_deref(),
+            Some("--user=1000")
+        );
+
+        // '..' rejected in %t/%h socket paths and want_abs_paths (exec_pre / env_file etc.).
+        assert!(parse_listen("unix:%t/../../tmp/evil.sock").is_err());
+        assert!(parse_listen("fifo:%h/../etc/fifo").is_err());
+        assert!(one_unit(
+            b"[s]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"unix:%t/../evil.sock\" }]\n"
+        )
+        .is_err());
+        assert!(one_unit(
+            b"[s]\nexec = [\"/bin/true\"]\nread_only_paths = [\"%t/../etc\"]\n"
+        )
+        .is_err());
+        assert!(one_unit(
+            b"[s]\nexec = [\"/bin/true\"]\nread_write_paths = [\"%h/../../tmp\"]\n"
+        )
+        .is_err());
+
+        // mode/user/group rejected on abstract and netlink sockets.
+        assert!(one_unit(
+            b"[a]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"unix:@abs\", mode = \"0600\" }]\n"
+        )
+        .is_err());
+        assert!(one_unit(
+            b"[a]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"unix:@abs\", user = \"root\" }]\n"
+        )
+        .is_err());
+        assert!(one_unit(
+            b"[a]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"netlink:kobject-uevent:1\", group = \"wheel\" }]\n"
+        )
+        .is_err());
     }
 }
