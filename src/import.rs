@@ -84,6 +84,14 @@ pub struct Spec {
     pub env: Vec<(String, String)>,
     pub env_file: Vec<String>,
     pub create_dirs: Vec<String>,
+    /// Optional non-0755 octal mode per entry in `create_dirs`.
+    pub create_dir_modes: Vec<String>,
+    /// Native `exec_pre` commands.
+    pub exec_pre: Vec<Vec<String>>,
+    /// Native `exec_post` commands.
+    pub exec_post: Vec<Vec<String>>,
+    /// Native `exec_reload` command.
+    pub exec_reload: Option<Vec<String>>,
     /// Further `key = value` lines, already in TOML.
     pub extras: Vec<String>,
     pub no_boot: bool,
@@ -101,6 +109,16 @@ fn push_unique(v: &mut Vec<String>, s: &str) {
     if !s.is_empty() && !v.iter().any(|x| x == s) {
         v.push(s.to_string());
     }
+}
+
+fn set_extra(extras: &mut Vec<String>, key: &str, line: String) {
+    extras.retain(|e| {
+        let Some(rest) = e.strip_prefix(key) else {
+            return true;
+        };
+        !rest.starts_with(" =")
+    });
+    extras.push(line);
 }
 
 // Byte-level stand-ins for `str::contains(&str)` and `[String]::join`: the
@@ -236,6 +254,17 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
     if !spec.exec_stop.is_empty() {
         out.push_str(&format!("exec_stop = {}\n", toml_array(&spec.exec_stop)));
     }
+    if !spec.exec_pre.is_empty() {
+        let cmds: Vec<String> = spec.exec_pre.iter().map(|c| toml_array(c)).collect();
+        out.push_str(&format!("exec_pre = [{}]\n", join(&cmds, ", ")));
+    }
+    if !spec.exec_post.is_empty() {
+        let cmds: Vec<String> = spec.exec_post.iter().map(|c| toml_array(c)).collect();
+        out.push_str(&format!("exec_post = [{}]\n", join(&cmds, ", ")));
+    }
+    if let Some(ref rel) = spec.exec_reload {
+        out.push_str(&format!("exec_reload = {}\n", toml_array(rel)));
+    }
     if !needs.is_empty() {
         out.push_str(&format!("needs = {}\n", toml_array(&needs)));
     }
@@ -271,7 +300,21 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
         out.push_str(" }\n");
     }
     if !spec.create_dirs.is_empty() {
-        out.push_str(&format!("create_dirs = {}\n", toml_array(&spec.create_dirs)));
+        let any_custom = spec.create_dir_modes.iter().any(|m| !m.is_empty() && m != "0755");
+        if any_custom {
+            let mut items = Vec::with_capacity(spec.create_dirs.len());
+            for (i, d) in spec.create_dirs.iter().enumerate() {
+                match spec.create_dir_modes.get(i).map(String::as_str) {
+                    Some(m) if !m.is_empty() && m != "0755" => {
+                        items.push(format!("{{ path = {}, mode = {} }}", toml_quote(d), toml_quote(m)));
+                    }
+                    _ => items.push(toml_quote(d)),
+                }
+            }
+            out.push_str(&format!("create_dirs = [{}]\n", join(&items, ", ")));
+        } else {
+            out.push_str(&format!("create_dirs = {}\n", toml_array(&spec.create_dirs)));
+        }
     }
     for e in &spec.extras {
         out.push_str(e);
@@ -287,6 +330,10 @@ pub fn render(spec: &Spec, known: &dyn Fn(&str) -> bool) -> String {
 /// what `default_target` or `graninit.unit=` on the kernel command line can
 /// name. `services` are the imported units (`50-*.gran`).
 pub fn target_specs(services: &[String]) -> Vec<Spec> {
+    target_specs_with_dm(services, &[])
+}
+
+pub fn target_specs_with_dm(boot_services: &[String], dm_services: &[String]) -> Vec<Spec> {
     let t = |name: &str, comment: &str| {
         let mut s = Spec { name: name.into(), target: true, ..Spec::default() };
         s.comments.push(comment.into());
@@ -302,11 +349,15 @@ pub fn target_specs(services: &[String]) -> Vec<Spec> {
     online.wants.push(NETWORK_ONLINE.into());
     let mut multi = t("multi-user.target", "everything imported, started");
     multi.wants.extend(["basic.target", "udevd", "udev-trigger", "dbus", "elogind"].map(String::from));
-    multi.wants.extend(services.iter().cloned());
+    multi.wants.extend(boot_services.iter().cloned());
     multi.after.push("basic.target".into());
     let mut graphical = t("graphical.target", "multi-user plus a display manager");
     graphical.wants.push("multi-user.target".into());
-    graphical.wants.extend(services.iter().filter(|n| ["sddm", "gdm", "lightdm", "greetd", "lxdm", "ly"].contains(&n.as_str())).cloned());
+    for n in boot_services.iter().chain(dm_services.iter()) {
+        if ["plasmalogin", "sddm", "gdm", "lightdm", "greetd", "lxdm", "ly"].contains(&n.as_str()) {
+            push_unique(&mut graphical.wants, n);
+        }
+    }
     graphical.after.push("multi-user.target".into());
     vec![local, basic, online, multi, graphical]
 }
@@ -417,6 +468,8 @@ fn ini_entries(text: &str) -> Vec<(String, String, String)> {
 pub struct ExecLine {
     /// `-`: a failure is ignored.
     pub ignore_failure: bool,
+    /// `+` / `!`: runs with full root privileges instead of unit's `user`/sandbox.
+    pub as_root: bool,
     /// `:`: no variable expansion.
     pub literal: bool,
     pub argv: Vec<String>,
@@ -434,7 +487,7 @@ pub fn split_exec(raw: &str) -> ExecLine {
             '-' => line.ignore_failure = true,
             ':' => line.literal = true,
             '@' => argv0 = true,
-            '+' | '!' | '|' => {}
+            '+' | '!' | '|' => line.as_root = true,
             _ => break,
         }
         s = &s[1..];
@@ -488,7 +541,7 @@ pub fn systemd_skipped(name: &str) -> bool {
         "systemd-", "getty@", "serial-getty@", "autovt@", "container-getty@", "user@", "user-runtime-dir@", "initrd-", "plymouth", "dracut", "emergency", "rescue", "dbus",
     ];
     // NetworkManager-wait-online is what the generated `network-online` does.
-    const NAMES: [&str; 7] = ["console-getty", "kmod-static-nodes", "ldconfig", "udev", "debug-shell", "sulogin", "NetworkManager-wait-online"];
+    const NAMES: [&str; 9] = ["console-getty", "kmod-static-nodes", "ldconfig", "udev", "debug-shell", "sulogin", "NetworkManager-wait-online", "selinux-autorelabel", "selinux-autorelabel-mark"];
     PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name)
 }
 
@@ -517,8 +570,84 @@ pub fn map_systemd_dep(dep: &str) -> Result<String, String> {
     }
 }
 
-/// Replaces unit specifiers (`%i`, `%n`, ...) in `value`.
-fn specifiers(value: &str, unit: &str, instance: Option<&str>) -> String {
+struct SpecCtx {
+    hostname: String,
+    machine_id: String,
+    user: String,
+    uid: String,
+    group: String,
+    gid: String,
+    home: String,
+}
+
+impl Default for SpecCtx {
+    fn default() -> Self {
+        Self {
+            hostname: "localhost".into(),
+            machine_id: String::new(),
+            user: "root".into(),
+            uid: "0".into(),
+            group: "root".into(),
+            gid: "0".into(),
+            home: "/root".into(),
+        }
+    }
+}
+
+fn build_spec_ctx(root: &str, text: &str) -> SpecCtx {
+    let mut ctx = SpecCtx::default();
+    if let Ok(b) = sys::read_file(paths::under(root, "/etc/hostname").as_bytes(), 256) {
+        let s = String::from_utf8_lossy(&b).trim().to_string();
+        if !s.is_empty() {
+            ctx.hostname = s;
+        }
+    }
+    if let Ok(b) = sys::read_file(paths::under(root, "/etc/machine-id").as_bytes(), 256) {
+        ctx.machine_id = String::from_utf8_lossy(&b).trim().to_string();
+    }
+    let mut want_user: Option<String> = None;
+    let mut want_group: Option<String> = None;
+    for (sec, k, v) in ini_entries(text) {
+        if sec == "Service" && k == "User" && !v.is_empty() {
+            want_user = Some(v);
+        } else if sec == "Service" && k == "Group" && !v.is_empty() {
+            want_group = Some(v);
+        }
+    }
+    if let Some(ref u) = want_user {
+        ctx.user = u.clone();
+        if let Ok(pw) = sys::read_file(paths::under(root, "/etc/passwd").as_bytes(), 1 << 20) {
+            let txt = String::from_utf8_lossy(&pw);
+            if let Some(line) = txt.lines().find(|l| l.split(':').next() == Some(u.as_str())) {
+                let cols: Vec<&str> = line.split(':').collect();
+                if cols.len() >= 6 {
+                    ctx.uid = cols[2].to_string();
+                    ctx.gid = cols[3].to_string();
+                    if !cols[5].is_empty() {
+                        ctx.home = cols[5].to_string();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref g) = want_group {
+        ctx.group = g.clone();
+        if let Ok(gr) = sys::read_file(paths::under(root, "/etc/group").as_bytes(), 1 << 20) {
+            let txt = String::from_utf8_lossy(&gr);
+            if let Some(line) = txt.lines().find(|l| l.split(':').next() == Some(g.as_str())) {
+                if let Some(gid) = line.split(':').nth(2) {
+                    ctx.gid = gid.to_string();
+                }
+            }
+        }
+    } else if want_user.is_some() {
+        ctx.group = ctx.user.clone();
+    }
+    ctx
+}
+
+/// Replaces unit specifiers (`%i`, `%n`, `%S`, `%C`, `%L`, `%E`, `%T`, `%V`, `%H`, `%m`, `%u`, `%U`, `%g`, `%G`, `%h`, `%t`) in `value`.
+fn specifiers_ctx(value: &str, unit: &str, instance: Option<&str>, ctx: &SpecCtx) -> String {
     if !value.contains('%') {
         return value.to_string();
     }
@@ -539,6 +668,19 @@ fn specifiers(value: &str, unit: &str, instance: Option<&str>) -> String {
             Some('N') => out.push_str(stem),
             Some('p') | Some('P') => out.push_str(prefix),
             Some('t') => out.push_str("/run"),
+            Some('S') => out.push_str("/var/lib"),
+            Some('C') => out.push_str("/var/cache"),
+            Some('L') => out.push_str("/var/log"),
+            Some('E') => out.push_str("/etc"),
+            Some('T') => out.push_str("/tmp"),
+            Some('V') => out.push_str("/var/tmp"),
+            Some('H') => out.push_str(&ctx.hostname),
+            Some('m') => out.push_str(&ctx.machine_id),
+            Some('u') => out.push_str(&ctx.user),
+            Some('U') => out.push_str(&ctx.uid),
+            Some('g') => out.push_str(&ctx.group),
+            Some('G') => out.push_str(&ctx.gid),
+            Some('h') => out.push_str(&ctx.home),
             Some('%') => out.push('%'),
             Some(other) => {
                 out.push('%');
@@ -549,6 +691,8 @@ fn specifiers(value: &str, unit: &str, instance: Option<&str>) -> String {
     }
     out
 }
+
+
 
 fn signal_name(v: &str) -> Option<&'static str> {
     let v = v.trim().trim_start_matches("SIG");
@@ -716,23 +860,41 @@ fn shell_line(l: &ExecLine) -> String {
 pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh: &str) -> Spec {
     let stem = unit.strip_suffix(".service").unwrap_or(unit);
     let instance = stem.split_once('@').map(|(_, i)| i).filter(|i| !i.is_empty());
+    let sctx = build_spec_ctx(root, text);
     let mut spec = Spec { name: clean_name(stem), ..Spec::default() };
     let mut description: Option<String> = None;
     let mut ty = String::from("simple");
     let mut pre: Vec<ExecLine> = Vec::new();
     let mut main: Vec<ExecLine> = Vec::new();
+    let mut post: Vec<ExecLine> = Vec::new();
+    let mut reload: Vec<ExecLine> = Vec::new();
     let mut stop: Vec<ExecLine> = Vec::new();
     let mut restart: Option<String> = None;
     let mut user: Option<String> = None;
     let mut default_deps = true;
     let mut dynamic_user = false;
+    let mut pid_file: Option<String> = None;
+    let mut bus_name: Option<String> = None;
+    let mut cond_paths: Vec<String> = Vec::new();
+    let mut dir_entries: Vec<(usize, String)> = Vec::new();
+    let mut dir_modes: [String; 5] = [
+        "0755".into(),
+        "0755".into(),
+        "0755".into(),
+        "0755".into(),
+        "0755".into(),
+    ];
     let mut ignored: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut start_timeout: Option<u64> = None;
+    let mut ro_paths: Vec<String> = Vec::new();
+    let mut rw_paths: Vec<String> = Vec::new();
+    let mut cap_bounding: Option<Vec<String>> = None;
+    let mut cap_ambient: Option<Vec<String>> = None;
 
     let dep = |spec: &mut Spec, list: u8, v: &str| {
         for tok in v.split_ascii_whitespace() {
-            let tok = specifiers(tok, unit, instance);
+            let tok = specifiers_ctx(tok, unit, instance, &sctx);
             match map_systemd_dep(&tok) {
                 Ok(name) => {
                     let dst = match list {
@@ -752,7 +914,7 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
     };
 
     for (section, key, raw) in ini_entries(text) {
-        let v = specifiers(&raw, unit, instance);
+        let v = specifiers_ctx(&raw, unit, instance, &sctx);
         let v = v.as_str();
         match (section.as_str(), key.as_str()) {
             ("Unit", "Description") => description = Some(v.to_string()),
@@ -775,26 +937,86 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
             ("Unit", "After") => dep(&mut spec, 1, v),
             ("Unit", "Before") => dep(&mut spec, 2, v),
             ("Unit", "DefaultDependencies") => default_deps = !matches!(v, "no" | "false" | "0"),
-            ("Unit", "ConditionPathExists") | ("Unit", "ConditionPathIsDirectory") => {
+            ("Unit", "ConditionPathExists") => {
+                if v.is_empty() {
+                    cond_paths.clear();
+                } else {
+                    let path_part = v.strip_prefix('!').unwrap_or(v);
+                    if path_part.starts_with('/') {
+                        push_unique(&mut cond_paths, v);
+                    } else {
+                        push_unique(&mut ignored, "ConditionPathExists");
+                    }
+                }
+            }
+            ("Unit", "ConditionPathIsDirectory") => {
                 let (negate, path) = match v.strip_prefix('!') {
                     Some(p) => (true, p),
                     None => (false, v),
                 };
                 if path.starts_with('/') {
                     let p = paths::under(root, path);
-                    let holds = if key == "ConditionPathIsDirectory" {
-                        matches!(sys::stat(p.as_bytes()), Ok(s) if s.is_dir())
-                    } else {
-                        sys::exists(p.as_bytes())
-                    };
+                    let holds = matches!(sys::stat(p.as_bytes()), Ok(s) if s.is_dir());
                     if holds == negate {
                         spec.no_boot = true;
                         notes.push(format!("{key}={v} does not hold here, so it does not start at boot"));
                     }
                 }
             }
+            ("Unit", "ConditionVirtualization") => {
+                let mapped = match v.trim().to_ascii_lowercase().as_str() {
+                    "yes" | "true" | "1" => Some("condition_virtualization = true"),
+                    "no" | "false" | "0" => Some("condition_virtualization = false"),
+                    "vm" | "kvm" | "qemu" | "bochs" | "xen" | "vmware" | "microsoft" | "oracle" => {
+                        Some("condition_virtualization = \"vm\"")
+                    }
+                    "container" | "systemd-nspawn" | "lxc" | "docker" | "podman" => {
+                        Some("condition_virtualization = \"container\"")
+                    }
+                    _ => None,
+                };
+                if let Some(line) = mapped {
+                    spec.extras.retain(|e| !e.starts_with("condition_virtualization ="));
+                    spec.extras.push(line.into());
+                } else {
+                    push_unique(&mut ignored, "ConditionVirtualization");
+                }
+            }
+            ("Unit", "ConditionSecurity") => {
+                if v == "!selinux" {
+                    push_unique(&mut cond_paths, "!/sys/fs/selinux/enforce");
+                } else if v == "selinux" {
+                    push_unique(&mut cond_paths, "/sys/fs/selinux/enforce");
+                } else {
+                    push_unique(&mut ignored, "ConditionSecurity");
+                }
+            }
+            ("Unit", "ConditionKernelCommandLine") => {
+                let (negate, tok) = match v.strip_prefix('!') {
+                    Some(t) => (true, t),
+                    None => (false, v),
+                };
+                let cmdline = sys::read_file(b"/proc/cmdline", 4096)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                let holds = cmdline.split_ascii_whitespace().any(|w| w == tok || w.split_once('=').is_some_and(|(k, _)| k == tok));
+                if holds == negate {
+                    spec.no_boot = true;
+                    notes.push(format!("ConditionKernelCommandLine={v} does not hold here, so it does not start at boot"));
+                }
+            }
             ("Unit", k) if k.starts_with("Condition") || k.starts_with("Assert") => push_unique(&mut ignored, k),
             ("Service", "Type") => ty = v.to_string(),
+            ("Service", "PIDFile") => {
+                if v.starts_with('/') {
+                    pid_file = Some(crate::config::legacy_run_alias(v).unwrap_or_else(|| v.to_string()));
+                }
+            }
+            ("Service", "BusName") => {
+                if !v.is_empty() {
+                    bus_name = Some(v.to_string());
+                }
+            }
             ("Service", "ExecStartPre") => {
                 if v.is_empty() {
                     pre.clear();
@@ -809,6 +1031,20 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                     main.push(split_exec(v));
                 }
             }
+            ("Service", "ExecStartPost") => {
+                if v.is_empty() {
+                    post.clear();
+                } else {
+                    post.push(split_exec(v));
+                }
+            }
+            ("Service", "ExecReload") => {
+                if v.is_empty() {
+                    reload.clear();
+                } else {
+                    reload.push(split_exec(v));
+                }
+            }
             ("Service", "ExecStop") => {
                 if v.is_empty() {
                     stop.clear();
@@ -816,25 +1052,25 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                     stop.push(split_exec(v));
                 }
             }
-            ("Service", "ExecStartPost") | ("Service", "ExecReload") | ("Service", "ExecStopPost") => push_unique(&mut ignored, &key),
+            ("Service", "ExecStopPost") => push_unique(&mut ignored, &key),
             ("Service", "WorkingDirectory") => {
                 let d = v.trim_start_matches('-');
                 if d.starts_with('/') {
-                    spec.extras.push(format!("chdir = {}", toml_quote(d)));
+                    set_extra(&mut spec.extras, "chdir", format!("chdir = {}", toml_quote(d)));
                 }
             }
             ("Service", "User") => user = Some(v.to_string()),
-            ("Service", "Group") => spec.extras.push(format!("group = {}", toml_quote(v))),
+            ("Service", "Group") => set_extra(&mut spec.extras, "group", format!("group = {}", toml_quote(v))),
             ("Service", "DynamicUser") => dynamic_user = matches!(v, "yes" | "true" | "1"),
-            ("Service", "UMask") => spec.extras.push(format!("umask = {}", toml_quote(v))),
+            ("Service", "UMask") => set_extra(&mut spec.extras, "umask", format!("umask = {}", toml_quote(v))),
             ("Service", "Nice") => {
                 if let Ok(n) = v.parse::<i32>() {
-                    spec.extras.push(format!("nice = {n}"));
+                    set_extra(&mut spec.extras, "nice", format!("nice = {n}"));
                 }
             }
             ("Service", "OOMScoreAdjust") => {
                 if let Ok(n) = v.parse::<i32>() {
-                    spec.extras.push(format!("oom_score_adj = {n}"));
+                    set_extra(&mut spec.extras, "oom_score_adj", format!("oom_score_adj = {n}"));
                 }
             }
             ("Service", "Environment") => {
@@ -845,17 +1081,24 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                     }
                 }
             }
-            ("Service", "EnvironmentFile") => push_unique(&mut spec.env_file, v),
+            ("Service", "EnvironmentFile") => {
+                if v.is_empty() {
+                    spec.env_file.clear();
+                } else {
+                    for f in v.split_ascii_whitespace() {
+                        push_unique(&mut spec.env_file, f);
+                    }
+                }
+            }
             ("Service", "Restart") => restart = Some(v.to_string()),
             ("Service", "RestartSec") => {
                 if let Some(ns) = crate::config::parse_duration_ns(v) {
-                    spec.extras.push(format!("restart_delay_ms = {}", ns / 1_000_000));
+                    set_extra(&mut spec.extras, "restart_delay_ms", format!("restart_delay_ms = {}", ns / 1_000_000));
                 }
             }
             ("Service", "TimeoutStopSec") | ("Service", "TimeoutSec") => {
                 if let Some(ns) = crate::config::parse_duration_ns(v) {
-                    spec.extras.retain(|e| !e.starts_with("stop_timeout_ms"));
-                    spec.extras.push(format!("stop_timeout_ms = {}", ns / 1_000_000));
+                    set_extra(&mut spec.extras, "stop_timeout_ms", format!("stop_timeout_ms = {}", ns / 1_000_000));
                 }
                 if key == "TimeoutSec" {
                     start_timeout = crate::config::parse_duration_ns(v);
@@ -863,122 +1106,168 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
             }
             ("Service", "TimeoutStartSec") => start_timeout = crate::config::parse_duration_ns(v),
             ("Service", "KillSignal") => match signal_name(v) {
-                Some(s) => spec.extras.push(format!("stop_signal = \"{s}\"")),
+                Some(s) => set_extra(&mut spec.extras, "stop_signal", format!("stop_signal = \"{s}\"")),
                 None => notes.push(format!("KillSignal={v} has no graninit equivalent")),
             },
             ("Service", "KillMode") => match v {
-                "process" => spec.extras.push("kill_mode = \"process\"".into()),
-                "control-group" | "cgroup" => spec.extras.push("kill_mode = \"cgroup\"".into()),
-                "mixed" => spec.extras.push("kill_mode = \"mixed\"".into()),
+                "process" => set_extra(&mut spec.extras, "kill_mode", "kill_mode = \"process\"".into()),
+                "control-group" | "cgroup" => set_extra(&mut spec.extras, "kill_mode", "kill_mode = \"cgroup\"".into()),
+                "mixed" => set_extra(&mut spec.extras, "kill_mode", "kill_mode = \"mixed\"".into()),
                 _ => {}
             },
             ("Service", "StandardOutput") => match v.split(':').next().unwrap_or("") {
-                "null" => spec.extras.push("output = \"null\"".into()),
-                "tty" | "journal+console" | "kmsg+console" | "syslog+console" => spec.extras.push("output = \"console\"".into()),
+                "null" => set_extra(&mut spec.extras, "output", "output = \"null\"".into()),
+                "tty" | "journal+console" | "kmsg+console" | "syslog+console" => set_extra(&mut spec.extras, "output", "output = \"console\"".into()),
                 _ => {}
             },
             ("Service", "MemoryMax") | ("Service", "MemoryLimit") => {
-                spec.extras.push(format!("memory_max = {}", toml_quote(if v == "infinity" { "max" } else { v })))
+                set_extra(&mut spec.extras, "memory_max", format!("memory_max = {}", toml_quote(if v == "infinity" { "max" } else { v })))
             }
-            ("Service", "MemoryHigh") => spec.extras.push(format!("memory_high = {}", toml_quote(if v == "infinity" { "max" } else { v }))),
-            ("Service", "CPUQuota") => spec.extras.push(format!("cpu_quota = {}", toml_quote(v))),
+            ("Service", "MemoryHigh") => set_extra(&mut spec.extras, "memory_high", format!("memory_high = {}", toml_quote(if v == "infinity" { "max" } else { v }))),
+            ("Service", "CPUQuota") => set_extra(&mut spec.extras, "cpu_quota", format!("cpu_quota = {}", toml_quote(v))),
             ("Service", "CPUWeight") => {
                 if let Ok(n) = v.parse::<u32>() {
-                    spec.extras.push(format!("cpu_weight = {n}"));
+                    set_extra(&mut spec.extras, "cpu_weight", format!("cpu_weight = {n}"));
                 }
             }
             ("Service", "TasksMax") => match v {
-                "infinity" => spec.extras.push("pids_max = \"max\"".into()),
-                n if n.parse::<u64>().is_ok() => spec.extras.push(format!("pids_max = {n}")),
+                "infinity" => set_extra(&mut spec.extras, "pids_max", "pids_max = \"max\"".into()),
+                n if n.parse::<u64>().is_ok() => set_extra(&mut spec.extras, "pids_max", format!("pids_max = {n}")),
                 _ => push_unique(&mut ignored, "TasksMax"),
             },
             ("Service", "Delegate") => {
                 if matches!(v, "yes" | "true" | "1") {
-                    spec.extras.push("cgroup_delegate = true".into());
+                    set_extra(&mut spec.extras, "cgroup_delegate", "cgroup_delegate = true".into());
                 }
             }
-            ("Service", "LimitNOFILE") => spec.extras.extend(limit_line("limit_nofile", v)),
-            ("Service", "LimitNPROC") => spec.extras.extend(limit_line("limit_nproc", v)),
-            ("Service", "LimitMEMLOCK") => spec.extras.extend(limit_line("limit_memlock", v)),
-            ("Service", "LimitCORE") => spec.extras.extend(limit_line("limit_core", v)),
-            ("Service", "LimitAS") => spec.extras.extend(limit_line("limit_as", v)),
+            ("Service", "LimitNOFILE") => {
+                if let Some(l) = limit_line("limit_nofile", v) {
+                    set_extra(&mut spec.extras, "limit_nofile", l);
+                }
+            }
+            ("Service", "LimitNPROC") => {
+                if let Some(l) = limit_line("limit_nproc", v) {
+                    set_extra(&mut spec.extras, "limit_nproc", l);
+                }
+            }
+            ("Service", "LimitMEMLOCK") => {
+                if let Some(l) = limit_line("limit_memlock", v) {
+                    set_extra(&mut spec.extras, "limit_memlock", l);
+                }
+            }
+            ("Service", "LimitCORE") => {
+                if let Some(l) = limit_line("limit_core", v) {
+                    set_extra(&mut spec.extras, "limit_core", l);
+                }
+            }
+            ("Service", "LimitAS") => {
+                if let Some(l) = limit_line("limit_as", v) {
+                    set_extra(&mut spec.extras, "limit_as", l);
+                }
+            }
             ("Service", k @ ("RuntimeDirectory" | "StateDirectory" | "CacheDirectory" | "LogsDirectory" | "ConfigurationDirectory")) => {
-                let base = match k {
-                    "RuntimeDirectory" => "/run",
-                    "StateDirectory" => "/var/lib",
-                    "CacheDirectory" => "/var/cache",
-                    "LogsDirectory" => "/var/log",
-                    _ => "/etc",
+                let (cat, base) = match k {
+                    "RuntimeDirectory" => (0, "/run"),
+                    "StateDirectory" => (1, "/var/lib"),
+                    "CacheDirectory" => (2, "/var/cache"),
+                    "LogsDirectory" => (3, "/var/log"),
+                    _ => (4, "/etc"),
                 };
-                for d in v.split_ascii_whitespace() {
-                    let d = d.split(':').next().unwrap_or(d).trim_matches('/');
-                    if !d.is_empty() && !d.split('/').any(|c| c == "..") {
-                        // create_dirs never goes through a symlink: name
-                        // /run, not its legacy alias /var/run.
-                        let path = format!("{base}/{d}");
-                        push_unique(&mut spec.create_dirs, &crate::config::legacy_run_alias(&path).unwrap_or(path));
+                if v.is_empty() {
+                    dir_entries.retain(|(c, _)| *c != cat);
+                } else {
+                    for d in v.split_ascii_whitespace() {
+                        let d = d.split(':').next().unwrap_or(d).trim_matches('/');
+                        if !d.is_empty() && !d.split('/').any(|c| c == "..") {
+                            let path = format!("{base}/{d}");
+                            let norm = crate::config::legacy_run_alias(&path).unwrap_or(path);
+                            if !dir_entries.iter().any(|(_, existing)| existing == &norm) {
+                                dir_entries.push((cat, norm));
+                            }
+                        }
                     }
+                }
+            }
+            ("Service", k @ ("RuntimeDirectoryMode" | "StateDirectoryMode" | "CacheDirectoryMode" | "LogsDirectoryMode" | "ConfigurationDirectoryMode")) => {
+                let cat = match k {
+                    "RuntimeDirectoryMode" => 0,
+                    "StateDirectoryMode" => 1,
+                    "CacheDirectoryMode" => 2,
+                    "LogsDirectoryMode" => 3,
+                    _ => 4,
+                };
+                let s = v.trim();
+                if !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                    dir_modes[cat] = format!("{s:0>4}");
                 }
             }
             ("Service", "NoNewPrivileges") => {
                 if matches!(v, "yes" | "true" | "1" | "on") {
-                    spec.extras.push("no_new_privs = true".into());
+                    set_extra(&mut spec.extras, "no_new_privs", "no_new_privs = true".into());
+                } else if matches!(v, "no" | "false" | "0" | "off") {
+                    set_extra(&mut spec.extras, "no_new_privs", "no_new_privs = false".into());
                 }
             }
             ("Service", "PrivateTmp") => {
                 if matches!(v, "yes" | "true" | "1" | "on") {
-                    spec.extras.push("private_tmp = true".into());
+                    set_extra(&mut spec.extras, "private_tmp", "private_tmp = true".into());
                 }
             }
             ("Service", "ProtectSystem") => match v {
-                "yes" | "true" | "1" | "on" => spec.extras.push("protect_system = true".into()),
-                "full" => spec.extras.push("protect_system = \"full\"".into()),
-                "strict" => spec.extras.push("protect_system = \"strict\"".into()),
+                "yes" | "true" | "1" | "on" => set_extra(&mut spec.extras, "protect_system", "protect_system = true".into()),
+                "full" => set_extra(&mut spec.extras, "protect_system", "protect_system = \"full\"".into()),
+                "strict" => set_extra(&mut spec.extras, "protect_system", "protect_system = \"strict\"".into()),
                 _ => {}
             },
             ("Service", k @ ("ReadOnlyPaths" | "ReadWritePaths")) => {
-                let mut paths: Vec<String> = Vec::new();
-                for p in v.split_ascii_whitespace() {
-                    let p = p.trim_start_matches(['-', '+']);
-                    if p.starts_with('/') && !p.contains('%') && !p.contains('$') {
-                        push_unique(&mut paths, p);
-                    } else {
-                        push_unique(&mut ignored, k);
+                let dst = if k == "ReadOnlyPaths" { &mut ro_paths } else { &mut rw_paths };
+                if v.trim().is_empty() {
+                    dst.clear();
+                } else {
+                    for p in v.split_ascii_whitespace() {
+                        let p = p.trim_start_matches(['-', '+']);
+                        if p.starts_with('/') && !p.contains('%') && !p.contains('$') {
+                            push_unique(dst, p);
+                        } else {
+                            push_unique(&mut ignored, k);
+                        }
                     }
-                }
-                if !paths.is_empty() {
-                    let key = if k == "ReadOnlyPaths" { "read_only_paths" } else { "read_write_paths" };
-                    spec.extras.push(format!("{key} = {}", toml_array(&paths)));
                 }
             }
             ("Service", k @ ("CapabilityBoundingSet" | "AmbientCapabilities")) => {
-                // A leading `~` means every capability but these.
-                let (invert, list) = match v.trim().strip_prefix('~') {
-                    Some(rest) => (true, rest),
-                    None => (false, v.trim()),
-                };
-                let mut named: Vec<String> = Vec::new();
-                for c in list.split_ascii_whitespace() {
-                    if crate::config::capability_bit(c).is_some() {
-                        push_unique(&mut named, &c.to_ascii_uppercase());
-                    } else {
-                        push_unique(&mut ignored, k);
-                    }
-                }
-                let caps: Vec<String> = if invert {
-                    crate::config::capability_names().into_iter().filter(|n| !named.iter().any(|x| x.trim_start_matches("CAP_") == n.trim_start_matches("CAP_"))).collect()
+                let slot = if k == "CapabilityBoundingSet" { &mut cap_bounding } else { &mut cap_ambient };
+                if v.trim().is_empty() {
+                    // Empty assignment resets the list (for CapabilityBoundingSet this means drop all).
+                    *slot = if k == "CapabilityBoundingSet" { Some(Vec::new()) } else { None };
                 } else {
-                    named
-                };
-                let key = if k == "CapabilityBoundingSet" { "cap_bounding" } else { "cap_ambient" };
-                // An empty value (`CapabilityBoundingSet=`) resets the list in systemd:
-                // here it is an empty list, which drops everything.
-                if !v.trim().is_empty() || key == "cap_bounding" {
-                    spec.extras.push(format!("{key} = {}", toml_array(&caps)));
+                    let (invert, list) = match v.trim().strip_prefix('~') {
+                        Some(rest) => (true, rest),
+                        None => (false, v.trim()),
+                    };
+                    let mut named: Vec<String> = Vec::new();
+                    for c in list.split_ascii_whitespace() {
+                        if crate::config::capability_bit(c).is_some() {
+                            push_unique(&mut named, &c.to_ascii_uppercase());
+                        } else {
+                            push_unique(&mut ignored, k);
+                        }
+                    }
+                    let caps: Vec<String> = if invert {
+                        crate::config::capability_names()
+                            .into_iter()
+                            .filter(|n| !named.iter().any(|x| x.trim_start_matches("CAP_") == n.trim_start_matches("CAP_")))
+                            .collect()
+                    } else {
+                        named
+                    };
+                    let acc = slot.get_or_insert_with(Vec::new);
+                    for c in caps {
+                        push_unique(acc, &c);
+                    }
                 }
             }
             ("Service", "WatchdogSec") => match crate::config::parse_duration_ns(v) {
-                Some(ns) if ns >= 100_000_000 => spec.extras.push(format!("watchdog_ms = {}", ns / 1_000_000)),
+                Some(ns) if ns >= 100_000_000 => set_extra(&mut spec.extras, "watchdog_ms", format!("watchdog_ms = {}", ns / 1_000_000)),
                 Some(0) => {}
                 _ => push_unique(&mut ignored, "WatchdogSec"),
             },
@@ -1016,10 +1305,19 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
                 },
                 "OnBootSec" | "OnStartupSec" => spec.extras.push("on_boot = true".into()),
                 "Persistent" if matches!(v.as_str(), "yes" | "true" | "1" | "on") => persistent = true,
+                "RandomizedDelaySec" => {
+                    if let Some(ns) = crate::config::parse_duration_ns(&v) {
+                        let ms = (ns / 1_000_000).min(86_400_000);
+                        if ms > 0 {
+                            spec.extras.push(format!("jitter_ms = {ms}"));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         if !scheduled {
+            spec.extras.retain(|e| !e.starts_with("jitter_ms ="));
             spec.no_boot = true;
             notes.push("its timer could not be translated; start it by hand".into());
         } else if persistent && spec.extras.iter().any(|e| e.starts_with("cron =")) {
@@ -1028,11 +1326,73 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
         spec.extras.dedup();
     }
 
+    if !ro_paths.is_empty() {
+        spec.extras.push(format!("read_only_paths = {}", toml_array(&ro_paths)));
+    }
+    if !rw_paths.is_empty() {
+        spec.extras.push(format!("read_write_paths = {}", toml_array(&rw_paths)));
+    }
+    if let Some(caps) = cap_bounding {
+        spec.extras.push(format!("cap_bounding = {}", toml_array(&caps)));
+    }
+    if let Some(caps) = cap_ambient {
+        if !caps.is_empty() {
+            spec.extras.push(format!("cap_ambient = {}", toml_array(&caps)));
+        }
+    }
+    if !cond_paths.is_empty() {
+        if cond_paths.len() == 1 {
+            spec.extras.push(format!("condition_path_exists = {}", toml_quote(&cond_paths[0])));
+        } else {
+            spec.extras.push(format!("condition_path_exists = {}", toml_array(&cond_paths)));
+        }
+    }
+
+    const DIR_ENV_VARS: [&str; 5] = [
+        "RUNTIME_DIRECTORY",
+        "STATE_DIRECTORY",
+        "CACHE_DIRECTORY",
+        "LOGS_DIRECTORY",
+        "CONFIGURATION_DIRECTORY",
+    ];
+    let mut cat_lists: [Vec<String>; 5] = Default::default();
+    for (cat, path) in dir_entries {
+        if !spec.create_dirs.iter().any(|d| d == &path) {
+            spec.create_dirs.push(path.clone());
+            spec.create_dir_modes.push(dir_modes[cat].clone());
+        }
+        cat_lists[cat].push(path);
+    }
+    for (cat, paths) in cat_lists.into_iter().enumerate() {
+        if !paths.is_empty() {
+            let key = DIR_ENV_VARS[cat];
+            if !spec.env.iter().any(|(ek, _)| ek == key) {
+                spec.env.push((key.into(), join(&paths, ":")));
+            }
+        }
+    }
+
     match ty.as_str() {
         "oneshot" => spec.oneshot = true,
         "forking" => {
-            spec.oneshot = true;
-            notes.push("Type=forking: runs as a oneshot; graninit does not supervise the process it forks".into());
+            spec.extras.push("ready = \"forking\"".into());
+            if let Some(ref pf) = pid_file {
+                spec.extras.push(format!("pid_file = {}", toml_quote(pf)));
+            }
+            if let Some(ns) = start_timeout.filter(|&n| n > 0) {
+                spec.extras.push(format!("ready_timeout_ms = {}", ns / 1_000_000));
+            }
+        }
+        "dbus" => {
+            if let Some(ref bn) = bus_name {
+                spec.extras.push("ready = \"dbus\"".into());
+                spec.extras.push(format!("bus_name = {}", toml_quote(bn)));
+            } else {
+                notes.push("Type=dbus without BusName=; treating ready = \"spawn\"".into());
+            }
+            if let Some(ns) = start_timeout.filter(|&n| n > 0) {
+                spec.extras.push(format!("ready_timeout_ms = {}", ns / 1_000_000));
+            }
         }
         "notify" | "notify-reload" => {
             spec.extras.push("ready = \"notify\"".into());
@@ -1060,10 +1420,10 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
     }
 
     if dynamic_user {
-        spec.no_boot = true;
-        notes.push("DynamicUser=yes: create a system user for it and set user = \"...\"; not started at boot until then".into());
-    } else if let Some(u) = user.filter(|u| u != "root") {
-        if !user_exists(root, &u) {
+        spec.extras.insert(0, "dynamic_user = true".into());
+    }
+    if let Some(u) = user.filter(|u| u != "root") {
+        if !dynamic_user && !user_exists(root, &u) {
             spec.no_boot = true;
             notes.push(format!("user {u} does not exist in /etc/passwd; not started at boot"));
         }
@@ -1075,22 +1435,63 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
         push_unique(&mut spec.after, "tmpfiles");
     }
 
-    // The command: one program, or a shell line when systemd would have run
-    // several commands or expanded variables.
-    for line in pre.iter_mut().chain(main.iter_mut()).chain(stop.iter_mut()) {
+    // Resolve program paths cleanly for all commands.
+    for line in pre
+        .iter_mut()
+        .chain(main.iter_mut())
+        .chain(post.iter_mut())
+        .chain(reload.iter_mut())
+        .chain(stop.iter_mut())
+    {
         if let Some(prog) = line.argv.first_mut() {
             *prog = resolve_program(root, prog, &mut notes);
         }
     }
     let expands = |l: &ExecLine| !l.literal && l.argv.iter().any(|a| a.contains('$'));
-    let needs_shell = !pre.is_empty() || main.len() > 1 || main.iter().any(expands);
+    let format_hook = |l: &ExecLine| -> Vec<String> {
+        let mut pfx = String::new();
+        if l.ignore_failure {
+            pfx.push('-');
+        }
+        if l.as_root {
+            pfx.push('+');
+        }
+        if expands(l) {
+            vec![format!("{pfx}{sh}"), "-c".into(), shell_line(l)]
+        } else {
+            let mut argv = l.argv.clone();
+            if !pfx.is_empty() {
+                if let Some(first) = argv.first_mut() {
+                    *first = format!("{pfx}{first}");
+                }
+            }
+            argv
+        }
+    };
+    for l in &pre {
+        if !l.argv.is_empty() {
+            spec.exec_pre.push(format_hook(l));
+        }
+    }
+    for l in &post {
+        if !l.argv.is_empty() {
+            spec.exec_post.push(format_hook(l));
+        }
+    }
+    for l in &reload {
+        if !l.argv.is_empty() && !l.argv.iter().any(|a| has(a, "MAINPID")) {
+            spec.exec_reload = Some(format_hook(l));
+            break;
+        }
+    }
+
     if main.is_empty() {
         notes.push("no ExecStart".into());
-    } else if !needs_shell {
+    } else if main.len() == 1 && !expands(&main[0]) {
         spec.exec = core::mem::take(&mut main[0].argv);
     } else {
         let words = |l: &ExecLine| -> String { shell_line(l) };
-        let mut parts: Vec<String> = pre.iter().map(|l| if l.ignore_failure { format!("{{ {} || :; }}", words(l)) } else { words(l) }).collect();
+        let mut parts = Vec::new();
         let last = main.len() - 1;
         for (i, l) in main.iter().enumerate() {
             let w = words(l);
@@ -1102,15 +1503,13 @@ pub fn parse_systemd(unit: &str, text: &str, timer: Option<&str>, root: &str, sh
         }
         spec.exec = vec![sh.to_string(), "-c".to_string(), join(&parts, " && ")];
     }
-    if spec.oneshot {
-        let stops: Vec<&ExecLine> = stop.iter().filter(|l| !l.argv.iter().any(|a| has(a, "MAINPID"))).collect();
-        if stops.len() == 1 && !expands(stops[0]) {
-            spec.exec_stop = stops[0].argv.clone();
-        } else if !stops.is_empty() {
-            let lines: Vec<String> = stops.iter().map(|l| shell_line(l)).collect();
-            let line = join(&lines, "; ");
-            spec.exec_stop = vec![sh.to_string(), "-c".to_string(), line];
-        }
+    let stops: Vec<&ExecLine> = stop.iter().filter(|l| !l.argv.iter().any(|a| has(a, "MAINPID"))).collect();
+    if stops.len() == 1 && !expands(stops[0]) {
+        spec.exec_stop = stops[0].argv.clone();
+    } else if !stops.is_empty() {
+        let lines: Vec<String> = stops.iter().map(|l| shell_line(l)).collect();
+        let line = join(&lines, "; ");
+        spec.exec_stop = vec![sh.to_string(), "-c".to_string(), line];
     }
 
     let mut comments = Vec::new();
@@ -1182,20 +1581,22 @@ fn read_systemd_unit(root: &str, name: &str) -> Option<String> {
 /// `ListenSequentialPacket=`, `ListenFIFO=`, `SocketMode=` and
 /// `FileDescriptorName=`. `Err` says why the unit cannot be turned into
 /// sockets graninit hands over (a socket per connection: `Accept=yes`;
-/// abstract or netlink sockets; listening on a name).
+/// Socket entries (`sockets = [...]`) parsed from a systemd `.socket` unit.
 pub fn socket_tables(text: &str) -> Result<Vec<String>, String> {
     let mut listens: Vec<(String, String)> = Vec::new();
-    let (mut mode, mut fdname) = (None::<String>, None::<String>);
+    let (mut mode, mut fdname, mut sock_user, mut sock_group) = (None::<String>, None::<String>, None::<String>, None::<String>);
     for (section, key, value) in ini_entries(text) {
         if section != "Socket" {
             continue;
         }
         match key.as_str() {
-            "ListenStream" | "ListenDatagram" | "ListenSequentialPacket" | "ListenFIFO" => listens.push((key, value)),
+            "ListenStream" | "ListenDatagram" | "ListenSequentialPacket" | "ListenFIFO" | "ListenNetlink" => listens.push((key, value)),
             "SocketMode" => mode = Some(value),
+            "SocketUser" => sock_user = Some(value),
+            "SocketGroup" => sock_group = Some(value),
             "FileDescriptorName" => fdname = Some(value),
             "Accept" if matches!(value.as_str(), "yes" | "true" | "1" | "on") => return Err("Accept=yes (one process per connection) is not supported".into()),
-            "ListenNetlink" | "ListenSpecial" | "ListenMessageQueue" | "ListenUSBFunction" => return Err(format!("{key}= is not supported")),
+            "ListenSpecial" | "ListenMessageQueue" | "ListenUSBFunction" => return Err(format!("{key}= is not supported")),
             _ => {}
         }
     }
@@ -1204,7 +1605,22 @@ pub fn socket_tables(text: &str) -> Result<Vec<String>, String> {
     }
     let mut out = Vec::new();
     for (kind, value) in listens {
-        let address = if value.starts_with('/') {
+        let address = if kind == "ListenNetlink" {
+            let mut parts = value.split_ascii_whitespace();
+            let Some(proto) = parts.next() else {
+                return Err(format!("ListenNetlink={value}: missing protocol"));
+            };
+            let groups = parts.next().unwrap_or("0");
+            let ok_proto = matches!(proto, "kobject-uevent" | "route") || proto.bytes().all(|b| b.is_ascii_digit());
+            let ok_grp = groups.strip_prefix("0x").or_else(|| groups.strip_prefix("0X")).map_or_else(
+                || groups.bytes().all(|b| b.is_ascii_digit()),
+                |h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()),
+            );
+            if !ok_proto || !ok_grp || parts.next().is_some() {
+                return Err(format!("ListenNetlink={value}: invalid netlink spec"));
+            }
+            format!("netlink:{proto}:{groups}")
+        } else if value.starts_with('/') {
             let scheme = match kind.as_str() {
                 "ListenStream" => "unix",
                 "ListenDatagram" => "unixgram",
@@ -1213,7 +1629,15 @@ pub fn socket_tables(text: &str) -> Result<Vec<String>, String> {
             };
             format!("{scheme}:{value}")
         } else if value.starts_with('@') {
-            return Err(format!("{value}: abstract sockets are not supported"));
+            if kind == "ListenFIFO" {
+                return Err(format!("{kind}={value}: FIFOs cannot use abstract names"));
+            }
+            let scheme = match kind.as_str() {
+                "ListenStream" => "unix",
+                "ListenDatagram" => "unixgram",
+                _ => "unixseq",
+            };
+            format!("{scheme}:{value}")
         } else if kind == "ListenFIFO" || kind == "ListenSequentialPacket" {
             return Err(format!("{kind}={value}: not a path"));
         } else {
@@ -1240,9 +1664,21 @@ pub fn socket_tables(text: &str) -> Result<Vec<String>, String> {
                 format!("{scheme}:{host_clean}:{port}")
             }
         };
+        let is_fs_path = address.starts_with("unix:/")
+            || address.starts_with("unixgram:/")
+            || address.starts_with("unixseq:/")
+            || address.starts_with("fifo:/");
         let mut t = format!("{{ listen = {}", toml_quote(&address));
-        if let Some(m) = mode.as_deref().filter(|m| (address.starts_with("unix") || address.starts_with("fifo")) && !m.is_empty() && m.bytes().all(|b| (b'0'..=b'7').contains(&b))) {
-            t.push_str(&format!(", mode = {}", toml_quote(m)));
+        if is_fs_path {
+            if let Some(m) = mode.as_deref().filter(|m| !m.is_empty() && m.bytes().all(|b| (b'0'..=b'7').contains(&b))) {
+                t.push_str(&format!(", mode = {}", toml_quote(m)));
+            }
+            if let Some(u) = &sock_user {
+                t.push_str(&format!(", user = {}", toml_quote(u)));
+            }
+            if let Some(g) = &sock_group {
+                t.push_str(&format!(", group = {}", toml_quote(g)));
+            }
         }
         if let Some(n) = &fdname {
             t.push_str(&format!(", name = {}", toml_quote(n)));
@@ -1254,14 +1690,37 @@ pub fn socket_tables(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// Enabled services of a systemd system, with closure over `Requires=` and
-/// `Wants=`.
+/// `Wants=`, plus `display-manager.service` and D-Bus activated system services (`boot = false`).
+fn resolve_systemd_unit_alias(root: &str, name: &str) -> String {
+    for d in ["/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"] {
+        let p = paths::under(root, &format!("{d}/{name}"));
+        if let Ok(Some(target)) = sys::read_link(p.as_bytes()) {
+            let t = String::from_utf8_lossy(&target);
+            if t != "/dev/null" {
+                if let Some(base) = t.rsplit('/').next() {
+                    if !base.is_empty() && base.ends_with(".service") {
+                        return base.to_string();
+                    }
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
 fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
     const NOT_AT_BOOT: [&str; 12] = [
         "shutdown", "halt", "poweroff", "reboot", "kexec", "sleep", "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate", "getty", "rescue",
     ];
-    let mut queue: Vec<String> = Vec::new();
+    let mut queue: Vec<(String, bool)> = Vec::new(); // (unit_name, on_demand_only)
+    let mut queued_names: Vec<String> = Vec::new();
+    let push_q = |q: &mut Vec<(String, bool)>, qnames: &mut Vec<String>, name: &str, on_demand: bool| {
+        if !name.is_empty() && !qnames.iter().any(|x| x == name) {
+            qnames.push(name.to_string());
+            q.push((name.to_string(), on_demand));
+        }
+    };
     let mut timers: Vec<(String, String)> = Vec::new(); // (service, timer file text)
-    // (service, `sockets` tables): what systemd's .socket units listen on.
     let mut sockets: Vec<(String, Vec<String>)> = Vec::new();
     for wants in paths::list_dir(root, "/etc/systemd/system") {
         let Some(target) = wants.strip_suffix(".target.wants") else { continue };
@@ -1270,7 +1729,7 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
         }
         for entry in paths::list_dir(root, &format!("/etc/systemd/system/{wants}")) {
             if entry.ends_with(".service") {
-                push_unique(&mut queue, &entry);
+                push_q(&mut queue, &mut queued_names, &entry, false);
             } else if let Some(stem) = entry.strip_suffix(".timer") {
                 if let Some(text) = read_systemd_unit(root, &entry) {
                     let unit = ini_entries(&text)
@@ -1278,7 +1737,7 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
                         .find(|(s, k, _)| s == "Timer" && k == "Unit")
                         .map(|(_, _, v)| v)
                         .unwrap_or_else(|| format!("{stem}.service"));
-                    push_unique(&mut queue, &unit);
+                    push_q(&mut queue, &mut queued_names, &unit, false);
                     timers.push((unit, text));
                 }
             } else if entry.ends_with(".socket") && !systemd_skipped(entry.trim_end_matches(".socket")) {
@@ -1294,7 +1753,7 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
                     .unwrap_or_else(|| format!("{stem}.service"));
                 match socket_tables(&text) {
                     Ok(tables) => {
-                        push_unique(&mut queue, &service);
+                        push_q(&mut queue, &mut queued_names, &service, false);
                         sockets.push((service, tables));
                     }
                     Err(why) => notes.push(format!("systemd: {entry} skipped: {why}; enable its .service instead")),
@@ -1302,12 +1761,42 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
             }
         }
     }
+    // display-manager.service symlink (e.g. -> plasmalogin.service / sddm.service / gdm.service).
+    let dm_link = paths::under(root, "/etc/systemd/system/display-manager.service");
+    if let Ok(Some(target)) = sys::read_link(dm_link.as_bytes()) {
+        let t = String::from_utf8_lossy(&target);
+        if t != "/dev/null" {
+            if let Some(base) = t.rsplit('/').next() {
+                if base.ends_with(".service") {
+                    push_q(&mut queue, &mut queued_names, base, true);
+                }
+            }
+        }
+    }
+    // Scan D-Bus activated system services (`boot = false` unless already enabled).
+    for svc_file in paths::list_dir(root, "/usr/share/dbus-1/system-services") {
+        if !svc_file.ends_with(".service") {
+            continue;
+        }
+        let path = paths::under(root, &format!("/usr/share/dbus-1/system-services/{svc_file}"));
+        if let Ok(bytes) = sys::read_file(path.as_bytes(), 256 * 1024) {
+            let content = String::from_utf8_lossy(&bytes);
+            if let Some((_, _, target_unit)) = ini_entries(&content)
+                .into_iter()
+                .find(|(s, k, _)| s == "D-BUS Service" && k == "SystemdService")
+            {
+                let resolved = resolve_systemd_unit_alias(root, &target_unit);
+                push_q(&mut queue, &mut queued_names, &resolved, true);
+            }
+        }
+    }
+
     // In order: enabled units by name, then what they pull in.
     let mut specs = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut next = 0;
     while next < queue.len() {
-        let unit = queue[next].clone();
+        let (unit, on_demand_only) = queue[next].clone();
         next += 1;
         if seen.contains(&unit) {
             continue;
@@ -1323,13 +1812,16 @@ fn import_systemd(root: &str, sh: &str, notes: &mut Vec<String>) -> Vec<Spec> {
         };
         let timer = timers.iter().find(|(u, _)| u == &unit).map(|(_, t)| t.as_str());
         let mut spec = parse_systemd(&unit, &text, timer, root, sh);
+        if on_demand_only {
+            spec.no_boot = true;
+        }
         if let Some((_, tables)) = sockets.iter().find(|(u, _)| u == &unit) {
             spec.comments.push("socket activation: PID 1 holds the sockets and starts it when something connects".into());
             spec.extras.push(format!("sockets = [{}]", join(tables, ", ")));
         }
         for p in &spec.pulls {
             if !seen.contains(p) {
-                push_unique(&mut queue, p);
+                push_q(&mut queue, &mut queued_names, p, on_demand_only);
             }
         }
         specs.push(spec);
@@ -1589,7 +2081,8 @@ fn import_sysv(root: &str, _sh: &str, _notes: &mut Vec<String>) -> Vec<Spec> {
 /// Which init system the system under `root` uses, judging by what it has
 /// enabled (several can be installed side by side).
 pub fn detect_source(root: &str) -> Option<Source> {
-    let systemd_enabled = paths::list_dir(root, "/etc/systemd/system").iter().any(|d| d.ends_with(".target.wants"));
+    let systemd_enabled = paths::list_dir(root, "/etc/systemd/system").iter().any(|d| d.ends_with(".target.wants"))
+        || sys::lstat(paths::under(root, "/etc/systemd/system/display-manager.service").as_bytes()).is_ok();
     let systemd_init = paths::is_executable_in(root, "/usr/lib/systemd/systemd") || paths::is_executable_in(root, "/lib/systemd/systemd");
     let init_link = sys::read_link(paths::under(root, "/sbin/init").as_bytes()).ok().flatten().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
     let runit = ["/var/service", "/etc/runit/runsvdir/default"].iter().any(|d| !paths::list_dir(root, d).is_empty());
@@ -1666,14 +2159,40 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
         s.extras.push("rescue = true".into());
         early.push(s);
     }
+    if let Some(g) = &graninit {
+        let mut su = Spec { name: "sysusers".into(), oneshot: true, ..Spec::default() };
+        su.comments.push("create missing system accounts from sysusers.d(5) before udevd and tmpfiles".into());
+        su.exec = vec![g.clone(), "sysusers".into()];
+        su.after.push(root_fs.into());
+        su.extras.push("rescue = true".into());
+        early.push(su);
+    }
+    let has_kmod_nodes = paths::find(root, &["kmod"]).map(|kmod| {
+        let mut k = Spec { name: "kmod-static-nodes".into(), oneshot: true, ..Spec::default() };
+        k.comments.push("export kernel static devnode rules for tmpfiles.d".into());
+        k.exec = vec![kmod, "static-nodes".into(), "--format=tmpfiles".into(), "--output=/run/tmpfiles.d/static-nodes.conf".into()];
+        k.create_dirs.push("/run/tmpfiles.d".into());
+        k.after.push(root_fs.into());
+        k.extras.push("rescue = true".into());
+        early.push(k);
+    }).is_some();
 
     let mut devices = Vec::new();
     match paths::find_device_manager(root) {
         Some(paths::DeviceManager::Udev { daemon, udevadm }) => {
             let mut d = Spec { name: "udevd".into(), ..Spec::default() };
             d.comments.push("device manager".into());
+            let is_systemd_udevd = daemon.ends_with("systemd-udevd");
             d.exec = vec![daemon];
             d.after.push(root_fs.into());
+            if graninit.is_some() {
+                d.after.push("sysusers".into());
+            }
+            if is_systemd_udevd {
+                d.extras.push("ready = \"notify\"".into());
+                d.extras.push("on_demand = false".into());
+                d.extras.push("sockets = [{ listen = \"unixseq:/run/udev/control\", mode = \"0600\", name = \"udev-control\" }, { listen = \"netlink:kobject-uevent:1\", name = \"udev-kernel\" }]".into());
+            }
             d.extras.push("oom_score_adj = -1000".into());
             d.extras.push("rescue = true".into());
             devices.push(d);
@@ -1686,6 +2205,9 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
                     format!("{adm} trigger --action=add --type=subsystems && {adm} trigger --action=add --type=devices && {adm} settle"),
                 ];
                 t.needs.push("udevd".into());
+                if has_kmod_nodes {
+                    t.after.push("kmod-static-nodes".into());
+                }
                 t.extras.push("rescue = true".into());
                 devices.push(t);
             }
@@ -1707,6 +2229,16 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
     }
 
     let mut system = Vec::new();
+    if let Some(g) = &graninit {
+        let mut sl = Spec { name: "syslogd".into(), ..Spec::default() };
+        sl.comments.push("socket-activated /dev/log + systemd journal datagram collector".into());
+        sl.exec = vec![g.clone(), "syslogd".into()];
+        sl.after.push("fstab".into());
+        sl.after.push("tmpfiles".into());
+        sl.extras.push("ready = \"notify\"".into());
+        sl.extras.push("sockets = [{ listen = \"unixgram:/dev/log\", mode = \"0666\", name = \"syslog\" }, { listen = \"unixgram:/run/systemd/journal/syslog\", mode = \"0666\", name = \"journal-syslog\" }, { listen = \"unixgram:/run/systemd/journal/socket\", mode = \"0666\", name = \"systemd-journald\" }]".into());
+        system.push(sl);
+    }
     if let Some(bus) = paths::find_dbus(root) {
         let mut d = Spec { name: "dbus".into(), ..Spec::default() };
         d.comments.push("system message bus".into());
@@ -1715,6 +2247,26 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
         if bus.ends_with("dbus-broker-launch") {
             d.comments.push("ready: dbus-broker-launch sends READY=1 to NOTIFY_SOCKET".into());
             d.exec = vec![bus, "--scope".into(), "system".into()];
+            d.extras.push("on_demand = false".into());
+            d.extras.push("sockets = [{ listen = \"unix:/run/dbus/system_bus_socket\", mode = \"0666\", name = \"dbus\" }]".into());
+            if graninit.is_some() {
+                d.after.push("syslogd".into());
+            }
+            if let Some(setup) = paths::find(root, &["systemd-machine-id-setup"]) {
+                let mut m = Spec { name: "machine-id".into(), oneshot: true, ..Spec::default() };
+                m.comments.push("ensure /etc/machine-id exists before dbus-broker-launch starts".into());
+                m.exec = vec![setup];
+                m.after.push("fstab".into());
+                system.push(m);
+                d.after.push("machine-id".into());
+            } else if let Some(uuidgen) = paths::find(root, &["dbus-uuidgen"]) {
+                let mut m = Spec { name: "machine-id".into(), oneshot: true, ..Spec::default() };
+                m.comments.push("ensure /etc/machine-id exists before dbus starts".into());
+                m.exec = vec![uuidgen, "--ensure".into()];
+                m.after.push("fstab".into());
+                system.push(m);
+                d.after.push("machine-id".into());
+            }
         } else {
             d.comments.push("ready: dbus-daemon writes its address to fd 3 once it listens".into());
             d.exec = vec![bus, "--system".into(), "--nofork".into(), "--nopidfile".into(), "--print-address=3".into()];
@@ -1731,9 +2283,21 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
         for a in ["fstab", "tmpfiles", "hostname", "udev-trigger"] {
             d.after.push(a.into());
         }
+        if sys::exists(paths::under(root, "/etc/selinux/config").as_bytes()) && paths::find(root, &["restorecon"]).is_some() {
+            d.after.push("selinux-relabel".into());
+        }
         d.extras.push("ready = \"notify\"".into());
         d.extras.push("limit_nofile = 65536".into());
         system.push(d);
+        if let Some(g) = &graninit {
+            let mut db = Spec { name: "dbus-bridge".into(), ..Spec::default() };
+            db.comments.push("org.freedesktop.systemd1 activation and Type=dbus readiness bridge".into());
+            db.exec = vec![g.clone(), "dbus-bridge".into()];
+            db.needs.push("dbus".into());
+            db.extras.push("ready = \"notify\"".into());
+            db.extras.push("restart = \"always\"".into());
+            system.push(db);
+        }
         if let Some(elogind) = paths::find_elogind(root) {
             let mut e = Spec { name: "elogind".into(), ..Spec::default() };
             e.comments.push("seats and sessions for desktops".into());
@@ -1780,21 +2344,99 @@ pub fn base_files(root: &str, sh: &str) -> Vec<(&'static str, Vec<Spec>)> {
         g.no_boot = true;
         system.push(g);
     }
-    // The rest of /etc/fstab, once devices exist, then tmpfiles.d(5).
+    // The rest of /etc/fstab, once devices exist, then tmpfiles.d(5), zram, random-seed, binfmt.
     let mut mounts = Vec::new();
     if let Some(g) = graninit {
+        let udev_or_root = if devices.iter().any(|d| d.name == "udev-trigger") { "udev-trigger" } else { root_fs };
+        let mut ct = Spec { name: "crypttab".into(), oneshot: true, ..Spec::default() };
+        ct.comments.push("unlock non-root encrypted devices in /etc/crypttab".into());
+        ct.exec = vec![g.clone(), "crypttab".into()];
+        ct.after.push(udev_or_root.into());
+        ct.extras.push("condition_path_exists = \"/etc/crypttab\"".into());
+        ct.extras.push("rescue = true".into());
+        mounts.push(ct);
+
+        let has_lvm = paths::find(root, &["vgchange"]).map(|vgchange| {
+            let mut lvm = Spec { name: "lvm-activate".into(), oneshot: true, ..Spec::default() };
+            lvm.comments.push("activate LVM2 volume groups".into());
+            lvm.exec = vec![vgchange, "-ay".into()];
+            lvm.after.push("crypttab".into());
+            lvm.extras.push("condition_path_exists = \"/etc/lvm\"".into());
+            lvm.extras.push("rescue = true".into());
+            mounts.push(lvm);
+        }).is_some();
+
+        let mut zr = Spec { name: "zram".into(), oneshot: true, ..Spec::default() };
+        zr.comments.push("configure zram swap from zram-generator.conf".into());
+        zr.exec = vec![g.clone(), "zram".into()];
+        zr.after.push(root_fs.into());
+        zr.extras.push("rescue = true".into());
+        mounts.push(zr);
+
         let mut f = Spec { name: "fstab".into(), oneshot: true, ..Spec::default() };
         f.comments.push("the other local file systems and swap: UUID=/LABEL= devices exist now (udev links, or read from the disks)".into());
         f.exec = vec![g.clone(), "mount-local".into()];
-        f.after.push(if devices.iter().any(|d| d.name == "udev-trigger") { "udev-trigger" } else { root_fs }.into());
+        f.after.push(udev_or_root.into());
+        f.after.push("crypttab".into());
+        if has_lvm {
+            f.after.push("lvm-activate".into());
+        }
         f.extras.push("rescue = true".into());
         mounts.push(f);
+
         let mut t = Spec { name: "tmpfiles".into(), oneshot: true, ..Spec::default() };
         t.comments.push("tmpfiles.d(5): the directories, files and links packages expect".into());
-        t.exec = vec![g, "tmpfiles".into(), "--create".into(), "--remove".into(), "--boot".into()];
+        t.exec = vec![g.clone(), "tmpfiles".into(), "--create".into(), "--remove".into(), "--boot".into()];
         t.after.push("fstab".into());
+        t.after.push("sysusers".into());
+        if has_kmod_nodes {
+            t.after.push("kmod-static-nodes".into());
+        }
         t.extras.push("rescue = true".into());
         mounts.push(t);
+
+        let mut rs = Spec { name: "random-seed".into(), oneshot: true, ..Spec::default() };
+        rs.comments.push("restore kernel entropy seed at boot and save it cleanly at shutdown".into());
+        rs.exec = vec![g.clone(), "random-seed".into(), "load".into()];
+        rs.exec_stop = vec![g.clone(), "random-seed".into(), "save".into()];
+        rs.after.push("fstab".into());
+        mounts.push(rs);
+
+        let mut bf = Spec { name: "binfmt".into(), oneshot: true, ..Spec::default() };
+        bf.comments.push("register binfmt.d(5) binary format handlers".into());
+        bf.exec = vec![g, "binfmt".into()];
+        bf.after.push("fstab".into());
+        bf.extras.push("condition_path_exists = \"/proc/sys/fs/binfmt_misc\"".into());
+        mounts.push(bf);
+    }
+    if sys::exists(paths::under(root, "/etc/selinux/config").as_bytes()) {
+        if let Some(rc) = paths::find(root, &["restorecon"]) {
+            let mut rl = Spec { name: "selinux-relabel".into(), oneshot: true, ..Spec::default() };
+            rl.comments.push("restore SELinux contexts on early /run and /dev/shm paths before system daemons start".into());
+            rl.exec = vec![rc.clone(), "-R".into(), "/run".into(), "/dev/shm".into()];
+            rl.after.push("tmpfiles".into());
+            rl.extras.push("condition_path_exists = \"/sys/fs/selinux/policy\"".into());
+            mounts.push(rl);
+
+            let mut auto_rl = Spec { name: "selinux-autorelabel".into(), oneshot: true, ..Spec::default() };
+            auto_rl.comments.push("full filesystem relabel on /.autorelabel".into());
+            let cmd = if let Some(ff) = paths::find(root, &["fixfiles"]) {
+                format!("{ff} -F onboot && rm -f /.autorelabel")
+            } else {
+                format!("{rc} -R -F / && rm -f /.autorelabel")
+            };
+            auto_rl.exec = vec![sh.to_string(), "-c".into(), cmd];
+            auto_rl.after.push("tmpfiles".into());
+            auto_rl.extras.push("condition_path_exists = \"/.autorelabel\"".into());
+            mounts.push(auto_rl);
+        }
+    }
+    if let Some(ply) = paths::find(root, &["plymouth"]) {
+        let mut pq = Spec { name: "plymouth-quit".into(), oneshot: true, ..Spec::default() };
+        pq.comments.push("quit boot splash cleanly before getty/display manager".into());
+        pq.exec = vec![ply, "quit".into(), "--retain-splash".into()];
+        pq.after.push("basic.target".into());
+        system.push(pq);
     }
     vec![("00-early.gran", early), ("10-devices.gran", devices), ("15-mounts.gran", mounts), ("20-system.gran", system)]
 }
@@ -1940,8 +2582,23 @@ pub fn plan(opts: &Options, notes: &mut Vec<String>) -> (Vec<Output>, Option<Sou
         let file = format!("50-{}.gran", spec.name);
         take(file, vec![spec], &mut newly, &mut files, notes);
     }
-    let service_names: Vec<String> = files.iter().filter(|(f, _)| f.starts_with("50-")).flat_map(|(_, specs)| specs.iter().filter(|s| !s.no_boot).map(|s| s.name.clone())).collect();
-    take("01-targets.gran".to_string(), target_specs(&service_names), &mut newly, &mut files, notes);
+    let service_names: Vec<String> = files
+        .iter()
+        .filter(|(f, _)| f.starts_with("50-"))
+        .flat_map(|(_, specs)| specs.iter().filter(|s| !s.no_boot).map(|s| s.name.clone()))
+        .collect();
+    let dm_services: Vec<String> = files
+        .iter()
+        .filter(|(f, _)| f.starts_with("50-"))
+        .flat_map(|(_, specs)| specs.iter().map(|s| s.name.clone()))
+        .collect();
+    take(
+        "01-targets.gran".to_string(),
+        target_specs_with_dm(&service_names, &dm_services),
+        &mut newly,
+        &mut files,
+        notes,
+    );
     let mut online_wanted = false;
     for (_, specs) in &files {
         for s in specs {
@@ -2219,10 +2876,12 @@ mod tests {
                 "{ listen = \"fifo:/run/x/fifo\", mode = \"0660\", name = \"main\" }",
             ]
         );
+        assert_eq!(t("[Socket]\nListenStream=@abstract\n").unwrap(), vec!["{ listen = \"unix:@abstract\" }"]);
+        assert_eq!(t("[Socket]\nListenNetlink=route 1\n").unwrap(), vec!["{ listen = \"netlink:route:1\" }"]);
         for (text, why) in [
             ("[Socket]\nListenStream=/run/x\nAccept=yes\n", "Accept=yes"),
-            ("[Socket]\nListenStream=@abstract\n", "abstract"),
-            ("[Socket]\nListenNetlink=route 1\n", "ListenNetlink"),
+            ("[Socket]\nListenFIFO=@badfifo\n", "abstract"),
+            ("[Socket]\nListenSpecial=/dev/x\n", "ListenSpecial"),
             ("[Socket]\nListenStream=localhost:80\n", "name"),
             ("[Socket]\n", "nothing"),
         ] {
@@ -2456,7 +3115,8 @@ mod tests {
             RuntimeDirectoryMode=0755\n\
             ProtectSystem=strict\n";
         let spec = parse_systemd("ssh.service", svc, None, &t.root, "/bin/sh");
-        assert_eq!(spec.exec, vec!["/bin/sh", "-c", "/usr/sbin/sshd -t && exec /usr/sbin/sshd -D $SSHD_OPTS"]);
+        assert_eq!(spec.exec, vec!["/bin/sh", "-c", "exec /usr/sbin/sshd -D $SSHD_OPTS"]);
+        assert_eq!(spec.exec_pre, vec![vec!["/usr/sbin/sshd", "-t"]]);
         assert_eq!(spec.create_dirs, vec!["/run/sshd"]);
         assert_eq!(spec.env_file, vec!["-/etc/default/ssh"]);
         assert!(!spec.no_boot, "the negated condition holds");
@@ -2464,28 +3124,53 @@ mod tests {
         assert!(spec.skipped_deps.contains(&"network.target".to_string()));
         let text = render(&spec, &|n| n == "fstab");
         assert!(text.contains("# dependencies with no graninit unit here: network.target, auditd"), "{text}");
-        assert!(text.contains("not applied: ExecReload, RuntimeDirectoryMode"), "{text}");
+        assert!(text.contains("exec_pre = [[\"/usr/sbin/sshd\", \"-t\"]]"), "{text}");
+        assert!(text.contains("condition_path_exists = \"!/etc/ssh/sshd_not_to_be_run\""), "{text}");
+        assert!(text.contains("RUNTIME_DIRECTORY = \"/run/sshd\""), "{text}");
         assert!(text.contains("protect_system = \"strict\""), "{text}");
         let u = &units_of(&text)[0];
         assert_eq!((u.name.as_str(), u.after.clone(), u.restart), ("ssh", vec!["fstab".to_string()], crate::config::Restart::OnFailure));
         assert_eq!(u.kill_mode, crate::config::KillMode::Process);
 
         // A template instance, a forking daemon, a missing Restart=.
-        let tpl = "[Service]\nType=forking\nExecStart=/usr/sbin/openvpn --config /etc/openvpn/%i.conf --writepid %t/openvpn-%i.pid\nExecStop=/bin/kill $MAINPID\n";
+        let tpl = "[Service]\nType=forking\nPIDFile=%t/openvpn-%i.pid\nExecStart=/usr/sbin/openvpn --config /etc/openvpn/%i.conf --writepid %t/openvpn-%i.pid\nExecStop=/bin/kill $MAINPID\n";
         let s = parse_systemd("openvpn@office.service", tpl, None, &t.root, "/bin/sh");
         assert_eq!(s.name, "openvpn@office");
-        assert!(s.oneshot && s.exec_stop.is_empty(), "$MAINPID cannot be honoured");
+        assert!(!s.oneshot && s.exec_stop.is_empty(), "$MAINPID kill unnecessary for forking");
+        assert!(s.extras.contains(&"ready = \"forking\"".to_string()), "{:?}", s.extras);
+        assert!(s.extras.contains(&"pid_file = \"/run/openvpn-office.pid\"".to_string()), "{:?}", s.extras);
         assert_eq!(s.exec[2], "/etc/openvpn/office.conf");
         assert_eq!(s.exec[4], "/run/openvpn-office.pid");
         let daemon = parse_systemd("d.service", "[Service]\nExecStart=/bin/true\n", None, &t.root, "/bin/sh");
         assert!(daemon.extras.contains(&"restart = \"never\"".to_string()), "systemd's default is Restart=no");
 
-        // Users that do not exist, dynamic users: kept, but not started.
+        // DynamicUser=yes produces dynamic_user = true and starts cleanly; missing regular user stays boot = false.
         let dyn_user = parse_systemd("x.service", "[Service]\nDynamicUser=yes\nExecStart=/bin/true\n", None, &t.root, "/bin/sh");
-        assert!(dyn_user.no_boot);
+        assert!(!dyn_user.no_boot);
+        assert!(dyn_user.extras.contains(&"dynamic_user = true".to_string()));
         let ghost = parse_systemd("y.service", "[Service]\nUser=ghost\nExecStart=/bin/true\n", None, &t.root, "/bin/sh");
         assert!(ghost.no_boot);
         assert!(units_of(&render(&ghost, &|_| true))[0].boot == false);
+
+        // Specifiers, Type=dbus, StateDirectoryMode, + root hook, RandomizedDelaySec.
+        t.file("etc/hostname", "f45box\n");
+        let full = parse_systemd(
+            "polkit.service",
+            "[Unit]\nConditionVirtualization=vm\n[Service]\nType=dbus\nBusName=org.freedesktop.PolicyKit1\nUser=root\nStateDirectory=polkit\nStateDirectoryMode=0750\nExecStartPre=+/usr/sbin/sshd -t\nExecStart=/usr/sbin/sshd -H %H -S %S\nExecPost=/bin/true\nExecStartPost=/bin/true\n",
+            Some("[Timer]\nOnCalendar=daily\nRandomizedDelaySec=120s\n"),
+            &t.root,
+            "/bin/sh",
+        );
+        assert!(full.extras.contains(&"ready = \"dbus\"".to_string()));
+        assert!(full.extras.contains(&"bus_name = \"org.freedesktop.PolicyKit1\"".to_string()));
+        assert!(full.extras.contains(&"condition_virtualization = \"vm\"".to_string()));
+        assert!(full.extras.contains(&"jitter_ms = 120000".to_string()));
+        assert_eq!(full.exec_pre, vec![vec!["+/usr/sbin/sshd", "-t"]]);
+        assert_eq!(full.exec_post, vec![vec!["/bin/true"]]);
+        assert_eq!(full.exec[2], "f45box");
+        assert_eq!(full.exec[4], "/var/lib");
+        let rendered = render(&full, &|_| true);
+        assert!(rendered.contains("mode = \"0750\""), "{rendered}");
 
         // A bare ExecStart is resolved inside the tree; a timer becomes cron.
         let job = parse_systemd("backup.service", "[Service]\nType=oneshot\nExecStart=udevadm info\n", Some("[Timer]\nOnCalendar=daily\n"), &t.root, "/bin/sh");
@@ -2561,13 +3246,22 @@ mod tests {
         assert!(file(&files, "graninit.conf").contains("program = \"/sbin/agetty\""));
         assert!(file(&files, "50-cron.gran").contains("exec = [\"/bin/sh\", \"-c\", \"exec /usr/sbin/cron -f $EXTRA_OPTS\"]"));
 
-        // Fedora: dbus-broker only.
+        // Fedora: dbus-broker only, with activation socket.
         let f = fedora();
         let (files, _, _) = import_into(&f);
         let system = file(&files, "20-system.gran");
         assert!(system.contains("exec = [\"/usr/sbin/dbus-broker-launch\", \"--scope\", \"system\"]"), "{system}");
         assert!(dbus_section(&system).contains("ready = \"notify\""), "{system}");
+        assert!(dbus_section(&system).contains("unix:/run/dbus/system_bus_socket"), "{system}");
+        assert!(dbus_section(&system).contains("on_demand = false"), "{system}");
         assert!(!file(&files, "20-system.gran").contains("machine-id"));
+        let dev = file(&files, "10-devices.gran");
+        assert!(dev.contains("netlink:kobject-uevent:1"), "{dev}");
+        assert!(dev.contains("unixseq:/run/udev/control"), "{dev}");
+        let sock_abs = socket_tables("[Socket]\nListenStream=@/tmp/.X11-unix/X0\nListenNetlink=kobject-uevent 1\n").unwrap();
+        assert_eq!(sock_abs.len(), 2);
+        assert!(sock_abs[0].contains("unix:@/tmp/.X11-unix/X0"));
+        assert!(sock_abs[1].contains("netlink:kobject-uevent:1"));
 
         // Alpine: OpenRC, mdev, BusyBox getty; no loadkeys/setfont.
         let a = alpine();
@@ -2658,5 +3352,45 @@ mod tests {
         assert!(ssh.contains("after = [\"fstab\", \"rsyslog\"") || ssh.contains("\"fstab\""), "{ssh}");
         assert!(!files.iter().any(|(n, _)| n == "50-procps.gran" || n == "50-other.gran"));
         assert!(files.iter().any(|(n, _)| n == "50-rsyslog.gran"));
+    }
+
+    #[test]
+    fn imports_fedora_dbus_services_display_manager_and_syslogd() {
+        let f = fedora();
+        f.exe("usr/local/sbin/graninit");
+        f.exe("usr/bin/plasmalogin");
+        f.exe("usr/lib/polkit-1/polkitd");
+        f.file(
+            "usr/lib/systemd/system/plasmalogin.service",
+            "[Unit]\nDescription=Plasma Login\n[Service]\nExecStart=/usr/bin/plasmalogin\n",
+        );
+        f.link("etc/systemd/system/display-manager.service", "/usr/lib/systemd/system/plasmalogin.service");
+        f.file(
+            "usr/lib/systemd/system/polkit.service",
+            "[Service]\nType=dbus\nBusName=org.freedesktop.PolicyKit1\nEnvironmentFile=/etc/a\nEnvironmentFile=\nEnvironmentFile=-/etc/b /etc/c\nExecStart=/usr/lib/polkit-1/polkitd\n",
+        );
+        f.file(
+            "usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service",
+            "[D-BUS Service]\nName=org.freedesktop.PolicyKit1\nExec=/usr/lib/polkit-1/polkitd --no-debug\nSystemdService=dbus-org.freedesktop.PolicyKit1.service\n",
+        );
+        f.link("etc/systemd/system/dbus-org.freedesktop.PolicyKit1.service", "/usr/lib/systemd/system/polkit.service");
+
+        let (files, _, _) = import_into(&f);
+        let sys = file(&files, "20-system.gran");
+        assert!(sys.contains("[syslogd]"), "{sys}");
+        assert!(sys.contains("unixgram:/dev/log"), "{sys}");
+        assert!(sys.contains("[dbus-bridge]"), "{sys}");
+        assert!(!sys.contains("[journal-sink]"), "{sys}");
+
+        let polkit = file(&files, "50-polkit.gran");
+        assert!(polkit.contains("ready = \"dbus\""), "{polkit}");
+        assert!(polkit.contains("bus_name = \"org.freedesktop.PolicyKit1\""), "{polkit}");
+        assert!(polkit.contains("env_file = [\"-/etc/b\", \"/etc/c\"]"), "{polkit}");
+        assert!(polkit.contains("boot = false"), "{polkit}");
+
+        let dm = file(&files, "50-plasmalogin.gran");
+        assert!(dm.contains("boot = false"), "{dm}");
+        let targets = file(&files, "01-targets.gran");
+        assert!(targets.contains("plasmalogin"), "{targets}");
     }
 }

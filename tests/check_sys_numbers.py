@@ -36,6 +36,8 @@ C_EXPR = {
     "SOL_IPV6": "SOL_IPV6",
     "SIZEOF_EPOLL_EVENT": "sizeof(struct epoll_event)",
     "SIZEOF_IFREQ": "sizeof(struct ifreq)",
+    "SIZEOF_MSGHDR": "sizeof(struct msghdr)",
+    "SIZEOF_CMSGHDR": "sizeof(struct cmsghdr)",
     "SIZEOF_STAT": "sizeof(struct stat)",
     "SIZEOF_STATFS": "sizeof(struct statfs)",
     "STAT_OFF_MODE": "offsetof(struct stat, st_mode)",
@@ -48,6 +50,7 @@ C_EXPR = {
     "SIZEOF_NLMSGHDR": "sizeof(struct nlmsghdr)",
     "SIZEOF_IFINFOMSG": "sizeof(struct ifinfomsg)",
     "SIZEOF_NLMSGERR": "sizeof(struct nlmsgerr)",
+    "SIZEOF_SOCKADDR_NL": "sizeof(struct sockaddr_nl)",
     "STATFS_OFF_FLAGS": "offsetof(struct statfs, f_flags)",
     "DIRENT64_OFF_RECLEN": "offsetof(struct linux_dirent64, d_reclen)",
     "DIRENT64_OFF_TYPE": "offsetof(struct linux_dirent64, d_type)",
@@ -121,8 +124,10 @@ C_HEADERS = r"""
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <linux/capability.h>
+#include <linux/random.h>
 #include <linux/watchdog.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -130,6 +135,7 @@ C_HEADERS = r"""
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
+#include <sys/swap.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>

@@ -44,7 +44,7 @@ REPO = HERE.parent.parent
 LOGS = HERE / "logs"
 CACHE = Path(os.environ.get("GRANINIT_VM_CACHE") or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "graninit-vm")
 DEFAULT_BIN = REPO / "target" / "x86_64-unknown-none" / "release" / "graninit"
-DISTROS = ("alpine", "debian", "arch")
+DISTROS = ("alpine", "debian", "arch", "fedora")
 BASE_CMDLINE = "console=ttyS0 init=/usr/local/sbin/graninit panic=-1"
 PANIC_RE = re.compile(r"Kernel panic|Attempted to kill init|graninit: panic in pid 1\b")
 LINE_RE = re.compile(r"@@ (CHECK|UNIT|FAILED|LOG|INFO) (.*)")
@@ -55,7 +55,7 @@ def say(msg):
 
 
 def rootless_missing(distro):
-    extra = {"arch": ["zstd"], "debian": [], "alpine": []}[distro]
+    extra = {"arch": ["zstd"], "debian": [], "alpine": [], "fedora": ["dnf"]}[distro]
     script = f'. "{HERE}/lib/common.sh"; missing_deps {" ".join(extra)}'
     r = subprocess.run(["sh", "-c", script, str(HERE / distro / "x")], capture_output=True, text=True)
     return r.stdout.split()
@@ -326,7 +326,7 @@ def report(distro, res, verbose=False):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--distros", default=",".join(DISTROS), help="comma-separated: alpine,debian,arch")
+    ap.add_argument("--distros", default=",".join(DISTROS), help="comma-separated: alpine,debian,arch,fedora")
     ap.add_argument("--builder", choices=("auto", "mkosi", "rootless"), default="auto")
     ap.add_argument("--binary", default=str(DEFAULT_BIN), help="graninit binary to install (default: release build)")
     ap.add_argument("--rebuild", action="store_true", help="rebuild images from scratch (re-download packages)")

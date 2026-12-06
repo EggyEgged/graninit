@@ -231,6 +231,107 @@ fn signal_subtree(dir: RawFd, sig: i32, depth: u32) -> bool {
     signaled
 }
 
+/// Returns `true` if `pid` (> 1) currently lives inside `name`'s cgroup subtree
+/// (`/sys/fs/cgroup/graninit.slice/<name>`, including delegated child cgroups).
+/// Allocation-free: safe to call from PID 1 after `seal_heap()`.
+pub fn contains_pid(name: &str, pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let mut path = [0u8; 160];
+    let len = {
+        let mut out = Out::new(&mut path);
+        out.push_str(SLICE);
+        out.byte(b'/');
+        out.push_str(name);
+        out.len()
+    };
+    let Ok(dir) = sys::open(&path[..len], sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW, 0) else {
+        return false;
+    };
+    let found = subtree_contains_pid(dir, pid, 0);
+    sys::close_quiet(dir);
+    found
+}
+
+/// Checks if `dir` or any subdirectory (up to `MAX_DEPTH`) contains `pid` in `cgroup.procs`.
+pub(crate) fn subtree_contains_pid(dir: RawFd, pid: i32, depth: u32) -> bool {
+    let mut found = false;
+    if let Ok(fd) = sys::openat(dir, b"cgroup.procs", sys::o::RDONLY, 0) {
+        for_each_pid(
+            |buf| sys::read(fd, buf),
+            |p| {
+                if p == pid {
+                    found = true;
+                }
+            },
+        );
+        sys::close_quiet(fd);
+    }
+    if found {
+        return true;
+    }
+    if depth < MAX_DEPTH {
+        let _ = sys::read_dir_each_fd(dir, |name, dtype| {
+            if matches!(dtype, sys::DT_DIR | sys::DT_UNKNOWN) {
+                if let Ok(sub) = sys::openat(dir, name, sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW, 0) {
+                    if subtree_contains_pid(sub, pid, depth + 1) {
+                        found = true;
+                    }
+                    sys::close_quiet(sub);
+                }
+            }
+            !found
+        });
+    }
+    found
+}
+
+/// Returns the single live PID (> 1) in `name`'s cgroup subtree if there is
+/// uniquely one process left; returns `None` if zero or multiple exist.
+/// Allocation-free.
+pub fn single_child_pid(name: &str) -> Option<i32> {
+    let mut path = [0u8; 160];
+    let len = {
+        let mut out = Out::new(&mut path);
+        out.push_str(SLICE);
+        out.byte(b'/');
+        out.push_str(name);
+        out.len()
+    };
+    let dir = sys::open(&path[..len], sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW, 0).ok()?;
+    let (mut count, mut sole) = (0usize, 0i32);
+    subtree_collect_single(dir, 0, &mut count, &mut sole);
+    sys::close_quiet(dir);
+    if count == 1 && sole > 1 { Some(sole) } else { None }
+}
+
+fn subtree_collect_single(dir: RawFd, depth: u32, count: &mut usize, sole: &mut i32) {
+    if let Ok(fd) = sys::openat(dir, b"cgroup.procs", sys::o::RDONLY, 0) {
+        for_each_pid(
+            |buf| sys::read(fd, buf),
+            |p| {
+                if p > 1 {
+                    *count += 1;
+                    *sole = p;
+                }
+            },
+        );
+        sys::close_quiet(fd);
+    }
+    if *count <= 1 && depth < MAX_DEPTH {
+        let _ = sys::read_dir_each_fd(dir, |name, dtype| {
+            if matches!(dtype, sys::DT_DIR | sys::DT_UNKNOWN) {
+                if let Ok(sub) = sys::openat(dir, name, sys::o::RDONLY | sys::o::DIRECTORY | sys::o::NOFOLLOW, 0) {
+                    subtree_collect_single(sub, depth + 1, count, sole);
+                    sys::close_quiet(sub);
+                }
+            }
+            *count <= 1
+        });
+    }
+}
+
 /// Whether `cgroup.events` of the cgroup open as `dir` says `frozen 1`.
 fn is_frozen(dir: RawFd) -> bool {
     let Ok(fd) = sys::openat(dir, b"cgroup.events", sys::o::RDONLY, 0) else { return false };
@@ -385,5 +486,18 @@ mod tests {
         assert_eq!(format_limit(LimitVal::Val(536_870_912), "\n"), b"536870912\n");
         assert_eq!(format_limit(LimitVal::Val(50_000), " 100000\n"), b"50000 100000\n");
         assert_eq!(format_limit(LimitVal::Max, " 100000\n"), b"max 100000\n");
+    }
+
+    #[test]
+    fn subtree_contains_pid_checks_root_and_nested_delegated_dir() {
+        let t = crate::paths::tests::Tree::new("cg-contains");
+        t.file("cgroup.procs", "100\n200\n");
+        t.file("service/cgroup.procs", "333\n");
+        let dfd = sys::open(t.root.as_bytes(), sys::o::RDONLY | sys::o::DIRECTORY, 0).unwrap();
+        assert!(subtree_contains_pid(dfd, 100, 0));
+        assert!(subtree_contains_pid(dfd, 333, 0));
+        assert!(!subtree_contains_pid(dfd, 999, 0));
+        assert!(!subtree_contains_pid(dfd, 1, 0));
+        sys::close_quiet(dfd);
     }
 }

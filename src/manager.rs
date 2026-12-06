@@ -85,18 +85,61 @@ pub enum Virt {
 /// blocking and close-on-exec: PID 1 only waits for them to become readable,
 /// and the child gets its copies through `dup3`, which clears the flag.
 /// Allocation-free apart from `mkdirs_nofollow`'s stack buffers; boot/reload only.
+fn resolve_sock_owner(spec: &crate::config::SocketSpec, path: &[u8]) {
+    if spec.user.is_none() && spec.group.is_none() {
+        return;
+    }
+    let (uid, gid) = match &spec.user {
+        Some(u) => match crate::builtins::resolve_user(u, spec.group.as_deref()) {
+            Ok((u, g, _)) => (u, if spec.group.is_some() { g } else { u32::MAX }),
+            Err(_) => return,
+        },
+        None => {
+            let Some(g) = &spec.group else { return };
+            let gid = match g.parse::<u32>() {
+                Ok(id) => id,
+                Err(_) => {
+                    let Ok(text) = sys::read_file(b"/etc/group", 4 << 20) else { return };
+                    let Some(found) = text.split(|&b| b == b'\n').find_map(|line| {
+                        let mut parts = line.split(|&b| b == b':');
+                        let (Some(name), Some(_pw), Some(id_b)) = (parts.next(), parts.next(), parts.next()) else {
+                            return None;
+                        };
+                        if name == g.as_bytes() {
+                            core::str::from_utf8(id_b).ok()?.parse::<u32>().ok()
+                        } else {
+                            None
+                        }
+                    }) else {
+                        return;
+                    };
+                    found
+                }
+            };
+            (u32::MAX, gid)
+        }
+    };
+    let _ = sys::fchownat(sys::AT_FDCWD, path, uid, gid, sys::AT_SYMLINK_NOFOLLOW);
+}
+
 fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
     use crate::config::{SockAddr, SockKind};
     let stream_like = matches!(spec.kind, SockKind::UnixStream | SockKind::UnixSeq | SockKind::Tcp);
     let fd = match (spec.kind, &spec.addr) {
-        (SockKind::Fifo, SockAddr::Path(p)) => return open_fifo(p.as_bytes(), spec.mode),
+        (SockKind::Fifo, SockAddr::Path(p)) => {
+            let fd = open_fifo(p.as_bytes(), spec.mode)?;
+            resolve_sock_owner(spec, p.as_bytes());
+            return Ok(fd);
+        }
         (SockKind::UnixStream | SockKind::UnixDgram | SockKind::UnixSeq, SockAddr::Path(p)) => {
             let ty = match spec.kind {
                 SockKind::UnixStream => sys::SOCK_STREAM,
                 SockKind::UnixDgram => sys::SOCK_DGRAM,
                 _ => sys::SOCK_SEQPACKET,
             };
-            prepare_path(p.as_bytes(), |st| st.mode & 0o170000 == 0o140000)?;
+            prepare_path(p.as_bytes(), |st| {
+                (st.mode & 0o170000 == 0o140000) || (st.is_symlink() && sys::stat(p.as_bytes()).is_err())
+            })?;
             let fd = sys::socket_raw(sys::AF_UNIX, ty)?;
             // Created with exactly its mode: nobody connects through a wider one meanwhile.
             let old = sys::umask(0o777 & !spec.mode);
@@ -106,7 +149,30 @@ fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
                 sys::close_quiet(fd);
                 return Err(e);
             }
+            resolve_sock_owner(spec, p.as_bytes());
             fd
+        }
+        (SockKind::UnixStream | SockKind::UnixDgram | SockKind::UnixSeq, SockAddr::Abstract(name)) => {
+            let ty = match spec.kind {
+                SockKind::UnixStream => sys::SOCK_STREAM,
+                SockKind::UnixDgram => sys::SOCK_DGRAM,
+                _ => sys::SOCK_SEQPACKET,
+            };
+            let fd = sys::socket_raw(sys::AF_UNIX, ty)?;
+            let r = sys::SockAddrUn::abstract_addr(name.as_bytes()).and_then(|(sa, len)| sys::bind_len(fd, &sa, len));
+            if let Err(e) = r {
+                sys::close_quiet(fd);
+                return Err(e);
+            }
+            fd
+        }
+        (SockKind::Netlink, SockAddr::Netlink { proto, groups }) => {
+            let fd = sys::socket_proto(sys::AF_NETLINK, sys::SOCK_RAW, *proto)?;
+            if let Err(e) = sys::bind_nl(fd, 0, *groups) {
+                sys::close_quiet(fd);
+                return Err(e);
+            }
+            return Ok(fd);
         }
         (SockKind::Tcp | SockKind::Udp, addr) => {
             let ty = if spec.kind == SockKind::Tcp { sys::SOCK_STREAM } else { sys::SOCK_DGRAM };
@@ -119,7 +185,7 @@ fn bind_socket(spec: &crate::config::SocketSpec) -> sys::Res<RawFd> {
                     let _ = sys::setsockopt_int(fd, sys::SOL_IPV6, sys::IPV6_V6ONLY, spec.ipv6_only as i32);
                     sys::bind_in6(fd, *a, *port)
                 }
-                SockAddr::Path(_) => Err(sys::Errno::INVAL),
+                SockAddr::Path(_) | SockAddr::Abstract(_) | SockAddr::Netlink { .. } => Err(sys::Errno::INVAL),
             };
             if let Err(e) = r {
                 sys::close_quiet(fd);
@@ -778,9 +844,10 @@ impl Manager {
 
         let mut units = Vec::with_capacity(cfgs.len());
         let mut logged_slots: u32 = 0;
+        let mut used_dyn_uids: Vec<u32> = Vec::new();
         for cfg in cfgs {
             let name = cfg.name.clone();
-            match self.build_unit(cfg, &shared_env) {
+            match self.build_unit(cfg, &shared_env, &mut used_dyn_uids) {
                 Ok(mut unit) => {
                     if unit.cfg.logs_output() {
                         unit.partial_slot = logged_slots;
@@ -824,7 +891,7 @@ impl Manager {
         errors
     }
 
-    fn build_unit(&mut self, cfg: UnitCfg, shared_env: &Rc<EnvBlock>) -> Result<Unit, String> {
+    fn build_unit(&mut self, cfg: UnitCfg, shared_env: &Rc<EnvBlock>, used_dyn_uids: &mut Vec<u32>) -> Result<Unit, String> {
         let name = cfg.name.clone();
         let mut cfg = cfg;
         if cfg.masked {
@@ -846,7 +913,8 @@ impl Manager {
 
         let has_sockets = !u.cfg.sockets().is_empty();
         let wd_ms = u.cfg.watchdog_ms();
-        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify || has_sockets || wd_ms > 0;
+        let needs_notify_env = matches!(u.cfg.ready, Ready::Notify | Ready::Forking) || wd_ms > 0;
+        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || needs_notify_env || has_sockets;
         // What the helper commands get: the same, minus LISTEN_*: they are not
         // handed the sockets, so they must not think they have them.
         let mut hook_env: Option<Rc<EnvBlock>> = None;
@@ -865,7 +933,7 @@ impl Manager {
             if !env.iter().any(|(k, _)| k == "PATH") {
                 env.insert(0, ("PATH".to_string(), DEFAULT_PATH.to_string()));
             }
-            if u.cfg.ready == Ready::Notify || wd_ms > 0 {
+            if needs_notify_env {
                 let path = format!("{}/{name}", self.rt.notify);
                 env.push(("NOTIFY_SOCKET".to_string(), path.clone()));
                 u.notify_path = Some(path.into_bytes());
@@ -931,8 +999,24 @@ impl Manager {
             resolve(&mut stop, &path_env);
             u.setup_stop = Some(ExecSetup::with_env(&stop, Rc::clone(&env_block)).map_err(|e| format!("{name}: exec_stop: {e}"))?);
         }
-        if let Some(user) = u.cfg.user.clone() {
-            let ids = crate::builtins::resolve_user(&user, u.cfg.group.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        let resolved_ids = if let Some(user) = u.cfg.user.clone() {
+            match crate::builtins::resolve_user(&user, u.cfg.group.as_deref()) {
+                Ok(ids) => Some(ids),
+                Err(_) if u.cfg.dynamic_user() => {
+                    let uid = allocate_dynamic_uid_system(&name, used_dyn_uids)
+                        .ok_or_else(|| format!("{name}: no free dynamic UID in 61184..=65519"))?;
+                    Some((uid, uid, Vec::new()))
+                }
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+        } else if u.cfg.dynamic_user() {
+            let uid = allocate_dynamic_uid_system(&name, used_dyn_uids)
+                .ok_or_else(|| format!("{name}: no free dynamic UID in 61184..=65519"))?;
+            Some((uid, uid, Vec::new()))
+        } else {
+            None
+        };
+        if let Some(ids) = resolved_ids {
             if let Some(setup) = u.setup.as_mut() {
                 setup.set_user(ids);
             }
@@ -965,21 +1049,31 @@ impl Manager {
             let mk = |argv: &Vec<String>, what: &str| -> Result<(ExecSetup, bool), String> {
                 let mut argv = argv.clone();
                 let mut ignore = false;
+                let mut as_root = false;
                 if let Some(p) = argv.first_mut() {
-                    if let Some(rest) = p.strip_prefix('-') {
-                        *p = rest.to_string();
-                        ignore = true;
+                    while let Some(&b) = p.as_bytes().first() {
+                        if b == b'-' && !ignore {
+                            ignore = true;
+                            *p = p[1..].to_string();
+                        } else if b == b'+' && !as_root {
+                            as_root = true;
+                            *p = p[1..].to_string();
+                        } else {
+                            break;
+                        }
                     }
                 }
                 resolve(&mut argv, &path_env);
                 let mut s = ExecSetup::with_env(&argv, hook_env.clone().unwrap_or_else(|| Rc::clone(&env_block))).map_err(|e| format!("{name}: {what}: {e}"))?;
-                s.user = user.clone();
+                if !as_root {
+                    s.user = user.clone();
+                    s.sandbox = make_sandbox(&u.cfg)?;
+                }
                 s.nice = nice;
                 s.oom_score_adj = oom;
                 s.umask = umask;
                 s.rlimits = rlimits.clone();
                 s.chdir = chdir.clone();
-                s.sandbox = make_sandbox(&u.cfg)?;
                 Ok((s, ignore))
             };
             let mut hooks = Hooks::default();
@@ -1046,11 +1140,22 @@ impl Manager {
     /// has one that fires again.
     fn next_trigger(&self, idx: u32, now_boot: u64) -> Option<(Timer, u64)> {
         let u = &self.units[idx as usize];
-        if u.cfg.cron.is_some() {
+        let mut trig = if u.cfg.cron.is_some() {
             self.cron_after(idx, time::realtime_ns()).map(|next_real| (Timer::Cron, next_real as u64))
         } else {
             u.cfg.every_ns.map(|interval| (Timer::Scheduled, now_boot.saturating_add(interval)))
+        }?;
+        let jitter_ms = u.cfg.jitter_ms();
+        if jitter_ms > 0 {
+            let mut rnd = [0u8; 8];
+            if sys::getrandom(&mut rnd).is_err() {
+                rnd = now_boot.wrapping_mul(6364136223846793005).to_le_bytes();
+            }
+            let span = (jitter_ms as u64).saturating_mul(1_000_000).max(1);
+            let offset = u64::from_le_bytes(rnd) % span;
+            trig.1 = trig.1.saturating_add(offset);
         }
+        Some(trig)
     }
 
     /// The next moment after `after_ns` (UTC nanoseconds) that unit `idx`'s
@@ -1481,7 +1586,11 @@ impl Manager {
         }
         let sent = match mode {
             KillMode::Process => sys::kill(pid, sig).is_ok(),
-            KillMode::Group => sys::kill_group(pid, sig).is_ok(),
+            KillMode::Group => {
+                sys::kill_group(pid, sig).is_ok()
+                    || (has_cg && crate::cgroups::kill_unit(&u.cfg.name, sig))
+                    || sys::kill(pid, sig).is_ok()
+            }
             KillMode::Cgroup => {
                 (has_cg && crate::cgroups::kill_unit(&u.cfg.name, sig)) || sys::kill_group(pid, sig).is_ok()
             }
@@ -1580,7 +1689,7 @@ impl Manager {
             let u = &self.units[idx as usize];
             // A process with a mount namespace of its own takes longer to set
             // up than a pool slot should be held: spawned on its own.
-            let can_pool = (u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || u.cfg.ready == Ready::Notify)
+            let can_pool = (u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || matches!(u.cfg.ready, Ready::Notify | Ready::Dbus | Ready::Forking))
                 && !u.setup.as_ref().map_or(false, |s| s.needs_private_mounts());
             self.spawn_unit(idx, pool, can_pool);
         }
@@ -1674,8 +1783,10 @@ impl Manager {
                     }
                     let what = match &spec.addr {
                         crate::config::SockAddr::Path(p) => p.clone(),
+                        crate::config::SockAddr::Abstract(a) => format!("@{a}"),
                         crate::config::SockAddr::V4(a, port) => format!("{}.{}.{}.{}:{port}", a[0], a[1], a[2], a[3]),
                         crate::config::SockAddr::V6(_, port) => format!("[IPv6]:{port}"),
+                        crate::config::SockAddr::Netlink { proto, groups } => format!("netlink:{proto}:{groups}"),
                     };
                     let name = self.units[idx].cfg.name.clone();
                     self.error(format!("{name}: cannot listen on {what}: {e}").as_bytes());
@@ -1877,7 +1988,7 @@ impl Manager {
         // Readiness: a pipe as fd 3 in the service (a pipe, not a socket, so
         // that the service closing it shows up as end-of-file), plus a bound
         // socket for sd_notify-style clients.
-        let wants_socket = self.units[idx as usize].cfg.ready == Ready::Notify || self.units[idx as usize].cfg.watchdog_ms() > 0;
+        let wants_socket = matches!(self.units[idx as usize].cfg.ready, Ready::Notify | Ready::Forking) || self.units[idx as usize].cfg.watchdog_ms() > 0;
         if failure.is_none() && wants_socket && (has_socks || self.units[idx as usize].cfg.ready != Ready::Notify) {
             // NOTIFY_SOCKET only: fd 3 is the first socket (or the unit is not
             // ready-gated, and only the watchdog listens).
@@ -1978,9 +2089,9 @@ impl Manager {
                     let u = &self.units[idx as usize];
                     (u.cfg.kind, u.cfg.ready, u.cfg.ready_timeout_ms)
                 };
-                if kind == Kind::Oneshot || ready == Ready::Notify {
+                if kind == Kind::Oneshot || matches!(ready, Ready::Notify | Ready::Dbus | Ready::Forking) {
                     self.set_state(idx, State::Starting);
-                    if ready == Ready::Notify {
+                    if matches!(ready, Ready::Notify | Ready::Dbus | Ready::Forking) {
                         self.set_timer(idx, Some((Timer::Ready, now + ms(ready_timeout))));
                     }
                 } else {
@@ -2046,7 +2157,8 @@ impl Manager {
         let owner = self.units[idx as usize].setup.as_ref().and_then(|s| s.user.as_ref()).map(|(uid, gid, _)| (*uid, *gid));
         let n = self.units[idx as usize].cfg.create_dirs().len();
         for k in 0..n {
-            let r = sys::mkdirs_nofollow(self.units[idx as usize].cfg.create_dirs()[k].as_bytes(), 0o755, owner);
+            let mode = self.units[idx as usize].cfg.create_dir_mode(k);
+            let r = sys::mkdirs_nofollow(self.units[idx as usize].cfg.create_dirs()[k].as_bytes(), mode, owner);
             if let Err(e) = r {
                 let u = &self.units[idx as usize];
                 let why = if e == sys::Errno::LOOP { " (a path component is a symlink; symlinks are not followed)" } else { "" };
@@ -2153,9 +2265,10 @@ impl Manager {
         };
 
         let mut new_units = Vec::with_capacity(cfgs.len());
+        let mut used_dyn_uids: Vec<u32> = Vec::new();
         for cfg in cfgs {
             let name = cfg.name.clone();
-            match self.build_unit(cfg, &shared_env) {
+            match self.build_unit(cfg, &shared_env, &mut used_dyn_uids) {
                 Ok(unit) => new_units.push(unit),
                 Err(e) => {
                     errors.push(e);
@@ -2366,13 +2479,58 @@ impl Manager {
     }
 }
 
+const DYNAMIC_UID_MIN: u32 = 61_184;
+const DYNAMIC_UID_MAX: u32 = 65_519;
+
+/// Deterministic unused UID/GID in systemd's DynamicUser range `61184..=65519`.
+pub fn allocate_dynamic_uid(name: &str, passwd: &[u8], group: &[u8], used: &mut Vec<u32>) -> Option<u32> {
+    let mut occupied: Vec<u32> = Vec::new();
+    let mut scan_col2 = |data: &[u8]| {
+        for line in data.split(|&b| b == b'\n') {
+            if let Some(col2) = line.split(|&b| b == b':').nth(2) {
+                if let Ok(s) = core::str::from_utf8(col2) {
+                    if let Ok(id) = s.trim().parse::<u32>() {
+                        if (DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX).contains(&id) {
+                            occupied.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    scan_col2(passwd);
+    scan_col2(group);
+
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in name.as_bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let span = DYNAMIC_UID_MAX - DYNAMIC_UID_MIN + 1;
+    let start = hash % span;
+    for step in 0..span {
+        let cand = DYNAMIC_UID_MIN + ((start + step) % span);
+        if !used.contains(&cand) && !occupied.contains(&cand) {
+            used.push(cand);
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn allocate_dynamic_uid_system(name: &str, used: &mut Vec<u32>) -> Option<u32> {
+    let passwd = sys::read_file(b"/etc/passwd", 4 << 20).unwrap_or_default();
+    let group = sys::read_file(b"/etc/group", 4 << 20).unwrap_or_default();
+    allocate_dynamic_uid(name, &passwd, &group, used)
+}
+
 #[cfg(test)]
 mod bind_tests {
     use super::*;
     use crate::config::{SockAddr, SockKind, SocketSpec};
 
     fn spec(kind: SockKind, addr: SockAddr, mode: u32) -> SocketSpec {
-        SocketSpec { kind, addr, mode, name: "t".into(), ipv6_only: false }
+        SocketSpec { kind, addr, mode, name: "t".into(), ipv6_only: false, user: None, group: None }
     }
 
     fn dir(name: &str) -> String {
@@ -2434,5 +2592,37 @@ mod bind_tests {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tport = taken.local_addr().unwrap().port();
         assert!(bind_socket(&spec(SockKind::Tcp, SockAddr::V4([127, 0, 0, 1], tport), 0)).is_err());
+    }
+
+    #[test]
+    fn netlink_and_abstract_sockets_bind() {
+        let nl = bind_socket(&spec(
+            SockKind::Netlink,
+            SockAddr::Netlink { proto: sys::NETLINK_KOBJECT_UEVENT, groups: 1 },
+            0,
+        ))
+        .unwrap();
+        assert_ne!(sys::fcntl(nl, sys::F_GETFD).unwrap() & sys::FD_CLOEXEC as usize, 0);
+        sys::close_quiet(nl);
+
+        let name = format!("graninit-abs-{}", std::process::id());
+        let abs = bind_socket(&spec(SockKind::UnixStream, SockAddr::Abstract(name.clone()), 0)).unwrap();
+        let client = sys::socket(sys::SOCK_STREAM).unwrap();
+        let (sa, len) = sys::SockAddrUn::abstract_addr(name.as_bytes()).unwrap();
+        sys::connect_len(client, &sa, len).unwrap();
+        sys::close_quiet(client);
+        sys::close_quiet(abs);
+    }
+
+    #[test]
+    fn dynamic_uid_avoids_existing_and_collisions() {
+        let mut used = Vec::new();
+        let first = allocate_dynamic_uid("chronyd", b"", b"", &mut used).unwrap();
+        assert!((DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX).contains(&first));
+        let passwd = format!("existing:x:{first}:{first}::/:/sbin/nologin\n");
+        let mut used2 = Vec::new();
+        let next = allocate_dynamic_uid("chronyd", passwd.as_bytes(), b"", &mut used2).unwrap();
+        assert_ne!(next, first);
+        assert!((DYNAMIC_UID_MIN..=DYNAMIC_UID_MAX).contains(&next));
     }
 }

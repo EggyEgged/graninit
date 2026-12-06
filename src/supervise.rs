@@ -1,7 +1,7 @@
 //! The event loop: how exits, output, readiness notifications and timers
 //! reach the state machine.
 
-use crate::config::{CtrlAltDel, KillMode, Kind, Output, Restart};
+use crate::config::{CtrlAltDel, KillMode, Kind, Output, Ready, Restart};
 use crate::fmt::Out;
 use crate::heap::{MmapBuf, MmapRegion};
 use crate::manager::{
@@ -205,6 +205,11 @@ impl Manager {
         if let Some(fd) = self.units[idx as usize].out_fd {
             self.drain_output(idx, fd, 16);
         }
+        if self.units[idx as usize].cfg.ready == Ready::Forking && self.units[idx as usize].state == State::Starting {
+            if let Some(nfd) = self.units[idx as usize].notify.as_ref().map(|n| n.bound).filter(|&f| f >= 0) {
+                self.drain_notify(idx, nfd);
+            }
+        }
         self.close_notify(idx);
 
         match self.units[idx as usize].state {
@@ -245,7 +250,29 @@ impl Manager {
                         self.wake_dependents(idx);
                     }
                 }
-                Kind::Daemon => self.plan_restart(idx, now, exited, code),
+                Kind::Daemon => {
+                    if self.units[idx as usize].state == State::Starting && self.units[idx as usize].cfg.ready == Ready::Forking {
+                        if exited && code == 0 {
+                            match self.try_adopt_fork_pid(idx) {
+                                AdoptResult::Adopted(main_pid) => {
+                                    self.adopt_fork_pid(idx, main_pid, now);
+                                }
+                                AdoptResult::Pending => {
+                                    let dl = now + ms(self.units[idx as usize].cfg.ready_timeout_ms);
+                                    self.units[idx as usize].fork_deadline = dl;
+                                    self.set_timer(idx, Some((Timer::ForkPoll, now + 25_000_000)));
+                                }
+                                AdoptResult::Rejected => {
+                                    self.fail(idx, Last::Code(1));
+                                }
+                            }
+                        } else {
+                            self.plan_restart(idx, now, exited, code);
+                        }
+                    } else {
+                        self.plan_restart(idx, now, exited, code);
+                    }
+                }
                 // No process: nothing can exit.
                 Kind::Target => {}
             },
@@ -476,6 +503,27 @@ impl Manager {
                             self.become_ready(idx);
                         }
                     }
+                    Timer::ForkPoll => {
+                        if self.units[idx as usize].state != State::Starting {
+                            continue;
+                        }
+                        match self.try_adopt_fork_pid(idx) {
+                            AdoptResult::Adopted(main_pid) => self.adopt_fork_pid(idx, main_pid, now),
+                            AdoptResult::Pending if now < self.units[idx as usize].fork_deadline => {
+                                self.set_timer(idx, Some((Timer::ForkPoll, now + 25_000_000)));
+                            }
+                            AdoptResult::Pending | AdoptResult::Rejected => {
+                                say!(
+                                    self,
+                                    error,
+                                    "{}: forking daemon did not produce a valid main PID inside its cgroup",
+                                    self.units[idx as usize].cfg.name
+                                );
+                                self.units[idx as usize].fork_deadline = 0;
+                                self.fail(idx, Last::Code(1));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -494,6 +542,7 @@ impl Manager {
         let mut at_eof = false;
         let mut ready = false;
         let (mut pet, mut trigger) = (false, false);
+        let mut main_pid: Option<i32> = None;
         // Level-triggered: whatever is left is reported again next tick.
         for _ in 0..NOTIFY_READS_PER_TICK {
             match sys::read(fd, &mut buf) {
@@ -507,6 +556,9 @@ impl Manager {
                     if !from_pipe {
                         pet |= sd_notify_has(&buf[..n], b"WATCHDOG=1");
                         trigger |= sd_notify_has(&buf[..n], b"WATCHDOG=trigger");
+                        if let Some(p) = sd_notify_main_pid(&buf[..n]) {
+                            main_pid = Some(p);
+                        }
                     }
                 }
                 // EAGAIN: the peer is still there, there is just nothing to
@@ -515,6 +567,23 @@ impl Manager {
                 Err(_) => {
                     at_eof = true;
                     break;
+                }
+            }
+        }
+        if let Some(mpid) = main_pid {
+            if self.units[idx as usize].cfg.ready == Ready::Forking {
+                let in_cg = !self.units[idx as usize].has_cgroup
+                    || crate::cgroups::contains_pid(&self.units[idx as usize].cfg.name, mpid);
+                if in_cg {
+                    self.units[idx as usize].main_pid_hint = mpid;
+                } else {
+                    say!(
+                        self,
+                        error,
+                        "{}: rejected MAINPID={} outside unit cgroup",
+                        self.units[idx as usize].cfg.name,
+                        mpid
+                    );
                 }
             }
         }
@@ -585,7 +654,10 @@ impl Manager {
     }
 
     fn watchdog_try_open(&mut self, now: u64) {
-        let dev = self.cfg.watchdog_device.clone();
+        let mut dev_buf = [0u8; 64];
+        let n = self.cfg.watchdog_device.len().min(dev_buf.len());
+        dev_buf[..n].copy_from_slice(&self.cfg.watchdog_device.as_bytes()[..n]);
+        let dev = core::str::from_utf8(&dev_buf[..n]).unwrap_or("/dev/watchdog");
         match sys::open(dev.as_bytes(), sys::o::WRONLY | sys::o::CLOEXEC, 0) {
             Ok(fd) => {
                 let mut secs = self.cfg.watchdog_sec as i32;
@@ -1103,6 +1175,123 @@ impl Manager {
         }
         self.run_hook(idx, Hook::Reload)
     }
+
+    fn adopt_fork_pid(&mut self, idx: u32, main_pid: i32, now: u64) {
+        self.pids.insert(main_pid, idx);
+        self.live += 1;
+        {
+            let u = &mut self.units[idx as usize];
+            u.pid = main_pid;
+            u.main_pid_hint = 0;
+            u.fork_deadline = 0;
+            u.last = Last::None;
+            if u.ready_at == 0 {
+                u.ready_at = now;
+            }
+        }
+        self.become_ready(idx);
+    }
+
+    fn try_adopt_fork_pid(&mut self, idx: u32) -> AdoptResult {
+        let hint = self.units[idx as usize].main_pid_hint;
+        if hint > 1 {
+            let in_cg = !self.units[idx as usize].has_cgroup
+                || crate::cgroups::contains_pid(&self.units[idx as usize].cfg.name, hint);
+            if in_cg && sys::kill(hint, 0).is_ok() {
+                return AdoptResult::Adopted(hint);
+            }
+            if !in_cg {
+                say!(
+                    self,
+                    error,
+                    "{}: rejected MAINPID={} outside unit cgroup",
+                    self.units[idx as usize].cfg.name,
+                    hint
+                );
+                self.units[idx as usize].main_pid_hint = 0;
+                return AdoptResult::Rejected;
+            }
+        }
+        if let Some(pid_path) = self.units[idx as usize].cfg.pid_file() {
+            if let Ok(fd) = sys::open(pid_path.as_bytes(), sys::o::RDONLY | sys::o::NOFOLLOW, 0) {
+                let mut buf = [0u8; 32];
+                let n = sys::read(fd, &mut buf).unwrap_or(0);
+                sys::close_quiet(fd);
+                if let Some(p) = parse_pid_ascii(&buf[..n]) {
+                    let in_cg = !self.units[idx as usize].has_cgroup
+                        || crate::cgroups::contains_pid(&self.units[idx as usize].cfg.name, p);
+                    if !in_cg {
+                        say!(
+                            self,
+                            error,
+                            "{}: rejected pid_file {} PID {} outside unit cgroup",
+                            self.units[idx as usize].cfg.name,
+                            pid_path,
+                            p
+                        );
+                        return AdoptResult::Rejected;
+                    }
+                    if sys::kill(p, 0).is_ok() {
+                        return AdoptResult::Adopted(p);
+                    }
+                }
+            }
+            return AdoptResult::Pending;
+        }
+        if self.units[idx as usize].has_cgroup {
+            if let Some(p) = crate::cgroups::single_child_pid(&self.units[idx as usize].cfg.name) {
+                if sys::kill(p, 0).is_ok() {
+                    return AdoptResult::Adopted(p);
+                }
+            }
+        }
+        AdoptResult::Pending
+    }
+}
+
+enum AdoptResult {
+    Adopted(i32),
+    Pending,
+    Rejected,
+}
+
+fn parse_pid_ascii(raw: &[u8]) -> Option<i32> {
+    let mut s = raw;
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() || b == 0 {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() || s.len() > 10 || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let p = s.iter().try_fold(0i32, |v, &b| v.checked_mul(10)?.checked_add((b - b'0') as i32))?;
+    if p > 1 { Some(p) } else { None }
+}
+
+/// Parses `MAINPID=<n>` from an sd_notify(3) datagram if present and > 1.
+pub(crate) fn sd_notify_main_pid(msg: &[u8]) -> Option<i32> {
+    let mut start = 0;
+    while start < msg.len() {
+        let end = msg[start..].iter().position(|&b| b == b'\n').map_or(msg.len(), |p| start + p);
+        let line = &msg[start..end];
+        if let Some(rest) = line.strip_prefix(b"MAINPID=") {
+            if let Some(p) = parse_pid_ascii(rest) {
+                return Some(p);
+            }
+        }
+        start = end + 1;
+    }
+    None
 }
 
 /// Nanoseconds as the milliseconds `epoll_wait` takes, rounded up: a timer
@@ -1402,6 +1591,9 @@ mod tests {
         for no in [&b""[..], b"\n", b"STATUS=starting", b"MAINPID=42", b"WATCHDOG=1", b"RELOADING=1", b"READY=0", b"READY=10", b"XREADY=1", b"STATUS=READY=1", b" READY=1"] {
             assert!(!sd_notify_ready(no), "{:?} counted as READY=1", core::str::from_utf8(no));
         }
+        assert_eq!(sd_notify_main_pid(b"MAINPID=4242\nSTATUS=loading"), Some(4242));
+        assert_eq!(sd_notify_main_pid(b"MAINPID=1\n"), None);
+        assert_eq!(sd_notify_main_pid(b"XMAINPID=99\n"), None);
     }
 
     #[test]

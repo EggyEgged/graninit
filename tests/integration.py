@@ -16,6 +16,7 @@ happened to them under /marks, which the harness reads from the host side.
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -1652,6 +1653,7 @@ r /marks/tf/old
 z /marks/tf/adjust 0640 - - -
 w /marks/tf/wfile - - - - \\x21
 C /marks/tf/copy - - - - /etc/hostname
+Y /marks/tf/skipme - - - -
 d /marks/tf/ro-%H 0755 - - -
 """)
     write(rfs.path("usr/lib/tmpfiles.d/test.conf"), "d /marks/tf/shadowed 0755 - - -\n")
@@ -1682,8 +1684,9 @@ d /marks/tf/ro-%H 0755 - - -
     check(not os.path.exists(rfs.path("marks/tf/shadowed")), "/etc/tmpfiles.d/test.conf hides /usr/lib/tmpfiles.d/test.conf")
     import socket
     check(os.path.isdir(rfs.path("marks/tf/ro-" + socket.gethostname())), "%H")
+    check(open(rfs.path("marks/tf/copy")).read() == "graninit-test\n", "C copies source")
     log = open(rfs.path("var/log/graninit/tmpfiles.log")).read()
-    check("lines applied" in log and "not supported and skipped: C" in log, f"summary: {log}")
+    check("lines applied" in log and "not supported and skipped: Y" in log, f"summary: {log}")
 
     # Drop-ins: overrides.d is applied after the unit's own directory.
     check(open(rfs.path("marks/greeting")).read().strip() == "from-admin", f"drop-in: {open(rfs.path('marks/greeting')).read()!r}")
@@ -2152,6 +2155,64 @@ def socket_activation(t):
     check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for sockets: {s}")
 
 
+def netlink_and_abstract_sockets(t):
+    """netlink + abstract @ socket activation preserves PID 1 zero-alloc invariant."""
+    import socket as pysock
+
+    abs_script = (
+        'printf "%s %s %s" "$LISTEN_PID" "$LISTEN_FDS" "$LISTEN_FDNAMES" > /marks/abs-env; '
+        '/bin/busybox ls /proc/self/fd > /marks/abs-fds; '
+        'echo ok > /marks/abs-up; exec /bin/busybox sleep 300'
+    )
+    nl_script = (
+        'printf "%s %s %s" "$LISTEN_PID" "$LISTEN_FDS" "$LISTEN_FDNAMES" > /marks/nl-env; '
+        '/bin/busybox ls /proc/self/fd > /marks/nl-fds; '
+        'echo ok > /marks/nl-up; exec /bin/busybox sleep 300'
+    )
+    units = {
+        "abs.gran": unit(
+            "abs",
+            'exec = ["/bin/sh", "-c", "%s"]\nsockets = [{ listen = "unix:@graninit-it-abs", name = "absmain" }]'
+            % abs_script.replace('"', '\\"'),
+        ),
+        "nl.gran": unit(
+            "nl",
+            'exec = ["/bin/sh", "-c", "%s"]\non_demand = false\nsockets = [{ listen = "netlink:kobject-uevent:1", name = "udev-kernel" }]'
+            % nl_script.replace('"', '\\"'),
+        ),
+    }
+    rfs = Rootfs("nlabs", CONF, units)
+    m = Machine(rfs)
+    rfs.marks(["nl-up"])
+    m.wait_state("nl", ("running",))
+    nl_env = open(rfs.mark("nl-env")).read().split()
+    check(nl_env[1] == "1" and nl_env[2] == "udev-kernel", f"netlink LISTEN_*: {nl_env}")
+    nl_fds = open(rfs.mark("nl-fds")).read().split()
+    check("3" in nl_fds, f"netlink fd 3 missing: {nl_fds}")
+
+    st = m.wait_state("abs", ("listening",))
+    check(st["state"] == "listening", f"abs state: {st}")
+    subprocess.run(
+        [
+            "nsenter",
+            "--target",
+            str(m.pid1),
+            "--net",
+            "--",
+            sys.executable,
+            "-c",
+            'import socket; c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.settimeout(2); c.connect(b"\\0graninit-it-abs"); c.close()',
+        ],
+        check=True,
+    )
+    rfs.marks(["abs-up"])
+    m.wait_state("abs", ("running",))
+    abs_env = open(rfs.mark("abs-env")).read().split()
+    check(abs_env[1] == "1" and abs_env[2] == "absmain", f"abstract LISTEN_*: {abs_env}")
+    s = m.stats()
+    check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"PID 1 allocated for netlink/abstract: {s}")
+
+
 def user_supervisor_session(t):
     """graninit --user as an unprivileged user: paths, permissions, import-env, exit."""
     import signal as pysig
@@ -2605,6 +2666,186 @@ def tzif_and_persistent_timer(t):
     check("persistent timers" in open(rfs.path("var/log/graninit/graninit.log")).read(), "the refused directory was not reported")
 
 
+def wait_ctl(m, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    p = m.rfs.path("run/graninit/control")
+    while time.monotonic() < deadline:
+        if os.path.exists(p):
+            return
+        if m.dead():
+            raise Fail(f"PID 1 exited early: {m.collect_stderr()}")
+        time.sleep(0.01)
+    raise Fail("control socket never appeared")
+
+
+def forking_pidfile_and_spoof_guard(_t):
+    """Type=forking adopts PIDFile and MAINPID inside its cgroup, and rejects spoofed PIDs outside."""
+    rfs = Rootfs(
+        "m2-forking",
+        CONF,
+        {
+            "10-forking.gran": """[f1]
+exec = ["/bin/fork-pidfile"]
+ready = "forking"
+pid_file = "/run/f1.pid"
+ready_timeout_ms = 2000
+
+[spoof]
+exec = ["/bin/fork-spoof"]
+ready = "forking"
+pid_file = "/run/spoof.pid"
+ready_timeout_ms = 300
+""",
+        },
+    )
+    write(
+        rfs.path("bin/fork-pidfile"),
+        "#!/bin/sh\n/bin/busybox sleep 30 &\nchild=$!\necho \"$child\" > /run/f1.pid\nexit 0\n",
+        0o755,
+    )
+    write(
+        rfs.path("bin/fork-spoof"),
+        "#!/bin/sh\necho 2 > /run/spoof.pid\nexit 0\n",
+        0o755,
+    )
+    m = Machine(rfs, cgroup=True)
+    try:
+        wait_ctl(m)
+        st = m.wait_state("f1", ("running",), timeout=4.0)
+        pidfile_val = int(open(rfs.path("run/f1.pid")).read().strip())
+        check(st["pid"] > 1, f"f1 should adopt child pid, got {st}")
+        sp = m.wait_state("spoof", ("failed",), timeout=3.0)
+        check(sp["pid"] == 0, f"spoof must not adopt an outside-cgroup pid: {sp}")
+        log = open(rfs.path("var/log/graninit/graninit.log")).read()
+        check("outside unit cgroup" in log, f"expected outside-cgroup rejection in log: {log}")
+        check(m.ctl("stop", "f1").returncode == 0, "stop f1 failed")
+        m.wait_state("f1", ("stopped",), timeout=3.0)
+        s = m.stats()
+        check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"forking allocated post-boot: {s}")
+        check(pidfile_val > 1, "sanity")
+    finally:
+        m.stop()
+
+
+def dbus_ready_and_bridge_flow(_t):
+    """ready = 'dbus' holds Starting until privileged bus-ready <unit>, then wakes dependents."""
+    rfs = Rootfs(
+        "m2-dbus-ready",
+        CONF,
+        {
+            "10-dbus.gran": """[bussvc]
+exec = ["/bin/busybox", "sleep", "30"]
+ready = "dbus"
+bus_name = "org.example.Svc"
+ready_timeout_ms = 10000
+
+[busdep]
+needs = ["bussvc"]
+exec = ["/bin/hold-dep"]
+""",
+        },
+    )
+    write(
+        rfs.path("bin/hold-dep"),
+        "#!/bin/sh\n: > /marks/dep_ran\nexec /bin/busybox sleep 30\n",
+        0o755,
+    )
+    m = Machine(rfs)
+    try:
+        wait_ctl(m)
+        st = m.wait_state("bussvc", ("starting",), timeout=3.0)
+        check(st["pid"] > 1, f"bussvc not spawned: {st}")
+        time.sleep(0.15)
+        check(not os.path.exists(rfs.mark("dep_ran")), "dependent ran before bus-ready")
+        bn = m.ctl("bus-names")
+        check(bn.returncode == 0 and "bussvc\torg.example.Svc" in bn.stdout, f"unexpected bus-names: {bn.stdout!r}")
+        unpriv = m.ctl("bus-ready", "bussvc", as_user=1000)
+        check(unpriv.returncode != 0, "unprivileged bus-ready must be rejected")
+        br = m.ctl("bus-ready", "bussvc")
+        check(br.returncode == 0, f"bus-ready failed: {br.stderr}")
+        m.wait_state("bussvc", ("running",), timeout=2.0)
+        rfs.marks(["dep_ran"], timeout=3.0)
+        s = m.stats()
+        check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"bus-ready allocated post-boot: {s}")
+    finally:
+        m.stop()
+
+
+def dynamic_user_and_plus_root_hook(_t):
+    """DynamicUser allocates 61184..=65519, chowns create_dirs with custom mode, and '+' hooks run as UID 0."""
+    rfs = Rootfs(
+        "m2-dyn-user",
+        CONF,
+        {
+            "10-dyn.gran": """[dynsvc]
+dynamic_user = true
+create_dirs = ["/run/dyn", { path = "/var/lib/dyn", mode = "0750" }]
+exec_pre = [["+/bin/pre-uid"]]
+exec = ["/bin/main-uid"]
+""",
+        },
+    )
+    write(rfs.path("bin/pre-uid"), "#!/bin/sh\n/bin/busybox id -u > /marks/pre_uid\n", 0o755)
+    write(
+        rfs.path("bin/main-uid"),
+        "#!/bin/sh\n/bin/busybox id -u > /marks/main_uid\nexec /bin/busybox sleep 30\n",
+        0o755,
+    )
+    m = Machine(rfs)
+    try:
+        wait_ctl(m)
+        m.wait_state("dynsvc", ("running",), timeout=3.0)
+        rfs.marks(["pre_uid", "main_uid"], timeout=3.0)
+        pre_uid = int(rfs.mark_text("pre_uid").strip())
+        main_uid = int(rfs.mark_text("main_uid").strip())
+        check(pre_uid == 0, f"'+' exec_pre should run as uid 0, got {pre_uid}")
+        check(61184 <= main_uid <= 65519, f"dynamic_user UID out of range: {main_uid}")
+        st_var = os.stat(rfs.path("var/lib/dyn"))
+        check(st_var.st_uid == main_uid, f"/var/lib/dyn uid={st_var.st_uid} want {main_uid}")
+        check((st_var.st_mode & 0o777) == 0o750, f"/var/lib/dyn mode={oct(st_var.st_mode & 0o777)} want 0o750")
+    finally:
+        m.stop()
+
+
+def syslogd_dev_log_capture(_t):
+    """Cold socket-activated syslogd captures /dev/log RFC3164 datagrams with zero PID 1 allocations."""
+    rfs = Rootfs(
+        "m2-syslogd",
+        CONF,
+        {
+            "10-syslog.gran": """[syslogd]
+exec = ["/bin/graninit", "syslogd", "--log-dir", "/var/log/syslogtest", "--max-bytes", "8192", "--keep", "2"]
+ready = "notify"
+sockets = [{ listen = "unixgram:/run/test-dev-log", mode = "0666", name = "syslog" }]
+""",
+        },
+    )
+    m = Machine(rfs)
+    try:
+        wait_ctl(m)
+        m.wait_state("syslogd", ("listening",), timeout=3.0)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.sendto(b"<30>app[9]: hello from m2 syslogd\n", rfs.path("run/test-dev-log"))
+        finally:
+            sock.close()
+        m.wait_state("syslogd", ("running",), timeout=3.0)
+        log_path = rfs.path("var/log/syslogtest/syslog.log")
+        deadline = time.monotonic() + 3.0
+        content = ""
+        while time.monotonic() < deadline:
+            if os.path.exists(log_path):
+                content = open(log_path).read()
+                if "hello from m2 syslogd" in content:
+                    break
+            time.sleep(0.02)
+        check("hello from m2 syslogd" in content, f"syslog message missing: {content!r}")
+        s = m.stats()
+        check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"syslogd allocated post-boot: {s}")
+    finally:
+        m.stop()
+
+
 SCENARIOS = [
     boot_and_supervise,
     failures_are_reported,
@@ -2644,11 +2885,16 @@ SCENARIOS = [
     hook_timeouts,
     notify_socket_ownership,
     socket_activation,
+    netlink_and_abstract_sockets,
     user_supervisor_session,
     admin_cli_and_live_logs,
     process_sandboxing,
     watchdog_restart,
     tzif_and_persistent_timer,
+    forking_pidfile_and_spoof_guard,
+    dbus_ready_and_bridge_flow,
+    dynamic_user_and_plus_root_hook,
+    syslogd_dev_log_capture,
 ]
 
 

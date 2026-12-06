@@ -72,6 +72,8 @@ installed() {
 run_probe() {
     # Let daemons that crash shortly after starting do so before we look.
     sleep "${GRANINIT_VM_PROBE_SETTLE:-3}"
+    # Keep kernel audit/printk lines from tearing @@ CHECK lines on ttyS0.
+    dmesg -n 1 2>/dev/null || echo 1 > /proc/sys/kernel/printk 2>/dev/null || true
     echo
     echo GRANINIT_VM_PROBE_BEGIN
     say "INFO kernel $(uname -r)"
@@ -256,7 +258,80 @@ EOF
     [ -n "$gettys" ] && [ "$gettys" = "$gettys2" ]
     check getty compat $? "seen=[$gettys] 2s later=[$gettys2]"
 
+    # Fedora / zram / SELinux checks when present in the image
+    if [ -f /usr/lib/systemd/zram-generator.conf ] || [ -f /etc/systemd/zram-generator.conf ]; then
+        zsw=$(awk '/^\/dev\/zram0/ { print $1 " size=" $3 " prio=" $5 }' /proc/swaps 2>/dev/null)
+        [ -n "$zsw" ]
+        check zram0 compat $? "${zsw:-zram0 not active in /proc/swaps}"
+    fi
+    if [ -f /etc/selinux/config ] && ! grep -qi '^SELINUX=disabled' /etc/selinux/config && ! grep -qw 'selinux=0' /proc/cmdline; then
+        enf=$(cat /sys/fs/selinux/enforce 2>/dev/null || echo missing)
+        ctx=$(cat /proc/1/attr/current 2>/dev/null | tr -d '\0')
+        [ "$enf" = 0 ] || [ "$enf" = 1 ]
+        check selinux_loaded compat $? "enforce=$enf pid1_ctx=$ctx"
+    fi
+    if installed /usr/sbin/NetworkManager /usr/bin/NetworkManager; then
+        nm=$(procs NetworkManager)
+        [ -n "$nm" ]
+        check network_manager compat $? "seen=[$nm]"
+    fi
+
+    # Milestone 2: dbus-bridge, D-Bus on-demand activation, syslogd /dev/log, runtime_allocs == 0
+    if grep -q '^\[dbus-bridge\]' /etc/graninit/services.d/*.gran 2>/dev/null; then
+        br_state=$($G status dbus-bridge --tsv 2>/dev/null | awk -F'\t' 'NR==1{print $2}')
+        [ "$br_state" = running ]
+        st_br=$?
+        if command -v busctl >/dev/null 2>&1; then
+            busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping >/dev/null 2>&1
+            st_ping=$?
+            [ "$st_br" = 0 ] && [ "$st_ping" = 0 ]
+            check dbus_bridge compat $? "state=${br_state:-?} ping=$st_ping"
+        else
+            [ "$st_br" = 0 ]
+            check dbus_bridge compat $? "state=${br_state:-?}"
+        fi
+
+        if command -v busctl >/dev/null 2>&1 && grep -q '^\[NetworkManager-dispatcher\]' /etc/graninit/services.d/50-NetworkManager-dispatcher.gran 2>/dev/null; then
+            $G stop NetworkManager-dispatcher >/dev/null 2>&1 || true
+            pre_st=""
+            for _ in 1 2 3 4 5 6 7 8; do
+                pre_st=$($G status NetworkManager-dispatcher --tsv 2>/dev/null | awk -F'\t' 'NR==1{print $2}')
+                [ "$pre_st" = stopped ] && break
+                sleep 0.2
+            done
+            act_out=$(busctl call org.freedesktop.nm_dispatcher /org/freedesktop/nm_dispatcher org.freedesktop.DBus.Peer Ping 2>&1)
+            act_rc=$?
+            post_st=""
+            for _ in 1 2 3 4 5 6 7 8; do
+                post_st=$($G status NetworkManager-dispatcher --tsv 2>/dev/null | awk -F'\t' 'NR==1{print $2}')
+                [ "$post_st" = running ] && break
+                sleep 0.25
+            done
+            [ "$pre_st" = stopped ] && [ "$post_st" = running ]
+            check dbus_activation compat $? "pre=${pre_st:-?} post=${post_st:-?} rc=$act_rc $act_out"
+        fi
+    fi
+
+    if grep -q '^\[syslogd\]' /etc/graninit/services.d/*.gran 2>/dev/null && command -v logger >/dev/null 2>&1; then
+        logger -p daemon.info -t vm-probe "graninit-m2-syslog-ok" 2>/dev/null || true
+        found_sys=1
+        for _ in 1 2 3 4 5 6; do
+            if grep -q "graninit-m2-syslog-ok" /var/log/graninit/syslog.log 2>/dev/null; then
+                found_sys=0
+                break
+            fi
+            sleep 0.2
+        done
+        check syslogd compat $found_sys "syslog.log capture"
+    fi
+
+    ra=$($G stats --tsv 2>/dev/null | sed -n 's/^runtime_allocs=//p' | head -n1)
+    rf=$($G stats --tsv 2>/dev/null | sed -n 's/^runtime_frees=//p' | head -n1)
+    [ "$ra" = 0 ] && [ "$rf" = 0 ]
+    check runtime_allocs core $? "runtime_allocs=${ra:-?} runtime_frees=${rf:-?}"
+
     echo GRANINIT_VM_PROBE_END
+    dmesg -n 7 2>/dev/null || echo 7 > /proc/sys/kernel/printk 2>/dev/null || true
     # 6. Clean poweroff: judged by the runner from QEMU's exit and the log.
     exec $G poweroff
 }

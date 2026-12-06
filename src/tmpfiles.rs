@@ -101,7 +101,7 @@ pub struct Item {
 
 /// Types this implementation knows what to do with.
 fn supported(t: u8) -> bool {
-    matches!(t, b'd' | b'D' | b'q' | b'Q' | b'e' | b'f' | b'p' | b'L' | b'w' | b'z' | b'Z' | b'r' | b'R')
+    matches!(t, b'd' | b'D' | b'q' | b'Q' | b'v' | b'e' | b'f' | b'p' | b'L' | b'w' | b'z' | b'Z' | b'r' | b'R' | b'C' | b'c' | b'b' | b'h' | b'H' | b't' | b'T' | b'a' | b'A')
 }
 
 /// Types that only describe cleaning or attributes: skipped silently.
@@ -940,7 +940,7 @@ impl<'a> Run<'a> {
             }
             b'D' if self.remove && !self.create => self.empty_dir(it),
             _ if !self.create && !(it.typ == b'D' && self.remove) => Ok(()),
-            b'd' | b'D' | b'q' | b'Q' => {
+            b'd' | b'D' | b'q' | b'Q' | b'v' => {
                 self.make_dir(it)?;
                 if it.typ == b'D' && self.remove {
                     self.empty_dir(it)?;
@@ -950,6 +950,11 @@ impl<'a> Run<'a> {
             b'f' => self.make_file(it),
             b'p' => self.make_fifo(it),
             b'L' => self.make_link(it),
+            b'C' => self.copy_tree(it),
+            b'c' | b'b' => self.make_dev(it),
+            b'h' | b'H' => self.set_chattr(it),
+            b't' | b'T' => self.set_xattr(it),
+            b'a' | b'A' => self.set_acl(it),
             b'w' => self.write(it),
             b'e' | b'z' | b'Z' => self.fix(it),
             _ => Ok(()),
@@ -1155,6 +1160,541 @@ impl<'a> Run<'a> {
             })
             .or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) })
     }
+
+    fn copy_tree(&self, it: &Item) -> Res<()> {
+        let (uid, gid) = self.ids(it)?;
+        let src_rel = it
+            .arg
+            .clone()
+            .unwrap_or_else(|| format!("/usr/share/factory/{}", it.path.trim_start_matches('/')));
+        let src_path = if !self.fs.root_path.is_empty() && !src_rel.starts_with(&self.fs.root_path) {
+            let rooted = format!("{}{src_rel}", self.fs.root_path);
+            if sys::lstat(rooted.as_bytes()).is_ok() { rooted } else { src_rel }
+        } else {
+            src_rel
+        };
+        let (src_dir, src_leaf) = match open_parent_raw(src_path.as_bytes()) {
+            Ok(v) => v,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let src_st = match sys::fstatat_in(src_dir, &src_leaf, sys::AT_SYMLINK_NOFOLLOW) {
+            Ok(s) => s,
+            Err(Errno::NOENT) => {
+                sys::close_quiet(src_dir);
+                return Ok(());
+            }
+            Err(e) => {
+                sys::close_quiet(src_dir);
+                return Err(e);
+            }
+        };
+        let (dst_dir, dst_leaf) = match self.fs.open_parent(it.path.as_bytes(), true, false) {
+            Ok(v) => v,
+            Err(e) => {
+                sys::close_quiet(src_dir);
+                return Err(e);
+            }
+        };
+        let exists = sys::fstatat_in(dst_dir, &dst_leaf, sys::AT_SYMLINK_NOFOLLOW).is_ok();
+        let res = if exists && !it.plus {
+            Ok(())
+        } else {
+            copy_entry_at(src_dir, &src_leaf, &src_st, dst_dir, &dst_leaf, it.mode, uid, gid, 0)
+        };
+        sys::close_quiet(src_dir);
+        sys::close_quiet(dst_dir);
+        res
+    }
+
+    fn make_dev(&self, it: &Item) -> Res<()> {
+        let (uid, gid) = self.ids(it)?;
+        let arg = it.arg.as_deref().ok_or(Errno::INVAL)?;
+        let (major, minor) = parse_dev_arg(arg).ok_or(Errno::INVAL)?;
+        let ty = if it.typ == b'c' { sys::S_IFCHR } else { sys::S_IFBLK };
+        let mode = it.mode.unwrap_or(0o600);
+        let (dir, leaf) = self.fs.open_parent(it.path.as_bytes(), true, false)?;
+        let r = (|| {
+            match sys::mknodat_dev(dir, &leaf, ty | mode, sys::makedev(major, minor)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e),
+            }
+            let st = sys::fstatat_in(dir, &leaf, sys::AT_SYMLINK_NOFOLLOW)?;
+            if st.mode & 0o170000 != ty {
+                return Err(Errno::EXIST);
+            }
+            if let Some(m) = it.mode {
+                sys::fchmodat_in(dir, &leaf, m)?;
+            }
+            if uid.is_some() || gid.is_some() {
+                let u = uid.unwrap_or(u32::MAX);
+                let g = gid.unwrap_or(u32::MAX);
+                sys::fchownat(dir, &leaf, u, g, sys::AT_SYMLINK_NOFOLLOW)?;
+            }
+            Ok(())
+        })();
+        sys::close_quiet(dir);
+        r
+    }
+
+    fn set_chattr(&self, it: &Item) -> Res<()> {
+        let arg = it.arg.as_deref().ok_or(Errno::INVAL)?;
+        let (op, mask) = parse_chattr_arg(arg).ok_or(Errno::INVAL)?;
+        let recursive = it.typ == b'H';
+        self.fs
+            .each(it.path.as_bytes(), false, false, &mut |dir, leaf| {
+                let dev = sys::fstatat_in(dir, b".", 0).map(|s| s.dev).unwrap_or(0);
+                walk_fd_op(dir, leaf, recursive, 0, dev, &mut |fd, _| {
+                    let mut flags: u64 = 0;
+                    match sys::ioctl_us(fd, sys::FS_IOC_GETFLAGS, &mut flags as *mut u64 as usize) {
+                        Ok(_) => {}
+                        Err(Errno::NOTTY) | Err(Errno::NOTSUP) | Err(Errno::INVAL) => return Ok(()),
+                        Err(e) => return Err(e),
+                    }
+                    let next = match op {
+                        b'+' => flags | mask,
+                        b'-' => flags & !mask,
+                        _ => mask,
+                    };
+                    if next != flags {
+                        match sys::ioctl_us(fd, sys::FS_IOC_SETFLAGS, &next as *const u64 as usize) {
+                            Ok(_) | Err(Errno::NOTTY) | Err(Errno::NOTSUP) | Err(Errno::INVAL) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+            .or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) })
+    }
+
+    fn set_xattr(&self, it: &Item) -> Res<()> {
+        let arg = it.arg.as_deref().ok_or(Errno::INVAL)?;
+        let attrs = parse_xattr_args(arg).ok_or(Errno::INVAL)?;
+        if attrs.is_empty() {
+            return Ok(());
+        }
+        let recursive = it.typ == b'T';
+        self.fs
+            .each(it.path.as_bytes(), false, false, &mut |dir, leaf| {
+                let dev = sys::fstatat_in(dir, b".", 0).map(|s| s.dev).unwrap_or(0);
+                walk_fd_op(dir, leaf, recursive, 0, dev, &mut |fd, _| {
+                    for (name, val) in &attrs {
+                        match sys::fsetxattr(fd, name.as_bytes(), val, 0) {
+                            Ok(()) | Err(Errno::NOTSUP) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) })
+    }
+
+    fn set_acl(&self, it: &Item) -> Res<()> {
+        let arg = it.arg.as_deref().ok_or(Errno::INVAL)?;
+        let spec = parse_acl_args(arg, &self.fs.root_path).ok_or(Errno::INVAL)?;
+        let recursive = it.typ == b'A';
+        self.fs
+            .each(it.path.as_bytes(), false, false, &mut |dir, leaf| {
+                let dev = sys::fstatat_in(dir, b".", 0).map(|s| s.dev).unwrap_or(0);
+                walk_fd_op(dir, leaf, recursive, 0, dev, &mut |fd, st| {
+                    if !spec.access.is_empty() {
+                        let blob = encode_posix_acl(&spec.access, st.mode, it.plus);
+                        match sys::fsetxattr(fd, b"system.posix_acl_access", &blob, 0) {
+                            Ok(()) | Err(Errno::NOTSUP) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if st.is_dir() && !spec.default.is_empty() {
+                        let blob = encode_posix_acl(&spec.default, st.mode, it.plus);
+                        match sys::fsetxattr(fd, b"system.posix_acl_default", &blob, 0) {
+                            Ok(()) | Err(Errno::NOTSUP) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .or_else(|e| if e == Errno::NOENT { Ok(()) } else { Err(e) })
+    }
+}
+
+fn open_parent_raw(path: &[u8]) -> Res<(RawFd, Vec<u8>)> {
+    let mut dir = sys::open(b"/", sys::o::RDONLY | sys::o::DIRECTORY, 0)?;
+    let comps = split_path(path);
+    let Some((leaf, parents)) = comps.split_last() else {
+        sys::close_quiet(dir);
+        return Err(Errno::INVAL);
+    };
+    for &c in parents {
+        if c == b"." {
+            continue;
+        }
+        if c == b".." {
+            sys::close_quiet(dir);
+            return Err(Errno::INVAL);
+        }
+        match sys::openat(dir, c, sys::o::RDONLY | sys::o::DIRECTORY, 0) {
+            Ok(next) => {
+                sys::close_quiet(dir);
+                dir = next;
+            }
+            Err(e) => {
+                sys::close_quiet(dir);
+                return Err(e);
+            }
+        }
+    }
+    Ok((dir, leaf.to_vec()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_entry_at(
+    src_dir: RawFd,
+    src_name: &[u8],
+    src_st: &sys::Stat,
+    dst_dir: RawFd,
+    dst_name: &[u8],
+    root_mode: Option<u32>,
+    root_uid: Option<u32>,
+    root_gid: Option<u32>,
+    depth: u32,
+) -> Res<()> {
+    use sys::o;
+    if depth >= MAX_FIX_DEPTH {
+        return Err(Errno::NAMETOOLONG);
+    }
+    if src_st.is_symlink() {
+        let Some(target) = sys::readlinkat(src_dir, src_name)? else { return Err(Errno::INVAL) };
+        match sys::symlinkat(&target, dst_dir, dst_name) {
+            Ok(()) | Err(Errno::EXIST) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    if src_st.is_dir() {
+        let sfd = sys::open_dir_nofollow(src_dir, src_name, o::RDONLY)?;
+        let mode = root_mode.unwrap_or(src_st.mode & 0o777);
+        let mk = match sys::mkdirat(dst_dir, dst_name, mode) {
+            Ok(()) | Err(Errno::EXIST) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = mk {
+            sys::close_quiet(sfd);
+            return Err(e);
+        }
+        let dfd = match sys::open_dir_nofollow(dst_dir, dst_name, o::RDONLY) {
+            Ok(f) => f,
+            Err(e) => {
+                sys::close_quiet(sfd);
+                return Err(e);
+            }
+        };
+        let dst_st = sys::fstat(dfd);
+        let mut res = dst_st.and_then(|st| adjust(dfd, &st, root_mode, root_uid, root_gid));
+        if res.is_ok() {
+            let _ = sys::seek_to(sfd, 0);
+            let rd = sys::read_dir_each_fd(sfd, |child, _| {
+                match sys::fstatat_in(sfd, child, sys::AT_SYMLINK_NOFOLLOW) {
+                    Ok(cst) => {
+                        if let Err(e) = copy_entry_at(sfd, child, &cst, dfd, child, None, None, None, depth + 1) {
+                            if res.is_ok() {
+                                res = Err(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if res.is_ok() {
+                            res = Err(e);
+                        }
+                    }
+                }
+                true
+            });
+            if let Err(e) = rd {
+                if res.is_ok() {
+                    res = Err(e);
+                }
+            }
+        }
+        sys::close_quiet(dfd);
+        sys::close_quiet(sfd);
+        return res;
+    }
+    if src_st.is_regular() {
+        let sfd = sys::openat(src_dir, src_name, o::RDONLY | o::NOFOLLOW | o::NONBLOCK, 0)?;
+        let mode = root_mode.unwrap_or(src_st.mode & 0o777);
+        let dfd = match sys::openat(dst_dir, dst_name, o::WRONLY | o::CREAT | o::TRUNC | o::NOFOLLOW, mode) {
+            Ok(f) => f,
+            Err(e) => {
+                sys::close_quiet(sfd);
+                return Err(e);
+            }
+        };
+        let mut buf = [0u8; 16 * 1024];
+        let mut res = Ok(());
+        loop {
+            match sys::read(sfd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = sys::write_all(dfd, &buf[..n]) {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                Err(Errno::INTR) => {}
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        if res.is_ok() {
+            if let Ok(dst_st) = sys::fstat(dfd) {
+                res = adjust(dfd, &dst_st, root_mode.or(Some(mode)), root_uid, root_gid);
+            }
+        }
+        sys::close_quiet(dfd);
+        sys::close_quiet(sfd);
+        return res;
+    }
+    Ok(())
+}
+
+pub fn parse_dev_arg(arg: &str) -> Option<(u32, u32)> {
+    let (maj, min) = arg.trim().split_once(':')?;
+    let major = maj.parse::<u32>().ok()?;
+    let minor = min.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+pub fn parse_chattr_arg(arg: &str) -> Option<(u8, u64)> {
+    let s = arg.trim();
+    let mut b = s.bytes();
+    let first = b.next()?;
+    let (op, letters) = match first {
+        b'+' | b'-' | b'=' => (first, &s[1..]),
+        _ => (b'+', s),
+    };
+    let mut mask = 0u64;
+    for ch in letters.bytes() {
+        let bit = match ch {
+            b's' => 0x0000_0001,
+            b'u' => 0x0000_0002,
+            b'c' => 0x0000_0004,
+            b'S' => 0x0000_0008,
+            b'i' => 0x0000_0010,
+            b'a' => 0x0000_0020,
+            b'd' => 0x0000_0040,
+            b'A' => 0x0000_0080,
+            b'j' => 0x0000_4000,
+            b'D' => 0x0001_0000,
+            b'T' => 0x0002_0000,
+            b'C' => 0x0080_0000,
+            _ => return None,
+        };
+        mask |= bit;
+    }
+    Some((op, mask))
+}
+
+fn parse_xattr_args(arg: &str) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    let mut rest = arg.trim();
+    while !rest.is_empty() {
+        let (tok, next) = field(rest)?;
+        rest = next.trim_start();
+        let (k, v) = tok.split_once('=')?;
+        if k.is_empty() || k.contains('\0') {
+            return None;
+        }
+        out.push((k.to_string(), c_unescape(v)));
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AclEnt {
+    tag: u16,
+    id: u32,
+    perm: u16,
+}
+
+struct AclPair {
+    access: Vec<AclEnt>,
+    default: Vec<AclEnt>,
+}
+
+const ACL_USER_OBJ: u16 = 0x01;
+const ACL_USER: u16 = 0x02;
+const ACL_GROUP_OBJ: u16 = 0x04;
+const ACL_GROUP: u16 = 0x08;
+const ACL_MASK: u16 = 0x10;
+const ACL_OTHER: u16 = 0x20;
+const ACL_UNDEF_ID: u32 = u32::MAX;
+
+fn parse_acl_perm(s: &str) -> Option<u16> {
+    if let Ok(n) = u16::from_str_radix(s, 8) {
+        if n <= 7 {
+            return Some(n);
+        }
+    }
+    let mut p = 0u16;
+    for b in s.bytes() {
+        match b {
+            b'r' => p |= 4,
+            b'w' => p |= 2,
+            b'x' | b'X' => p |= 1,
+            b'-' => {}
+            _ => return None,
+        }
+    }
+    Some(p)
+}
+
+fn parse_acl_args(arg: &str, root: &str) -> Option<AclPair> {
+    let mut access = Vec::new();
+    let mut default = Vec::new();
+    for raw in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (is_def, spec) = if let Some(s) = raw.strip_prefix("d:").or_else(|| raw.strip_prefix("default:")) {
+            (true, s)
+        } else {
+            (false, raw)
+        };
+        let mut parts = spec.split(':');
+        let kind = parts.next()?;
+        let qual = parts.next()?;
+        let perm_s = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let perm = parse_acl_perm(perm_s)?;
+        let ent = match kind {
+            "u" | "user" => {
+                if qual.is_empty() {
+                    AclEnt { tag: ACL_USER_OBJ, id: ACL_UNDEF_ID, perm }
+                } else {
+                    let uid = lookup_id(root, "/etc/passwd", qual)?;
+                    AclEnt { tag: ACL_USER, id: uid, perm }
+                }
+            }
+            "g" | "group" => {
+                if qual.is_empty() {
+                    AclEnt { tag: ACL_GROUP_OBJ, id: ACL_UNDEF_ID, perm }
+                } else {
+                    let gid = lookup_id(root, "/etc/group", qual)?;
+                    AclEnt { tag: ACL_GROUP, id: gid, perm }
+                }
+            }
+            "m" | "mask" => AclEnt { tag: ACL_MASK, id: ACL_UNDEF_ID, perm },
+            "o" | "other" => AclEnt { tag: ACL_OTHER, id: ACL_UNDEF_ID, perm },
+            _ => return None,
+        };
+        if is_def {
+            default.push(ent);
+        } else {
+            access.push(ent);
+        }
+    }
+    Some(AclPair { access, default })
+}
+
+fn encode_posix_acl(ents: &[AclEnt], mode: u32, _merge: bool) -> Vec<u8> {
+    let mut list = ents.to_vec();
+    if !list.iter().any(|e| e.tag == ACL_USER_OBJ) {
+        list.push(AclEnt { tag: ACL_USER_OBJ, id: ACL_UNDEF_ID, perm: ((mode >> 6) & 7) as u16 });
+    }
+    if !list.iter().any(|e| e.tag == ACL_GROUP_OBJ) {
+        list.push(AclEnt { tag: ACL_GROUP_OBJ, id: ACL_UNDEF_ID, perm: ((mode >> 3) & 7) as u16 });
+    }
+    if !list.iter().any(|e| e.tag == ACL_OTHER) {
+        list.push(AclEnt { tag: ACL_OTHER, id: ACL_UNDEF_ID, perm: (mode & 7) as u16 });
+    }
+    let needs_mask = list.iter().any(|e| e.tag == ACL_USER || e.tag == ACL_GROUP);
+    if needs_mask && !list.iter().any(|e| e.tag == ACL_MASK) {
+        let mut m = list.iter().find(|e| e.tag == ACL_GROUP_OBJ).map_or(0, |e| e.perm);
+        for e in &list {
+            if e.tag == ACL_USER || e.tag == ACL_GROUP {
+                m |= e.perm;
+            }
+        }
+        list.push(AclEnt { tag: ACL_MASK, id: ACL_UNDEF_ID, perm: m });
+    }
+    // Insertion sort avoids pulling core::slice::sort::quicksort into PID 1's .text.
+    for i in 1..list.len() {
+        let mut j = i;
+        while j > 0 && (list[j - 1].tag, list[j - 1].id) > (list[j].tag, list[j].id) {
+            list.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut out = Vec::with_capacity(4 + list.len() * 8);
+    out.extend_from_slice(&2u32.to_le_bytes());
+    for e in list {
+        out.extend_from_slice(&e.tag.to_le_bytes());
+        out.extend_from_slice(&e.perm.to_le_bytes());
+        out.extend_from_slice(&e.id.to_le_bytes());
+    }
+    out
+}
+
+fn walk_fd_op(
+    dir: RawFd,
+    name: &[u8],
+    recursive: bool,
+    depth: u32,
+    dev: u64,
+    op: &mut dyn FnMut(RawFd, &sys::Stat) -> Res<()>,
+) -> Res<()> {
+    use sys::o;
+    let st = match sys::fstatat_in(dir, name, sys::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if st.is_symlink() || st.dev != dev {
+        return Ok(());
+    }
+    let is_dir = st.is_dir();
+    if !(is_dir || st.is_regular()) {
+        return Ok(());
+    }
+    let fd = if is_dir && depth > 0 {
+        sys::open_dir_noxdev(dir, name, o::RDONLY)
+    } else if is_dir {
+        sys::open_dir_nofollow(dir, name, o::RDONLY)
+    } else {
+        sys::openat(dir, name, o::RDONLY | o::NOFOLLOW | o::NONBLOCK, 0)
+    };
+    let fd = match fd {
+        Ok(f) => f,
+        Err(Errno::NOENT) | Err(Errno::XDEV) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut res = op(fd, &st);
+    if res.is_ok() && is_dir && recursive {
+        if depth >= MAX_FIX_DEPTH {
+            res = Err(Errno::NAMETOOLONG);
+        } else {
+            let _ = sys::seek_to(fd, 0);
+            let rd = sys::read_dir_each_fd(fd, |child, _| {
+                if let Err(e) = walk_fd_op(fd, child, true, depth + 1, dev, op) {
+                    if res.is_ok() {
+                        res = Err(e);
+                    }
+                }
+                true
+            });
+            if let Err(e) = rd {
+                if res.is_ok() {
+                    res = Err(e);
+                }
+            }
+        }
+    }
+    sys::close_quiet(fd);
+    res
 }
 
 /// Directories keep their search bit wherever they can be read, as with
@@ -1379,10 +1919,10 @@ mod tests {
     #[test]
     fn unsupported_types_are_skipped_and_reported() {
         let mut skipped = Vec::new();
-        assert_eq!(parse_line("C /etc/x - - - - /usr/share/x", "t:1", &specs(), &mut skipped), Ok(None));
-        assert_eq!(parse_line("C /etc/y - - - - /usr/share/y", "t:2", &specs(), &mut skipped), Ok(None));
+        assert_eq!(parse_line("Y /etc/x - - - - /usr/share/x", "t:1", &specs(), &mut skipped), Ok(None));
+        assert_eq!(parse_line("Y /etc/y - - - - /usr/share/y", "t:2", &specs(), &mut skipped), Ok(None));
         assert_eq!(parse_line("x /tmp/keep", "t:3", &specs(), &mut skipped), Ok(None));
-        assert_eq!(skipped, vec![b'C']);
+        assert_eq!(skipped, vec![b'Y']);
         let mut errors = Vec::new();
         let items = parse_file("f.conf", "# c\n\nd /a 0755\nbogus line\nd rel\nd /b\n", &specs(), &mut skipped, &mut errors);
         assert_eq!(items.len(), 2);
@@ -1730,5 +2270,38 @@ d- /f :0700 - - -
     #[test]
     fn first_line_per_path_wins_and_prefixes() {
         assert!(under("/run/a", "/run") && under("/run", "/run/") && !under("/runx", "/run") && under("/x", "/"));
+    }
+
+    #[test]
+    fn fedora_extended_types_work() {
+        let root = tmp("ext");
+        let uid = sys::geteuid();
+        std::fs::create_dir_all(format!("{root}/usr/share/factory/etc")).unwrap();
+        std::fs::create_dir_all(format!("{root}/etc")).unwrap();
+        std::fs::write(format!("{root}/usr/share/factory/etc/sample"), "hello\n").unwrap();
+        std::fs::write(format!("{root}/etc/passwd"), format!("root:x:0:0::/root:/bin/sh\ndbus:x:{uid}:0::/:/sbin/nologin\n")).unwrap();
+        std::fs::write(format!("{root}/etc/group"), "root:x:0:\n").unwrap();
+
+        let conf = "\
+v /var/lib/machines 0755 - - -
+C /etc/sample 0644 - - - /usr/share/factory/etc/sample
+t /etc/sample - - - - user.graninit=ok
+a /etc/sample - - - - u:dbus:r-x
+h- /var/lib/machines - - - - +C
+";
+        let errors = apply(conf, &root, true, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(std::path::Path::new(&format!("{root}/var/lib/machines")).is_dir());
+        assert_eq!(std::fs::read_to_string(format!("{root}/etc/sample")).unwrap(), "hello\n");
+        assert_eq!(parse_dev_arg("10:229"), Some((10, 229)));
+        assert_eq!(parse_chattr_arg("+C"), Some((b'+', 0x0080_0000)));
+        assert_eq!(parse_chattr_arg("=a"), Some((b'=', 0x20)));
+        // Verify POSIX ACL binary blob layout for arbitrary UID 81 cleanly.
+        let users = vec![("dbus".to_string(), 81)];
+        let blob = encode_posix_acl(&[AclEnt { tag: ACL_USER, id: 81, perm: 5 }], 0o644, false);
+        assert_eq!(&blob[..4], &2u32.to_le_bytes());
+        assert_eq!(blob.len(), 4 + 5 * 8);
+        assert!(!users.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

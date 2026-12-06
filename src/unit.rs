@@ -66,6 +66,8 @@ pub enum Timer {
     Kill,
     /// `ready = "notify"` service never reported: treat it as up anyway.
     Ready,
+    /// `ready = "forking"` launcher exited cleanly; polling for `PIDFile`.
+    ForkPoll,
     /// Periodic interval trigger (`CLOCK_BOOTTIME` deadline).
     Scheduled,
     /// Wall-clock cron trigger (`CLOCK_REALTIME` UTC deadline).
@@ -251,6 +253,12 @@ pub struct Unit {
     pub state: State,
     pub want: bool,
     pub pid: i32,
+    /// Validated `MAINPID=<n>` hint sent over `NOTIFY_SOCKET` before a `forking`
+    /// launcher exits (0 if none).
+    pub main_pid_hint: i32,
+    /// Deadline (`CLOCK_BOOTTIME` ns) when polling for a `forking` daemon's
+    /// `PIDFile` after its launcher exited cleanly.
+    pub fork_deadline: u64,
     pub started_at: u64,
     /// CLOCK_BOOTTIME when the unit reached `Active` (for `graninit analyze`).
     pub ready_at: u64,
@@ -302,6 +310,8 @@ impl Unit {
             state: State::Dead,
             want: false,
             pid: 0,
+            main_pid_hint: 0,
+            fork_deadline: 0,
             started_at: 0,
             ready_at: 0,
             restarts: 0,

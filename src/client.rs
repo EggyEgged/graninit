@@ -53,6 +53,11 @@ usage: graninit COMMAND
   mount-local [--timeout S]  mount the local file systems of /etc/fstab but /
                         and enable swap (what the 'fstab' unit runs)
   tmpfiles OPTIONS      apply tmpfiles.d(5) configuration; see 'tmpfiles --help'
+  sysusers [--root DIR] create missing sysusers.d(5) system accounts
+  zram [--root DIR]     configure zram swap devices (zram-generator.conf)
+  crypttab [--root DIR] unlock non-root encrypted volumes in /etc/crypttab
+  random-seed load|save load or save kernel random-pool seed
+  binfmt [--root DIR]   register binfmt.d(5) binary handlers
   version | help
 
 Options:
@@ -246,6 +251,17 @@ pub fn run_in(argv: &[String], target: &Target) -> i32 {
             Some("wait-online") => return crate::online::run(&args[1..]),
             Some("mount-local") => return crate::mountlocal::run(&args[1..]),
             Some("tmpfiles") => return crate::tmpfiles::run(&args[1..]),
+            Some("sysusers") => return crate::sysusers::run(&args[1..]),
+            Some("zram") => return crate::storage::run_zram(&args[1..]),
+            Some("crypttab") => return crate::storage::run_crypttab(&args[1..]),
+            Some("random-seed") => return crate::storage::run_random_seed(&args[1..]),
+            Some("binfmt") => return crate::storage::run_binfmt(&args[1..]),
+            Some("journal-sink") => return crate::storage::run_journal_sink(&args[1..]),
+            Some("dbus-bridge") => {
+                let ctl_opt = if target.user { Some(target.path.as_slice()) } else { None };
+                return crate::dbus_bridge::run(&args[1..], target.user, ctl_opt);
+            }
+            Some("syslogd") => return crate::syslogd::run(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),
             _ => {}
         }

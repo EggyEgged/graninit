@@ -40,6 +40,8 @@ pub mod nr {
     pub const CONNECT: usize = 42;
     pub const SENDTO: usize = 44;
     pub const RECVFROM: usize = 45;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
     pub const BIND: usize = 49;
     pub const LISTEN: usize = 50;
     pub const SETSOCKOPT: usize = 54;
@@ -103,6 +105,12 @@ pub mod nr {
     pub const STATFS: usize = 137;
     pub const FTRUNCATE: usize = 77;
     pub const MKNODAT: usize = 259;
+    pub const FLOCK: usize = 73;
+    pub const SETXATTR: usize = 188;
+    pub const LSETXATTR: usize = 189;
+    pub const FSETXATTR: usize = 190;
+    pub const GETXATTR: usize = 191;
+    pub const LGETXATTR: usize = 192;
 }
 
 // The `syscall` instruction, one wrapper per arity. A result in
@@ -238,11 +246,13 @@ impl Errno {
     pub const BUSY: Errno = Errno(16);
     pub const EXIST: Errno = Errno(17);
     pub const XDEV: Errno = Errno(18);
+    pub const NODEV: Errno = Errno(19);
     pub const ISDIR: Errno = Errno(21);
     pub const INVAL: Errno = Errno(22);
     pub const NFILE: Errno = Errno(23);
     pub const NOTTY: Errno = Errno(25);
     pub const NOSPC: Errno = Errno(28);
+    pub const ROFS: Errno = Errno(30);
     pub const PIPE: Errno = Errno(32);
     pub const RANGE: Errno = Errno(34);
     pub const NAMETOOLONG: Errno = Errno(36);
@@ -277,10 +287,12 @@ impl Errno {
             Errno::NFILE => "ENFILE",
             Errno::NOTTY => "ENOTTY",
             Errno::NOSPC => "ENOSPC",
+            Errno::ROFS => "EROFS",
             Errno::PIPE => "EPIPE",
             Errno::RANGE => "ERANGE",
             Errno::NAMETOOLONG => "ENAMETOOLONG",
             Errno::XDEV => "EXDEV",
+            Errno::NODEV => "ENODEV",
             Errno::NOSYS => "ENOSYS",
             Errno::NOTEMPTY => "ENOTEMPTY",
             Errno::NOTDIR => "ENOTDIR",
@@ -331,6 +343,8 @@ pub const AT_FDCWD: RawFd = i32::MIN as RawFd;
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 pub const AT_REMOVEDIR: i32 = 0x200;
 pub const S_IFIFO: u32 = 0o010000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFBLK: u32 = 0o060000;
 
 pub const SIGCHLD: i32 = 17;
 pub const SIGINT: i32 = 2;
@@ -421,14 +435,16 @@ pub const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 pub const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
 pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+pub const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
 
 pub const TIOCSCTTY: usize = 0x540e;
 pub const SIOCGIFFLAGS: usize = 0x8913;
 pub const SIOCSIFFLAGS: usize = 0x8914;
 pub const IFF_UP: u16 = 0x1;
 
-// rtnetlink (linux/netlink.h, linux/rtnetlink.h, linux/if_link.h)
+// rtnetlink & uevent netlink (linux/netlink.h, linux/rtnetlink.h, linux/if_link.h)
 pub const NETLINK_ROUTE: i32 = 0;
+pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const RTM_SETLINK: u16 = 19;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLM_F_REQUEST: u16 = 1;
@@ -437,6 +453,16 @@ pub const IFLA_IFNAME: u16 = 3;
 pub const SIZEOF_NLMSGHDR: usize = 16;
 pub const SIZEOF_IFINFOMSG: usize = 16;
 pub const SIZEOF_NLMSGERR: usize = 20;
+pub const SIZEOF_SOCKADDR_NL: usize = 12;
+
+pub const FS_IOC_GETFLAGS: usize = 0x8008_6601;
+pub const FS_IOC_SETFLAGS: usize = 0x4008_6602;
+pub const RNDADDENTROPY: usize = 0x4008_5203;
+pub const LOCK_EX: i32 = 2;
+pub const LOCK_UN: i32 = 8;
+pub const SWAP_FLAG_PREFER: i32 = 0x8000;
+pub const SWAP_FLAG_PRIO_MASK: i32 = 0x7fff;
+pub const SWAP_FLAG_PRIO_SHIFT: i32 = 0;
 
 /// `statfs.f_flags` bit: mounted read-only.
 pub const ST_RDONLY: u64 = 1;
@@ -448,6 +474,8 @@ pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
 pub const WNOHANG: usize = 1;
 pub const __WALL: usize = 0x4000_0000;
 pub const MSG_NOSIGNAL: usize = 0x4000;
+pub const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
+pub const SCM_RIGHTS: i32 = 1;
 pub const PROT_READ: usize = 1;
 pub const PROT_WRITE: usize = 2;
 pub const MAP_PRIVATE: usize = 2;
@@ -470,6 +498,8 @@ pub const SIZEOF_SOCKADDR_IN6: usize = 28;
 pub const SIZEOF_UCRED: usize = 12;
 pub const SIZEOF_EPOLL_EVENT: usize = 12;
 pub const SIZEOF_IFREQ: usize = 40;
+pub const SIZEOF_MSGHDR: usize = 56;
+pub const SIZEOF_CMSGHDR: usize = 16;
 pub const SIZEOF_STAT: usize = 144;
 pub const SIZEOF_STATFS: usize = 120;
 pub const IFNAMSIZ: usize = 16;
@@ -500,12 +530,35 @@ pub struct SockAddrUn {
 }
 
 const _: () = assert!(core::mem::size_of::<SockAddrUn>() == SIZEOF_SOCKADDR_UN);
+const _: () = assert!(core::mem::size_of::<SockAddrNl>() == SIZEOF_SOCKADDR_NL);
 const _: () = assert!(core::mem::size_of::<Ucred>() == SIZEOF_UCRED);
 const _: () = assert!(core::mem::size_of::<SockAddrIn>() == SIZEOF_SOCKADDR_IN);
 const _: () = assert!(core::mem::size_of::<SockAddrIn6>() == SIZEOF_SOCKADDR_IN6);
 const _: () = assert!(core::mem::size_of::<EpollEvent>() == SIZEOF_EPOLL_EVENT);
 const _: () = assert!(core::mem::size_of::<IfReq>() == SIZEOF_IFREQ);
 const _: () = assert!(core::mem::size_of::<Timespec>() == 16);
+const _: () = assert!(core::mem::size_of::<MsgHdr>() == SIZEOF_MSGHDR);
+const _: () = assert!(core::mem::size_of::<CMsgHdr>() == SIZEOF_CMSGHDR);
+
+#[repr(C)]
+pub struct MsgHdr {
+    pub msg_name: usize,
+    pub msg_namelen: u32,
+    pub pad0: u32,
+    pub msg_iov: usize,
+    pub msg_iovlen: usize,
+    pub msg_control: usize,
+    pub msg_controllen: usize,
+    pub msg_flags: i32,
+    pub pad1: u32,
+}
+
+#[repr(C)]
+pub struct CMsgHdr {
+    pub cmsg_len: usize,
+    pub cmsg_level: i32,
+    pub cmsg_type: i32,
+}
 
 impl SockAddrUn {
     /// Fails if the path does not fit or contains a NUL byte.
@@ -517,9 +570,28 @@ impl SockAddrUn {
         sa.path[..path.len()].copy_from_slice(path);
         Ok(sa)
     }
+    /// Abstract Unix socket address (`\0` + name).
+    pub fn abstract_addr(name: &[u8]) -> Res<(Self, u32)> {
+        if name.is_empty() || name.len() >= UNIX_PATH_MAX || name.contains(&0) {
+            return Err(Errno::INVAL);
+        }
+        let mut sa = SockAddrUn { family: AF_UNIX as u16, path: [0; UNIX_PATH_MAX] };
+        sa.path[0] = 0;
+        sa.path[1..1 + name.len()].copy_from_slice(name);
+        Ok((sa, (2 + 1 + name.len()) as u32))
+    }
     pub fn len(&self) -> u32 {
         (2 + UNIX_PATH_MAX) as u32
     }
+}
+
+/// `struct sockaddr_nl` for AF_NETLINK sockets.
+#[repr(C)]
+pub struct SockAddrNl {
+    pub family: u16,
+    pub pad: u16,
+    pub pid: u32,
+    pub groups: u32,
 }
 
 /// `struct sockaddr_in`; `port` is in network byte order.
@@ -1010,6 +1082,62 @@ pub fn chown(path: &[u8], uid: u32, gid: u32) -> Res<()> {
     with_path(path, |p| unsafe { ck(sc5(nr::FCHOWNAT, AT_FDCWD as usize, p as usize, uid as usize, gid as usize, 0)) }).map(|_| ())
 }
 
+/// `fchownat(2)` relative to `dirfd`.
+pub fn fchownat(dirfd: RawFd, name: &[u8], uid: u32, gid: u32, flags: i32) -> Res<()> {
+    with_path(name, |p| unsafe { ck(sc5(nr::FCHOWNAT, dirfd as usize, p as usize, uid as usize, gid as usize, flags as usize)) }).map(|_| ())
+}
+
+/// `fchmodat(2)` relative to `dirfd`.
+pub fn fchmodat_in(dirfd: RawFd, name: &[u8], mode: u32) -> Res<()> {
+    with_path(name, |p| unsafe { ck(sc4(nr::FCHMODAT, dirfd as usize, p as usize, mode as usize, 0)) }).map(|_| ())
+}
+
+/// Encodes `(major, minor)` into a Linux `dev_t` (`gnu_dev_makedev`).
+#[inline]
+pub const fn makedev(major: u32, minor: u32) -> u64 {
+    ((minor as u64) & 0xff)
+        | (((major as u64) & 0xfff) << 8)
+        | (((minor as u64) & !0xff) << 12)
+        | (((major as u64) & !0xfff) << 32)
+}
+
+/// `mknodat(2)` for character or block device nodes (`mode_type` includes `S_IFCHR`/`S_IFBLK`).
+pub fn mknodat_dev(dirfd: RawFd, name: &[u8], mode_type: u32, dev: u64) -> Res<()> {
+    with_path(name, |p| unsafe { ck(sc4(nr::MKNODAT, dirfd as usize, p as usize, mode_type as usize, dev as usize)) }).map(|_| ())
+}
+
+/// `flock(2)` on an open file descriptor.
+pub fn flock(fd: RawFd, op: i32) -> Res<()> {
+    unsafe { ck(sc2(nr::FLOCK, fd as usize, op as usize)) }.map(|_| ())
+}
+
+/// `fsetxattr(2)` on an open file descriptor.
+pub fn fsetxattr(fd: RawFd, name: &[u8], value: &[u8], flags: i32) -> Res<()> {
+    with_path(name, |n| unsafe {
+        ck(sc5(nr::FSETXATTR, fd as usize, n as usize, value.as_ptr() as usize, value.len(), flags as usize))
+    })
+    .map(|_| ())
+}
+
+/// `lsetxattr(2)` on a path without following symlinks.
+pub fn lsetxattr(path: &[u8], name: &[u8], value: &[u8], flags: i32) -> Res<()> {
+    with_path(path, |p| {
+        with_path(name, |n| unsafe {
+            ck(sc5(nr::LSETXATTR, p as usize, n as usize, value.as_ptr() as usize, value.len(), flags as usize))
+        })
+    })
+    .map(|_| ())
+}
+
+/// `lgetxattr(2)` on a path without following symlinks.
+pub fn lgetxattr(path: &[u8], name: &[u8], buf: &mut [u8]) -> Res<usize> {
+    with_path(path, |p| {
+        with_path(name, |n| unsafe {
+            ck(sc4(nr::LGETXATTR, p as usize, n as usize, buf.as_mut_ptr() as usize, buf.len()))
+        })
+    })
+}
+
 /// `openat(2)` relative to `dirfd`; `O_CLOEXEC` is always added.
 pub fn openat(dirfd: RawFd, name: &[u8], flags: i32, mode: u32) -> Res<RawFd> {
     with_path(name, |p| unsafe {
@@ -1189,6 +1317,11 @@ pub fn set_nonblocking(fd: RawFd, on: bool) -> Res<()> {
 pub fn mmap_anon(len: usize) -> Res<usize> {
     // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
     unsafe { ck(sc6(nr::MMAP, 0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, usize::MAX, 0)) }
+}
+
+/// Read-only private file mapping for loading large read-only blobs (such as SELinux policy).
+pub fn mmap_file_ro(fd: RawFd, len: usize) -> Res<usize> {
+    unsafe { ck(sc6(nr::MMAP, 0, len, PROT_READ, MAP_PRIVATE, fd as usize, 0)) }
 }
 
 pub const MADV_DONTNEED: usize = 4;
@@ -1653,6 +1786,10 @@ pub fn socket_raw(family: i32, ty: i32) -> Res<RawFd> {
     unsafe { ck(sc3(nr::SOCKET, family as usize, (ty | o::CLOEXEC) as usize, 0)) }.map(|fd| fd as RawFd)
 }
 
+pub fn socket_proto(family: i32, ty: i32, proto: i32) -> Res<RawFd> {
+    unsafe { ck(sc3(nr::SOCKET, family as usize, (ty | o::CLOEXEC) as usize, proto as usize)) }.map(|fd| fd as RawFd)
+}
+
 pub fn socketpair(ty: i32) -> Res<[RawFd; 2]> {
     let mut fds = [0i32; 2];
     unsafe { ck(sc4(nr::SOCKETPAIR, AF_UNIX as usize, (ty | o::CLOEXEC) as usize, 0, fds.as_mut_ptr() as usize))? };
@@ -1661,6 +1798,19 @@ pub fn socketpair(ty: i32) -> Res<[RawFd; 2]> {
 
 pub fn bind(fd: RawFd, sa: &SockAddrUn) -> Res<()> {
     unsafe { ck(sc3(nr::BIND, fd as usize, sa as *const SockAddrUn as usize, sa.len() as usize)) }.map(|_| ())
+}
+
+pub fn bind_len(fd: RawFd, sa: &SockAddrUn, len: u32) -> Res<()> {
+    unsafe { ck(sc3(nr::BIND, fd as usize, sa as *const SockAddrUn as usize, len as usize)) }.map(|_| ())
+}
+
+pub fn bind_nl(fd: RawFd, pid: u32, groups: u32) -> Res<()> {
+    let sa = SockAddrNl { family: AF_NETLINK as u16, pad: 0, pid, groups };
+    unsafe { ck(sc3(nr::BIND, fd as usize, &sa as *const SockAddrNl as usize, SIZEOF_SOCKADDR_NL)) }.map(|_| ())
+}
+
+pub fn connect_len(fd: RawFd, sa: &SockAddrUn, len: u32) -> Res<()> {
+    unsafe { ck(sc3(nr::CONNECT, fd as usize, sa as *const SockAddrUn as usize, len as usize)) }.map(|_| ())
 }
 
 pub fn bind_in(fd: RawFd, addr: [u8; 4], port: u16) -> Res<()> {
@@ -1691,6 +1841,90 @@ pub fn send(fd: RawFd, buf: &[u8]) -> Res<usize> {
 
 pub fn recv(fd: RawFd, buf: &mut [u8]) -> Res<usize> {
     unsafe { ck(sc6(nr::RECVFROM, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0)) }
+}
+
+/// Sends `buf` together with up to 16 `SCM_RIGHTS` file descriptors over a Unix socket.
+pub fn sendmsg_fds(fd: RawFd, buf: &[u8], fds: &[RawFd]) -> Res<usize> {
+    const MAX_FDS: usize = 16;
+    if fds.len() > MAX_FDS {
+        return Err(Errno::INVAL);
+    }
+    let mut iov = IoVec { base: buf.as_ptr() as usize, len: buf.len() };
+    let mut cbuf = [0usize; 2 + MAX_FDS / 2];
+    let (ctrl_ptr, ctrl_len) = if fds.is_empty() {
+        (0usize, 0usize)
+    } else {
+        let payload = fds.len() * 4;
+        let len = SIZEOF_CMSGHDR + payload;
+        let aligned = (len + 7) & !7;
+        let hdr = CMsgHdr { cmsg_len: len, cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS };
+        unsafe {
+            core::ptr::write(cbuf.as_mut_ptr() as *mut CMsgHdr, hdr);
+            core::ptr::copy_nonoverlapping(
+                fds.as_ptr() as *const u8,
+                (cbuf.as_mut_ptr() as *mut u8).add(SIZEOF_CMSGHDR),
+                payload,
+            );
+        }
+        (cbuf.as_ptr() as usize, aligned)
+    };
+    let msg = MsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        pad0: 0,
+        msg_iov: &mut iov as *mut IoVec as usize,
+        msg_iovlen: 1,
+        msg_control: ctrl_ptr,
+        msg_controllen: ctrl_len,
+        msg_flags: 0,
+        pad1: 0,
+    };
+    unsafe { ck(sc3(nr::SENDMSG, fd as usize, &msg as *const MsgHdr as usize, MSG_NOSIGNAL)) }
+}
+
+/// Receives data into `buf` and any attached `SCM_RIGHTS` file descriptors (closed on exec) into `fds_out`.
+/// Returns `(bytes_read, n_fds_written)`.
+pub fn recvmsg_fds(fd: RawFd, buf: &mut [u8], fds_out: &mut [RawFd]) -> Res<(usize, usize)> {
+    const MAX_FDS: usize = 32;
+    let mut iov = IoVec { base: buf.as_mut_ptr() as usize, len: buf.len() };
+    let mut cbuf = [0usize; 2 + MAX_FDS / 2];
+    let mut msg = MsgHdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        pad0: 0,
+        msg_iov: &mut iov as *mut IoVec as usize,
+        msg_iovlen: 1,
+        msg_control: cbuf.as_mut_ptr() as usize,
+        msg_controllen: core::mem::size_of_val(&cbuf),
+        msg_flags: 0,
+        pad1: 0,
+    };
+    let n = unsafe { ck(sc3(nr::RECVMSG, fd as usize, &mut msg as *mut MsgHdr as usize, MSG_CMSG_CLOEXEC)) }?;
+    let mut got_fds = 0usize;
+    let cptr = cbuf.as_ptr() as *const u8;
+    let clen = msg.msg_controllen.min(core::mem::size_of_val(&cbuf));
+    let mut off = 0usize;
+    while off + SIZEOF_CMSGHDR <= clen {
+        let ch = unsafe { core::ptr::read(cptr.add(off) as *const CMsgHdr) };
+        if ch.cmsg_len < SIZEOF_CMSGHDR || off + ch.cmsg_len > clen {
+            break;
+        }
+        if ch.cmsg_level == SOL_SOCKET && ch.cmsg_type == SCM_RIGHTS {
+            let mut p = SIZEOF_CMSGHDR;
+            while p + 4 <= ch.cmsg_len {
+                let rfd = unsafe { core::ptr::read_unaligned(cptr.add(off + p) as *const RawFd) };
+                if got_fds < fds_out.len() {
+                    fds_out[got_fds] = rfd;
+                    got_fds += 1;
+                } else {
+                    close_quiet(rfd);
+                }
+                p += 4;
+            }
+        }
+        off += (ch.cmsg_len + 7) & !7;
+    }
+    Ok((n, got_fds))
 }
 
 pub fn setsockopt_int(fd: RawFd, level: i32, opt: i32, value: i32) -> Res<()> {
