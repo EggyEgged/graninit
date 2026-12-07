@@ -125,49 +125,8 @@ Whatever starts your session, once `$XDG_RUNTIME_DIR` exists:
 * **turnstile** (`pam_turnstile.so`) makes the directory and runs a per-user service manager at login; its `none` backend can run a script that does `graninit --user &`. Check turnstile's documentation for your version: graninit only needs the supervisor to be started once per session with `XDG_RUNTIME_DIR` set.
 * A second `graninit --user` for the same user is refused ("already running"), so starting it from several places is harmless.
 
-Not yet tested on real hardware — ready for trial boot on Fedora 45 (KDE Plasma Wayland / `plasmalogin`) and Arch Linux. What is tested in QEMU and namespaces is the user supervisor (`graninit --user`, permissions, `import-env`, `%t` sockets, ending a session without touching other processes), `graninit logind` (`org.freedesktop.login1`), `graninit dbus-bridge` (`org.freedesktop.systemd1`), `graninit syslogd`, `systemctl` shim, and unit import.
-
-### Fedora & Arch Drop-In Desktop Quickstart
-
-1. **Install side-by-side (non-destructive)** — builds units for both PID 1 and `--user` sessions, adds a secondary BLS boot entry, installs upgrade hooks, and places the `systemctl` compatibility shim in `/usr/local/bin/systemctl` without touching `/sbin/init` or `/usr/bin/systemctl`:
-
-```sh
-cargo build --release
-sudo sh scripts/install.sh --desktop --add-boot-entry --systemctl-shim
-```
-
-What this installs:
-- `/usr/local/sbin/graninit` (and `graninitctl`) + `/usr/local/bin/systemctl -> ../sbin/graninit`
-- `/etc/graninit/services.d/` (`graninit import`) and `/etc/graninit/user/services.d/` (`graninit import --user --system-defaults` for `dbus-session`, `dbus-bridge`, PipeWire, WirePlumber, portals, and desktop user units), including `graninit logind`, `graninit dbus-bridge`, and `graninit syslogd`
-- A secondary Boot Loader Specification entry (`*-graninit.conf`) with `rhgb` stripped unless a `plymouth-quit` unit is present
-- `/etc/kernel/install.d/95-graninit.install` (using `/etc/graninit/boot-entry.conf`) to maintain the `*-graninit.conf` entry across kernel updates, plus `/etc/pacman.d/hooks/90-graninit.hook` on Arch or `/etc/dnf/libdnf5-plugins/actions.d/90-graninit.actions` on Fedora (when `libdnf5-plugin-actions` is installed)
-
-2. **First boot on Fedora (SELinux permissive mode)**:
-   When `/etc/selinux/config` is present, `install.sh` labels `/usr/local/sbin/graninit` as `init_exec_t` (via `chcon` and `semanage fcontext` when available) and appends `enforcing=0` (never `selinux=0`) to the secondary BLS entry so the targeted policy loads and files stay labeled while running in permissive mode.
-   After booting the `(graninit)` menu entry, inspect any AVC denials before tightening policy:
-
-```sh
-dmesg | grep -i avc
-ausearch -m avc -ts boot
-```
-
-   Once clean, graduate to enforcing mode by regenerating the entry with `--selinux-enforcing` (or removing `enforcing=0` from `/boot/loader/entries/*-graninit.conf` after removing the old `-graninit.conf` entry):
-
-```sh
-sudo rm -f /boot/loader/entries/*-graninit.conf
-sudo sh scripts/install.sh --add-boot-entry --selinux-enforcing
-```
-
-3. **`systemctl` shim behavior**:
-   `/usr/local/bin/systemctl` talks to `graninit` (or `graninit --user` when `--user` is passed) whenever its control socket exists (`/run/graninit/control` or `$XDG_RUNTIME_DIR/graninit/control`). When booted under systemd (no `graninit` control socket), it transparently `execve`s `/usr/bin/systemctl` (falling back to `/bin/systemctl`) after verifying `(st_dev, st_ino)` differs from `/proc/self/exe` so self-exec loops cannot happen.
-
-4. **Instant rollback**:
-   Pick the stock distribution entry in the boot menu at any time, or remove `graninit`, the shim, hooks, and secondary boot entries cleanly (preserving `/etc/graninit` unless `--purge-config` is added):
-
-```sh
-sudo sh scripts/install.sh --uninstall
-```
+Not tested here: a full desktop login on real hardware. What is tested is the supervisor itself (permissions, `import-env`, ending a session without touching other processes) and the units' import.
 
 ### `.socket` units
 
-`graninit import` turns an enabled systemd `.socket` unit into `sockets = [...]` on its service (`ListenStream`, `ListenDatagram`, `ListenSequentialPacket`, `ListenFIFO`, `ListenNetlink`, `SocketMode`, `SocketUser`, `SocketGroup`, `FileDescriptorName`, and abstract `unix:@...` sockets), so socket-activated services such as CUPS and `systemd-udevd` keep starting on demand. `Accept=yes` and listening on a hostname are skipped with a note.
+`graninit import` turns an enabled systemd `.socket` unit into `sockets = [...]` on its service (`ListenStream`, `ListenDatagram`, `ListenSequentialPacket`, `ListenFIFO`, `SocketMode`, `FileDescriptorName`), so socket-activated services such as CUPS keep starting on demand. `Accept=yes`, abstract sockets, listening on a host name and netlink sockets are not supported: the unit is skipped with a note.

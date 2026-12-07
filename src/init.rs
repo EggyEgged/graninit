@@ -55,9 +55,6 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
     let _ = boot::ensure_stdio();
     boot::name_pid1();
     let mut warnings = boot::mount_pseudo(cfg.mounts, cfg.cgroup2);
-    if let Err(e) = crate::selinux::init_early(&opts, &mut warnings.warnings) {
-        emergency_shell(&format!("{e}"));
-    }
     // After mount_pseudo: without an initramfs /proc is not mounted before.
     if let Err(e) = boot::protect_pid1() {
         let detail = format!("cannot set PID 1's oom_score_adj to {}: {e}", boot::PID1_OOM_SCORE_ADJ);

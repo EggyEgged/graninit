@@ -539,12 +539,7 @@ pub fn parse_mount_opts(opts: &str) -> (usize, String, bool) {
     let mut skip = false;
     for opt in opts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match opt {
-            "defaults" | "auto" | "nofail" | "user" | "nouser" | "users" => {}
-            "rw" => flags &= !sys::MS_RDONLY,
-            "suid" => flags &= !sys::MS_NOSUID,
-            "dev" => flags &= !sys::MS_NODEV,
-            "exec" => flags &= !sys::MS_NOEXEC,
-            "async" => flags &= !sys::MS_SYNCHRONOUS,
+            "defaults" | "auto" | "nofail" | "user" | "nouser" | "users" | "async" | "suid" | "dev" | "exec" | "rw" => {}
             "noauto" | "_netdev" => skip = true,
             "ro" => flags |= sys::MS_RDONLY,
             "nosuid" => flags |= sys::MS_NOSUID,
@@ -570,52 +565,6 @@ pub fn parse_mount_opts(opts: &str) -> (usize, String, bool) {
     (flags, data, skip)
 }
 
-/// Strips options that `MS_REMOUNT` rejects (Btrfs subvolume/device
-/// selectors and systemd/userspace hints) while keeping remountable options
-/// such as `compress=zstd:1`.
-pub fn remount_data(fstype: &str, data: &str) -> String {
-    let is_btrfs = fstype.eq_ignore_ascii_case("btrfs");
-    let mut out = String::new();
-    for opt in data.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if matches!(opt, "defaults" | "nofail" | "_netdev")
-            || opt.starts_with("x-systemd.")
-            || opt.starts_with("x-")
-            || opt.starts_with("comment=")
-            || opt.starts_with("X-mount.")
-        {
-            continue;
-        }
-        if is_btrfs && (opt.starts_with("subvol=") || opt.starts_with("subvolid=") || opt.starts_with("device=")) {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push(',');
-        }
-        out.push_str(opt);
-    }
-    out
-}
-
-/// Parses `x-systemd.device-timeout=<dur>` from fstab mount options, in seconds.
-pub fn parse_device_timeout(opts: &str) -> Option<u64> {
-    for opt in opts.split(',').map(str::trim) {
-        let Some(raw) = opt.strip_prefix("x-systemd.device-timeout=") else {
-            continue;
-        };
-        let secs = if let Some(v) = raw.strip_suffix("ms") {
-            let ms = v.parse::<u64>().ok()?;
-            if ms == 0 { 0 } else { ms.div_ceil(1000) }
-        } else if let Some(v) = raw.strip_suffix("min").or_else(|| raw.strip_suffix('m')) {
-            v.parse::<u64>().ok()?.saturating_mul(60)
-        } else {
-            let v = raw.strip_suffix('s').unwrap_or(raw);
-            v.parse::<u64>().ok()?
-        };
-        return Some(secs.min(600));
-    }
-    None
-}
-
 /// One filesystem `builtin = "fstab"` mounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountJob {
@@ -630,8 +579,6 @@ pub struct MountJob {
     /// Mounts of the same level do not nest inside each other and are
     /// mounted in parallel; level N+1 waits for level N.
     pub level: u32,
-    /// Optional `x-systemd.device-timeout=` in seconds.
-    pub device_timeout_s: Option<u64>,
 }
 
 impl MountJob {
@@ -665,7 +612,6 @@ pub fn plan_fstab(text: &str) -> FstabPlan {
         let Some(entry) = parse_fstab_line(line) else { continue };
         let (flags, data, skip) = parse_mount_opts(&entry.opts);
         let nofail = entry.opts.split(',').any(|o| o.trim() == "nofail");
-        let device_timeout_s = parse_device_timeout(&entry.opts);
         if skip || NET_FS.contains(&entry.fstype.as_str()) || entry.fstype.starts_with("fuse") {
             continue;
         }
@@ -678,7 +624,7 @@ pub fn plan_fstab(text: &str) -> FstabPlan {
             "" => "/".to_string(),
             t => t.to_string(),
         };
-        let job = MountJob { spec, target, fstype: entry.fstype, flags, data, nofail, passno: entry.passno, level: 0, device_timeout_s };
+        let job = MountJob { spec, target, fstype: entry.fstype, flags, data, nofail, passno: entry.passno, level: 0 };
         if job.target == "/" {
             plan.root = Some(job);
         } else if job.target.starts_with('/') {
@@ -926,13 +872,6 @@ pub enum Scope {
 /// anything is checked or mounted (waiting for udev, reading superblocks).
 pub type Resolver<'a> = &'a dyn Fn(&mut [MountJob], &mut [(String, bool)]);
 
-fn should_skip_pre_udev_fsck(scope: Scope, spec: &str, root_ro: bool) -> bool {
-    scope == Scope::RootOnly
-        && root_ro
-        && spec.starts_with('/')
-        && matches!(sys::stat(spec.as_bytes()), Err(Errno::NOENT))
-}
-
 pub fn mount_fstab_scoped(path: &[u8], io: FsckIo, scope: Scope, resolve: Option<Resolver>) -> Res<(usize, Vec<String>)> {
     let text = match sys::read_file(path, 1 << 20) {
         Ok(t) => t,
@@ -972,9 +911,7 @@ pub fn mount_fstab_scoped(path: &[u8], io: FsckIo, scope: Scope, resolve: Option
     } else if let Some(root) = &plan.root {
         let read_only = sys::fs_flags(b"/").map_or(false, |f| f & sys::ST_RDONLY != 0);
         if root.wants_fsck() && read_only {
-            if should_skip_pre_udev_fsck(scope, root.spec.as_str(), read_only) {
-                errors.push(format!("fstab: {} missing before udev; skipping pre-udev fsck", root.spec));
-            } else if let Some(fsck) = find_fsck(&mut errors) {
+            if let Some(fsck) = find_fsck(&mut errors) {
                 match run_fsck(&fsck, &[root.spec.as_str()], io).pop() {
                     Some(FsckOutcome::Failed(code)) => {
                         root_ok = false;
@@ -988,15 +925,13 @@ pub fn mount_fstab_scoped(path: &[u8], io: FsckIo, scope: Scope, resolve: Option
             }
         }
         if root_ok {
-            let rdata = remount_data(&root.fstype, &root.data);
-            let opt_data = if rdata.is_empty() { None } else { Some(rdata.as_bytes()) };
+            let opt_data = if root.data.is_empty() { None } else { Some(root.data.as_bytes()) };
             match sys::mount(Some(root.spec.as_bytes()), b"/", Some(root.fstype.as_bytes()), root.flags | sys::MS_REMOUNT, opt_data) {
                 Ok(()) => mounted += 1,
                 Err(e) => {
-                    // Fallback: simple remount without filesystem-specific data so `/` never stays ro.
+                    // Fallback: simple remount without filesystem-specific data.
                     if sys::mount(None, b"/", None, root.flags | sys::MS_REMOUNT, None).is_ok() {
                         mounted += 1;
-                        errors.push(format!("fstab: warning: remount / with options failed ({e}); fell back to NULL data"));
                     } else if !root.nofail {
                         errors.push(format!("fstab: remount /: {e}"));
                     }
@@ -1398,12 +1333,6 @@ mod tests {
         assert_eq!(parse_fstab_line("/dev/x"), None);
         let (flags, data, _) = parse_mount_opts("defaults,x-systemd.automount,comment=x,X-mount.mkdir,compress=zstd");
         assert_eq!((flags, data.as_str()), (0, "compress=zstd"));
-        assert_eq!(remount_data("btrfs", "subvol=root,subvolid=256,device=/dev/vda2,compress=zstd:1,defaults,x-systemd.device-timeout=10"), "compress=zstd:1");
-        assert_eq!(remount_data("btrfs", "subvol=root"), "");
-        assert_eq!(parse_device_timeout("defaults,x-systemd.device-timeout=15s,nofail"), Some(15));
-        assert_eq!(parse_device_timeout("x-systemd.device-timeout=2min"), Some(120));
-        assert_eq!(parse_device_timeout("x-systemd.device-timeout=500ms"), Some(1));
-        assert_eq!(parse_device_timeout("defaults"), None);
     }
 
     #[test]
@@ -1595,22 +1524,5 @@ mod tests {
                 ("QUOTED".to_string(), "single".to_string()),
             ]
         );
-    }
-
-    #[test]
-    fn mount_opts_clear_negated_flags_and_pre_udev_fsck_skips_missing() {
-        let (f, _, _) = parse_mount_opts("ro,rw");
-        assert_eq!(f & sys::MS_RDONLY, 0);
-        let (f2, _, _) = parse_mount_opts("rw,ro");
-        assert_ne!(f2 & sys::MS_RDONLY, 0);
-        let (f3, _, _) = parse_mount_opts("nosuid,nodev,noexec,sync,suid,dev,exec,async");
-        assert_eq!(
-            f3 & (sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC | sys::MS_SYNCHRONOUS),
-            0
-        );
-
-        assert!(should_skip_pre_udev_fsck(Scope::RootOnly, "/dev/disk/by-uuid/nonexistent-graninit-test", true));
-        assert!(!should_skip_pre_udev_fsck(Scope::All, "/dev/disk/by-uuid/nonexistent-graninit-test", true));
-        assert!(!should_skip_pre_udev_fsck(Scope::RootOnly, "/", true));
     }
 }

@@ -27,7 +27,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Callers in .text that may call cold code: they never run in PID 1.
 USER_CALLEE = re.compile(r"8graninit4user")
-ALLOWED = re.compile(r"8graninit6client|8graninit6import|8graninit5tools|8graninit6online|8graninit8tmpfiles|8graninit10mountlocal|8graninit7storage|8graninit8sysusers|8graninit6blkid|8graninit4user|8graninit5admin|8graninit9dbus_wire|8graninit11dbus_bridge|8graninit7syslogd|8graninit9systemctl|8graninit6logind")
+ALLOWED = re.compile(r"8graninit6client|8graninit6import|8graninit5tools|8graninit6online|8graninit8tmpfiles|8graninit10mountlocal|8graninit6blkid|8graninit4user|8graninit5admin")
 
 
 def main() -> int:

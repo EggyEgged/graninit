@@ -1,5 +1,0 @@
-#!/bin/sh
-set -eu
-echo graninit-fedora > /etc/hostname
-/usr/local/sbin/graninit import --from systemd
-/usr/local/libexec/graninit-vm-probe install

@@ -48,9 +48,7 @@ pub unsafe fn env_from_stack(stack: *const usize) -> Vec<(String, String)> {
         }
         let bytes = unsafe { core::slice::from_raw_parts(s, len) };
         if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
-            if &bytes[..eq] != b"GRANINIT_SELINUX_REEXEC" {
-                out.push((String::from_utf8_lossy(&bytes[..eq]).into_owned(), String::from_utf8_lossy(&bytes[eq + 1..]).into_owned()));
-            }
+            out.push((String::from_utf8_lossy(&bytes[..eq]).into_owned(), String::from_utf8_lossy(&bytes[eq + 1..]).into_owned()));
         }
         p = unsafe { p.add(1) };
     }
@@ -90,8 +88,8 @@ impl Dirs {
         let config = under_home("XDG_CONFIG_HOME", ".config")?;
         let state = under_home("XDG_STATE_HOME", ".local/state")?;
         for (what, d) in [("XDG_RUNTIME_DIR", &runtime), ("XDG_CONFIG_HOME", &config), ("XDG_STATE_HOME", &state)] {
-            if !d.starts_with('/') || d.contains('\0') || d.len() > 200 || d.split('/').any(|c| c == "..") {
-                return Err(format!("{what} must be a safe absolute path without '..'"));
+            if !d.starts_with('/') || d.contains('\0') || d.len() > 200 {
+                return Err(format!("{what} must be an absolute path"));
             }
         }
         Ok(Dirs { runtime: runtime.trim_end_matches('/').to_string(), config: config.trim_end_matches('/').to_string(), state: state.trim_end_matches('/').to_string() })
@@ -134,17 +132,6 @@ pub fn supervise(t0: u64, env: Vec<(String, String)>) -> i32 {
     }
     if !inherited.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR") {
         inherited.push(("XDG_RUNTIME_DIR".to_string(), dirs.runtime.clone()));
-    }
-    let mut has_dbus = false;
-    for (k, v) in &inherited {
-        if k == "DBUS_SESSION_BUS_ADDRESS" && !v.is_empty() {
-            has_dbus = true;
-            break;
-        }
-    }
-    if !has_dbus {
-        inherited.retain(|(k, _)| k != "DBUS_SESSION_BUS_ADDRESS");
-        inherited.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), format!("unix:path={}/bus", dirs.runtime)));
     }
     let rt = RunPaths {
         user: true,
@@ -269,58 +256,6 @@ impl Manager {
         (errors.is_empty(), if errors.is_empty() { EXIT_OK } else { EXIT_ERROR })
     }
 
-    /// `unset-env KEY...`: removes imported or inherited session variables.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn ctl_unset_env(&mut self, args: &[&str], out: &mut Out) -> (bool, u32) {
-        if args.is_empty() {
-            return refuse(out, EXIT_ERROR, "usage: unset-env KEY...", "", "");
-        }
-        if self.shutdown.is_some() {
-            return refuse(out, EXIT_ERROR, "unset-env: a shutdown is in progress", "", "");
-        }
-        let mut i = 0usize;
-        while i < self.imported_env.len() {
-            if args.contains(&self.imported_env[i].0.as_str()) {
-                self.imported_env.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-        let mut j = 0usize;
-        while j < self.rt.inherited_env.len() {
-            if args.contains(&self.rt.inherited_env[j].0.as_str()) {
-                self.rt.inherited_env.remove(j);
-            } else {
-                j += 1;
-            }
-        }
-        let mut k = 0usize;
-        while k < self.cfg.env.len() {
-            if args.contains(&self.cfg.env[k].0.as_str()) {
-                self.cfg.env.remove(k);
-            } else {
-                k += 1;
-            }
-        }
-        let (_, _, _, errors) = self.reload_config();
-        kv(out, "removed", args.len() as u64);
-        (errors.is_empty(), if errors.is_empty() { EXIT_OK } else { EXIT_ERROR })
-    }
-
-    /// `show-env`: prints the user session's effective environment.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn ctl_show_env(&self, out: &mut Out) -> (bool, u32) {
-        for (k, v) in &self.cfg.env {
-            out.push_str(k);
-            out.byte(b'=');
-            out.push_str(v);
-            out.byte(b'\n');
-        }
-        (true, EXIT_OK)
-    }
-
 
     /// What differs for a user session when `graninit.conf` leaves it unsaid:
     /// where units and logs are, quiet, and the variables the session has
@@ -417,9 +352,6 @@ mod tests {
         assert_eq!(d.runtime, format!("/run/user/{}", sys::geteuid()));
         assert!(Dirs::from_env(&env(&[])).unwrap_err().contains("HOME"));
         assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_RUNTIME_DIR", "relative")])).unwrap_err().contains("absolute"));
-        assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_RUNTIME_DIR", "/run/user/1000/../../tmp")])).is_err());
-        assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/home/u/../other")])).is_err());
-        assert!(Dirs::from_env(&env(&[("HOME", "/h/../../etc")])).is_err());
         assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "")])).is_ok(), "an empty variable counts as unset");
     }
 
@@ -430,29 +362,8 @@ mod tests {
         let e1 = b"HOME=/h\0";
         let e2 = b"EMPTY=\0";
         let e3 = b"NOEQUALS\0";
-        let e4 = b"GRANINIT_SELINUX_REEXEC=1\0";
-        let stack: [usize; 8] = [1, a.as_ptr() as usize, 0, e1.as_ptr() as usize, e2.as_ptr() as usize, e3.as_ptr() as usize, e4.as_ptr() as usize, 0];
+        let stack: [usize; 7] = [1, a.as_ptr() as usize, 0, e1.as_ptr() as usize, e2.as_ptr() as usize, e3.as_ptr() as usize, 0];
         let env = unsafe { env_from_stack(stack.as_ptr()) };
         assert_eq!(env, vec![("HOME".to_string(), "/h".to_string()), ("EMPTY".to_string(), String::new())]);
-    }
-
-    #[test]
-    fn user_defaults_propagates_dbus_session_bus_address() {
-        let mut rt = RunPaths::system();
-        rt.user = true;
-        rt.dir = "/run/user/1000/graninit".to_string();
-        rt.conf_home = "/home/u/.config/graninit".to_string();
-        rt.state_dir = "/home/u/.local/state/graninit".to_string();
-        rt.inherited_env = vec![
-            ("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string()),
-            ("DBUS_SESSION_BUS_ADDRESS".to_string(), "unix:path=/run/user/1000/bus".to_string()),
-        ];
-        let mut mgr = Manager::new_with(GlobalCfg::default(), 0, rt).unwrap();
-        mgr.user_defaults();
-        assert!(mgr
-            .cfg
-            .env
-            .iter()
-            .any(|(k, v)| k == "DBUS_SESSION_BUS_ADDRESS" && v == "unix:path=/run/user/1000/bus"));
     }
 }

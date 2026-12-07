@@ -101,10 +101,6 @@ fn resolve_spec(spec: &mut String, deadline: u64, scan: &RefCell<Option<Vec<Foun
     }
 }
 
-fn effective_timeout_s(default_s: u64, per_job: Option<u64>) -> u64 {
-    per_job.unwrap_or(default_s).min(600)
-}
-
 #[cold]
 #[inline(never)]
 pub fn run(args: &[&str]) -> i32 {
@@ -135,17 +131,14 @@ pub fn run(args: &[&str]) -> i32 {
         i += 1;
     }
 
-    let t0 = time::now_ns();
+    let deadline = time::now_ns().saturating_add(timeout_s * 1_000_000_000);
     let scan: RefCell<Option<Vec<Found>>> = RefCell::new(None);
     let resolve = |mounts: &mut [MountJob], swaps: &mut [(String, bool)]| {
         for m in mounts.iter_mut() {
-            let eff = effective_timeout_s(timeout_s, m.device_timeout_s);
-            let deadline = t0.saturating_add(eff.saturating_mul(1_000_000_000));
             resolve_spec(&mut m.spec, deadline, &scan);
         }
-        let swap_deadline = t0.saturating_add(timeout_s.saturating_mul(1_000_000_000));
         for (spec, _) in swaps.iter_mut() {
-            resolve_spec(spec, swap_deadline, &scan);
+            resolve_spec(spec, deadline, &scan);
         }
     };
     let devnull = sys::open(b"/dev/null", sys::o::RDONLY | sys::o::CLOEXEC, 0).unwrap_or(0);
@@ -184,8 +177,5 @@ mod tests {
             assert_eq!(unescape(&builtins::udev_escape(s)), s, "{s}");
         }
         assert_eq!(unescape("bad\\xZZ"), "bad\\xZZ");
-        assert_eq!(effective_timeout_s(5, None), 5);
-        assert_eq!(effective_timeout_s(5, Some(30)), 30);
-        assert_eq!(effective_timeout_s(5, Some(9999)), 600);
     }
 }

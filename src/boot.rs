@@ -141,10 +141,6 @@ pub struct Cmdline {
     pub quiet: bool,
     /// `graninit.debug[=1]`: log every spawn, exit, timer and shutdown step.
     pub debug: bool,
-    /// `selinux=0|1`: kernel SELinux override.
-    pub selinux: Option<bool>,
-    /// `enforcing=0|1`: override `SELINUX=enforcing` vs permissive at load.
-    pub enforcing: Option<bool>,
     unit: [u8; CMDLINE_NAME],
     unit_len: u8,
     masks: [[u8; CMDLINE_NAME]; CMDLINE_MASKS],
@@ -158,8 +154,6 @@ impl Default for Cmdline {
             rescue: false,
             quiet: false,
             debug: false,
-            selinux: None,
-            enforcing: None,
             unit: [0; CMDLINE_NAME],
             unit_len: 0,
             masks: [[0; CMDLINE_NAME]; CMDLINE_MASKS],
@@ -212,12 +206,6 @@ impl Cmdline {
         self.rescue |= other.rescue;
         self.quiet |= other.quiet;
         self.debug |= other.debug;
-        if self.selinux.is_none() {
-            self.selinux = other.selinux;
-        }
-        if self.enforcing.is_none() {
-            self.enforcing = other.enforcing;
-        }
         if self.unit_len == 0 && other.unit_len != 0 {
             self.unit = other.unit;
             self.unit_len = other.unit_len;
@@ -251,20 +239,6 @@ pub fn parse_cmdline(s: &str) -> Cmdline {
                 for name in val.unwrap_or("").split(',') {
                     c.push_mask(name);
                 }
-            }
-            "selinux" => {
-                c.selinux = match val {
-                    Some("0" | "false" | "no" | "off") => Some(false),
-                    Some("1" | "true" | "yes" | "on") => Some(true),
-                    _ => c.selinux,
-                };
-            }
-            "enforcing" => {
-                c.enforcing = match val {
-                    Some("0" | "false" | "no" | "off") => Some(false),
-                    Some("1" | "true" | "yes" | "on") => Some(true),
-                    _ => c.enforcing,
-                };
             }
             _ => {}
         }
@@ -400,20 +374,6 @@ mod tests {
         assert_eq!(parse_cmdline(&many).mask_count(), CMDLINE_MASKS);
         assert_eq!(parse_cmdline(&format!("graninit.mask={}", "x".repeat(100))).mask_count(), 0);
         assert!(parse_cmdline("graninit.mask=").mask_count() == 0);
-    }
-
-    #[test]
-    fn selinux_cmdline_flags() {
-        let c = parse_cmdline("ro selinux=1 enforcing=0 root=UUID=x");
-        assert_eq!(c.selinux, Some(true));
-        assert_eq!(c.enforcing, Some(false));
-        let e = parse_cmdline("enforcing=1");
-        assert_eq!(e.selinux, None);
-        assert_eq!(e.enforcing, Some(true));
-        let mut merged = e;
-        merged.merge(&c);
-        assert_eq!(merged.selinux, Some(true));
-        assert_eq!(merged.enforcing, Some(true));
     }
 
 }

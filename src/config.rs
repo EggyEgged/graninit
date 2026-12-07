@@ -497,10 +497,6 @@ pub enum Ready {
     Spawn,
     /// Active once the process reports readiness on its notification socket.
     Notify,
-    /// Active once `dbus-bridge` sees the process acquire `bus_name` on D-Bus.
-    Dbus,
-    /// Launcher process exits cleanly while main daemon continues inside the unit cgroup.
-    Forking,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -669,16 +665,13 @@ pub enum SockKind {
     Tcp,
     Udp,
     Fifo,
-    Netlink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SockAddr {
     Path(String),
-    Abstract(String),
     V4([u8; 4], u16),
     V6([u8; 16], u16),
-    Netlink { proto: i32, groups: u32 },
 }
 
 /// One descriptor PID 1 binds for a unit and hands over as `LISTEN_FDS`.
@@ -691,8 +684,6 @@ pub struct SocketSpec {
     /// `LISTEN_FDNAMES` entry.
     pub name: String,
     pub ipv6_only: bool,
-    pub user: Option<String>,
-    pub group: Option<String>,
 }
 
 /// Most descriptors a unit can be given: the spawn code holds 16 pairs, three
@@ -747,29 +738,13 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     (n == 4).then_some(out)
 }
 
-/// `unix:/path`, `unix:@abstract`, `unixgram:/path`, `unixseq:/path`, `fifo:/path`,
-/// `tcp:1.2.3.4:80`, `tcp6:[::1]:80`, `udp:...`, `udp6:...`, `netlink:kobject-uevent:1`.
+/// `unix:/path`, `unixgram:/path`, `unixseq:/path`, `fifo:/path`,
+/// `tcp:1.2.3.4:80`, `tcp6:[::1]:80`, `udp:...`, `udp6:...`.
 pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
     let (scheme, rest) = s.split_once(':').ok_or_else(|| format!("'{s}' is not kind:address"))?;
-    let path_or_abstract = |kind| {
-        if let Some(abs_name) = rest.strip_prefix('@') {
-            if kind == SockKind::Fifo {
-                return Err(format!("'{s}': FIFOs cannot use an abstract namespace"));
-            }
-            if abs_name.is_empty() || abs_name.contains('\0') {
-                return Err(format!("'{s}': empty or invalid abstract socket name"));
-            }
-            if abs_name.len() >= 107 {
-                return Err(format!("'{s}': the abstract socket name is too long"));
-            }
-            return Ok((kind, SockAddr::Abstract(abs_name.to_string())));
-        }
-        if (!rest.starts_with('/') && !rest.starts_with("%t/") && !rest.starts_with("%h/"))
-            || rest.len() < 2
-            || rest.contains('\0')
-            || rest.split('/').any(|c| c == "..")
-        {
-            Err(format!("'{s}': the path must be absolute without '..'"))
+    let path = |kind| {
+        if !rest.starts_with('/') || rest.len() < 2 || rest.contains('\0') {
+            Err(format!("'{s}': the path must be absolute"))
         } else if rest.len() >= 108 && kind != SockKind::Fifo {
             Err(format!("'{s}': the path is too long for a socket"))
         } else {
@@ -778,24 +753,10 @@ pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
     };
     let port = |p: &str| p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| format!("'{s}': bad port '{p}'"));
     match scheme {
-        "unix" => path_or_abstract(SockKind::UnixStream),
-        "unixgram" => path_or_abstract(SockKind::UnixDgram),
-        "unixseq" => path_or_abstract(SockKind::UnixSeq),
-        "fifo" => path_or_abstract(SockKind::Fifo),
-        "netlink" => {
-            let (proto_s, grp_s) = rest.split_once(':').unwrap_or((rest, "0"));
-            let proto = match proto_s {
-                "kobject-uevent" => crate::sys::NETLINK_KOBJECT_UEVENT,
-                "route" => crate::sys::NETLINK_ROUTE,
-                other => other.parse::<i32>().ok().filter(|&p| p >= 0).ok_or_else(|| format!("'{s}': unknown netlink protocol '{other}'"))?,
-            };
-            let groups = if let Some(hex) = grp_s.strip_prefix("0x").or_else(|| grp_s.strip_prefix("0X")) {
-                u32::from_str_radix(hex, 16).map_err(|_| format!("'{s}': bad netlink groups '{grp_s}'"))?
-            } else {
-                grp_s.parse::<u32>().map_err(|_| format!("'{s}': bad netlink groups '{grp_s}'"))?
-            };
-            Ok((SockKind::Netlink, SockAddr::Netlink { proto, groups }))
-        }
+        "unix" => path(SockKind::UnixStream),
+        "unixgram" => path(SockKind::UnixDgram),
+        "unixseq" => path(SockKind::UnixSeq),
+        "fifo" => path(SockKind::Fifo),
         "tcp" | "udp" => {
             let (a, p) = rest.rsplit_once(':').ok_or_else(|| format!("'{s}': expected address:port"))?;
             let kind = if scheme == "tcp" { SockKind::Tcp } else { SockKind::Udp };
@@ -806,7 +767,7 @@ pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
             let kind = if scheme == "tcp6" { SockKind::Tcp } else { SockKind::Udp };
             Ok((kind, SockAddr::V6(parse_ipv6(inner.0).ok_or_else(|| format!("'{s}': bad IPv6 address '{}'", inner.0))?, port(inner.1)?)))
         }
-        _ => Err(format!("'{s}': unknown socket kind '{scheme}' (unix, unixgram, unixseq, fifo, netlink, tcp, tcp6, udp, udp6)")),
+        _ => Err(format!("'{s}': unknown socket kind '{scheme}' (unix, unixgram, unixseq, fifo, tcp, tcp6, udp, udp6)")),
     }
 }
 
@@ -824,7 +785,7 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
     for item in items {
         let Value::Table(t) = item else { return Err(shape()) };
         let mut listen = None;
-        let (mut mode, mut name, mut v6only, mut user, mut group) = (None, None, false, None, None);
+        let (mut mode, mut name, mut v6only) = (None, None, false);
         for (k, val) in &t.entries {
             match (k.as_str(), val) {
                 ("listen", Value::Str(s)) => listen = Some(parse_listen(s).map_err(|e| format!("{where_}: sockets: {e}"))?),
@@ -838,36 +799,19 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
                     name = Some(n.clone());
                 }
                 ("ipv6_only", Value::Bool(b)) => v6only = *b,
-                ("user", Value::Str(u)) => {
-                    if u.is_empty() || u.contains('\0') || u.contains(':') || u.contains('\n') {
-                        return Err(format!("{where_}: sockets: invalid user '{u}'"));
-                    }
-                    user = Some(u.clone());
-                }
-                ("group", Value::Str(g)) => {
-                    if g.is_empty() || g.contains('\0') || g.contains(':') || g.contains('\n') {
-                        return Err(format!("{where_}: sockets: invalid group '{g}'"));
-                    }
-                    group = Some(g.clone());
-                }
-                (other, _) => return Err(format!("{where_}: sockets: unknown or mistyped key '{other}' (listen, mode, name, ipv6_only, user, group)")),
+                (other, _) => return Err(format!("{where_}: sockets: unknown or mistyped key '{other}' (listen, mode, name, ipv6_only)")),
             }
         }
         let Some((kind, addr)) = listen else {
             return Err(format!("{where_}: every socket needs listen = \"kind:address\""));
         };
-        if (mode.is_some() || user.is_some() || group.is_some())
-            && matches!(addr, SockAddr::Abstract(_) | SockAddr::Netlink { .. })
-        {
-            return Err(format!("{where_}: sockets: 'mode', 'user' and 'group' do not apply to abstract or netlink sockets"));
-        }
         if v6only && !matches!(addr, SockAddr::V6(..)) {
             return Err(format!("{where_}: sockets: ipv6_only only applies to tcp6 and udp6"));
         }
         if out.iter().any(|o| o.kind == kind && o.addr == addr) {
             return Err(format!("{where_}: sockets: the same address twice"));
         }
-        out.push(SocketSpec { kind, addr, mode: mode.unwrap_or(0o666), name: name.unwrap_or_else(|| unit.to_string()), ipv6_only: v6only, user, group });
+        out.push(SocketSpec { kind, addr, mode: mode.unwrap_or(0o666), name: name.unwrap_or_else(|| unit.to_string()), ipv6_only: v6only });
     }
     Ok(out)
 }
@@ -949,12 +893,8 @@ fn want_abs_paths(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> 
     for p in want_names(key, v, where_)? {
         // systemd's `-` ("fine if missing") is what happens anyway.
         let p = p.strip_prefix('-').unwrap_or(&p).to_string();
-        if (!p.starts_with('/') && !p.starts_with("%t/") && !p.starts_with("%h/"))
-            || p.len() > 1000
-            || p.contains('\0')
-            || p.split('/').any(|c| c == "..")
-        {
-            return Err(format!("{where_}: '{key}': '{p}' is not a safe absolute path"));
+        if !p.starts_with('/') || p.len() > 1000 || p.contains('\0') {
+            return Err(format!("{where_}: '{key}': '{p}' is not an absolute path"));
         }
         out.push(p);
     }
@@ -982,17 +922,6 @@ pub struct UnitExtra {
     /// Directories created (and given to `user`) before every start, like
     /// systemd's `RuntimeDirectory=`/`StateDirectory=`.
     pub create_dirs: Vec<String>,
-    /// Optional non-default octal modes for `create_dirs` (indexed in lockstep
-    /// when any entry specifies a custom mode; empty when all are `0o755`).
-    pub create_dir_modes: Vec<u32>,
-    /// PID file path for `ready = "forking"` services.
-    pub pid_file: Option<String>,
-    /// D-Bus well-known name for `ready = "dbus"` services.
-    pub bus_name: Option<String>,
-    /// Allocate an ephemeral unused UID/GID in `61184..=65519` at load time.
-    pub dynamic_user: bool,
-    /// Random jitter window added to `cron`/`every` schedules (`RandomizedDelaySec`).
-    pub jitter_ms: Option<u32>,
     /// `log_max_bytes` of this unit's log (default: the global one).
     pub log_max_bytes: Option<u64>,
     /// `log_keep` of this unit's log (default: the global one).
@@ -1112,29 +1041,6 @@ impl UnitCfg {
 
     pub fn create_dirs(&self) -> &[String] {
         self.extra.as_ref().map_or(&[], |e| &e.create_dirs)
-    }
-
-    pub fn create_dir_mode(&self, idx: usize) -> u32 {
-        self.extra
-            .as_ref()
-            .and_then(|e| e.create_dir_modes.get(idx).copied())
-            .unwrap_or(0o755)
-    }
-
-    pub fn pid_file(&self) -> Option<&str> {
-        self.extra.as_ref().and_then(|e| e.pid_file.as_deref())
-    }
-
-    pub fn bus_name(&self) -> Option<&str> {
-        self.extra.as_ref().and_then(|e| e.bus_name.as_deref())
-    }
-
-    pub fn dynamic_user(&self) -> bool {
-        self.extra.as_ref().is_some_and(|e| e.dynamic_user)
-    }
-
-    pub fn jitter_ms(&self) -> u32 {
-        self.extra.as_ref().and_then(|e| e.jitter_ms).unwrap_or(0)
     }
 
     fn extra_mut(&mut self) -> &mut UnitExtra {
@@ -1305,69 +1211,6 @@ fn want_names(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
         Value::Array(items) => items.iter().map(one).collect(),
         _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
     }
-}
-
-fn is_safe_abs_path(p: &str) -> bool {
-    (p.starts_with('/') || p.starts_with("%t/") || p.starts_with("%h/"))
-        && !p.split('/').any(|c| c == "..")
-        && !p.contains('\0')
-        && p != "/"
-}
-
-fn parse_octal_mode(s: &str) -> Option<u32> {
-    if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-        return None;
-    }
-    let mut mode = 0u32;
-    for b in s.bytes() {
-        mode = (mode << 3) | (b - b'0') as u32;
-    }
-    Some(mode & 0o7777)
-}
-
-fn want_create_dirs(v: &Value, where_: &str) -> CfgResult<(Vec<String>, Vec<u32>)> {
-    let mut dirs = Vec::new();
-    let mut modes = Vec::new();
-    let mut any_custom = false;
-    let items: &[Value] = match v {
-        Value::Str(_) => core::slice::from_ref(v),
-        Value::Array(a) => a.as_slice(),
-        _ => return Err(format!("{where_}: 'create_dirs' must be a string or an array of paths/tables")),
-    };
-    for item in items {
-        let (path, mode) = match item {
-            Value::Str(s) => (s.as_str(), 0o755u32),
-            Value::Table(t) => {
-                let mut path: Option<&str> = None;
-                let mut mode: u32 = 0o755;
-                for (k, kv) in &t.entries {
-                    match k.as_str() {
-                        "path" => path = Some(want_str("path", kv, where_)?),
-                        "mode" => {
-                            let ms = want_str("mode", kv, where_)?;
-                            mode = parse_octal_mode(ms).ok_or_else(|| {
-                                format!("{where_}: 'create_dirs' 'mode' must be octal like \"0750\": {ms}")
-                            })?;
-                            any_custom = true;
-                        }
-                        other => return Err(format!("{where_}: unknown 'create_dirs' key '{other}'")),
-                    }
-                }
-                let p = path.ok_or_else(|| format!("{where_}: 'create_dirs' table requires 'path'"))?;
-                (p, mode)
-            }
-            _ => return Err(format!("{where_}: 'create_dirs' entries must be strings or {{ path, mode }} tables")),
-        };
-        if !is_safe_abs_path(path) {
-            return Err(format!("{where_}: 'create_dirs' entries must be absolute paths without '..': {path}"));
-        }
-        dirs.push(path.to_string());
-        modes.push(mode);
-    }
-    if !any_custom {
-        modes.clear();
-    }
-    Ok((dirs, modes))
 }
 
 /// `[["prog", "arg"], ["prog2"]]`, or one command `["prog", "arg"]`.
@@ -1583,95 +1426,6 @@ impl UnitCfg {
             }
         }
     }
-
-    /// Expands `%t` (`XDG_RUNTIME_DIR`), `%h` (`HOME`), `%u` (`USER`), `%U` (uid),
-    /// and `%%` across sockets, directories, commands, chdir, and env in `--user` mode.
-    pub fn expand_user_specifiers(&mut self, runtime: &str, home: &str, user: &str, uid: u32) {
-        let uid_s = format!("{uid}");
-        let expand_in = |s: &mut String| {
-            if let Some(out) = expand_user_str(s, runtime, home, user, &uid_s) {
-                *s = out;
-            }
-        };
-        for arg in &mut self.exec {
-            expand_in(arg);
-        }
-        if let Some(stop) = &mut self.exec_stop {
-            for arg in stop {
-                expand_in(arg);
-            }
-        }
-        if let Some(chdir) = &mut self.chdir {
-            expand_in(chdir);
-        }
-        for (_, v) in &mut self.env {
-            expand_in(v);
-        }
-        if let Some(extra) = self.extra.as_mut() {
-            for dir in &mut extra.create_dirs {
-                expand_in(dir);
-            }
-            if let Some(pf) = &mut extra.pid_file {
-                expand_in(pf);
-            }
-            for cmd in &mut extra.exec_pre {
-                for arg in cmd {
-                    expand_in(arg);
-                }
-            }
-            for cmd in &mut extra.exec_post {
-                for arg in cmd {
-                    expand_in(arg);
-                }
-            }
-            if let Some(reload) = &mut extra.exec_reload {
-                for arg in reload {
-                    expand_in(arg);
-                }
-            }
-            for cond in &mut extra.condition_path_exists {
-                expand_in(cond);
-            }
-            for sock in &mut extra.sockets {
-                match &mut sock.addr {
-                    SockAddr::Path(p) | SockAddr::Abstract(p) => expand_in(p),
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-fn expand_user_str(s: &str, runtime: &str, home: &str, user: &str, uid: &str) -> Option<String> {
-    if !s.contains('%') {
-        return None;
-    }
-    let safe_user = if user.is_empty() || user.contains('/') || user.contains("..") || user.contains('\0') {
-        uid
-    } else {
-        user
-    };
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            match chars.next() {
-                Some('t') => out.push_str(runtime),
-                Some('h') => out.push_str(home),
-                Some('u') => out.push_str(safe_user),
-                Some('U') => out.push_str(uid),
-                Some('%') => out.push('%'),
-                Some(other) => {
-                    out.push('%');
-                    out.push(other);
-                }
-                None => out.push('%'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(out)
 }
 
 /// Valid unit names: short and free of separators, so they are safe as file
@@ -1826,29 +1580,14 @@ impl UnitCfg {
                     u.extra_mut().program = Some(p.to_string());
                 }
                 "create_dirs" => {
-                    let (dirs, modes) = want_create_dirs(&v, &w())?;
+                    let dirs = want_names(&key, &v, &w())?;
+                    for d in &dirs {
+                        if !d.starts_with('/') || d.split('/').any(|c| c == "..") || d.contains('\0') || d == "/" {
+                            return Err(format!("{}: 'create_dirs' entries must be absolute paths without '..': {d}", w()));
+                        }
+                    }
                     u.extra_mut().create_dirs = dirs;
-                    u.extra_mut().create_dir_modes = modes;
                 }
-                "pid_file" => {
-                    let p = want_str(&key, &v, &w())?;
-                    if !is_safe_abs_path(p) {
-                        return Err(format!("{}: 'pid_file' must be an absolute path without '..': {p}", w()));
-                    }
-                    u.extra_mut().pid_file = Some(p.to_string());
-                }
-                "bus_name" => {
-                    let b = want_str(&key, &v, &w())?;
-                    if b.is_empty() || b.contains('\0') || b.bytes().any(|c| c.is_ascii_whitespace()) || !b.contains('.') {
-                        return Err(format!("{}: invalid D-Bus 'bus_name': {b}", w()));
-                    }
-                    u.extra_mut().bus_name = Some(b.to_string());
-                }
-                "dynamic_user" => match v {
-                    Value::Bool(b) => u.extra_mut().dynamic_user = b,
-                    _ => return Err(format!("{}: 'dynamic_user' must be true or false", w())),
-                },
-                "jitter_ms" => u.extra_mut().jitter_ms = Some(want_ms(&key, &v, &w())?),
                 "log_max_bytes" => match v {
                     Value::Int(i) if (4096..=1 << 40).contains(&i) => u.extra_mut().log_max_bytes = Some(i as u64),
                     _ => return Err(format!("{}: 'log_max_bytes' must be an integer number of bytes (4096 or more)", w())),
@@ -1976,9 +1715,7 @@ impl UnitCfg {
                     u.ready = match want_str(&key, &v, &w())? {
                         "spawn" => Ready::Spawn,
                         "notify" => Ready::Notify,
-                        "dbus" => Ready::Dbus,
-                        "forking" => Ready::Forking,
-                        _ => return Err(format!("{}: 'ready' must be spawn, notify, dbus or forking", w())),
+                        _ => return Err(format!("{}: 'ready' must be spawn or notify", w())),
                     }
                 }
                 "ready_timeout_ms" => u.ready_timeout_ms = want_ms(&key, &v, &w())?,
@@ -2070,30 +1807,13 @@ impl UnitCfg {
             u.on_boot = ob;
         }
 
-        let needs_cgroup = u.cgroups.has_limits()
-            || matches!(u.kill_mode, KillMode::Cgroup | KillMode::Mixed)
-            || u.ready == Ready::Forking;
+        let needs_cgroup = u.cgroups.has_limits() || matches!(u.kill_mode, KillMode::Cgroup | KillMode::Mixed);
         match explicit_cgroup {
             Some(false) if needs_cgroup => {
-                return Err(format!("{}: cgroup = false conflicts with cgroup limits, kill_mode or ready = \"forking\"", w()));
+                return Err(format!("{}: cgroup = false conflicts with cgroup limits or kill_mode", w()));
             }
             Some(v) => u.cgroups.enabled = v,
             None => u.cgroups.enabled = needs_cgroup,
-        }
-        if u.ready == Ready::Dbus && u.bus_name().is_none() {
-            return Err(format!("{}: ready = \"dbus\" requires bus_name = \"...\"", w()));
-        }
-        if u.bus_name().is_some() && u.ready == Ready::Spawn {
-            u.ready = Ready::Dbus;
-        }
-        if u.bus_name().is_some() && u.ready != Ready::Dbus {
-            return Err(format!("{}: 'bus_name' requires ready = \"dbus\"", w()));
-        }
-        if u.pid_file().is_some() && u.ready != Ready::Forking {
-            return Err(format!("{}: 'pid_file' requires ready = \"forking\"", w()));
-        }
-        if u.jitter_ms() > 0 && u.cron.is_none() && u.every_ns.is_none() {
-            return Err(format!("{}: 'jitter_ms' applies to 'cron' or 'every' only", w()));
         }
 
         // A unit cannot be bound to, or in conflict with, itself, and cannot
@@ -2128,9 +1848,6 @@ impl UnitCfg {
         if u.kind == Kind::Target {
             if !u.exec_pre().is_empty() || !u.exec_post().is_empty() || u.exec_reload().is_some() {
                 return Err(format!("{}: a target has no process: 'exec_pre', 'exec_post' and 'exec_reload' do not apply", w()));
-            }
-            if u.bus_name().is_some() || u.pid_file().is_some() || u.dynamic_user() {
-                return Err(format!("{}: a target has no process: 'bus_name', 'pid_file' and 'dynamic_user' do not apply", w()));
             }
             if !u.exec.is_empty() || u.builtin.is_some() || u.tty.is_some() || u.exec_stop.is_some() || u.cron.is_some() || u.every_ns.is_some() {
                 return Err(format!("{}: a target has no process: 'exec', 'exec_stop', 'builtin', 'tty', 'cron' and 'every' do not apply", w()));
@@ -2549,10 +2266,6 @@ cgroup_delegate = true
         let many: String = (0..14).map(|i| format!("{{ listen = \"unix:/s{i}\" }},")).collect();
         assert!(one_unit(format!("[a]\nexec = [\"/bin/a\"]\nsockets = [{many}]\n").as_bytes()).unwrap_err().contains("at most 13"));
         assert_eq!(parse_ipv6("2001:db8::8:800:200c:417a"), Some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 8, 8, 0, 0x20, 0x0c, 0x41, 0x7a]));
-        let nl = one_unit(b"[u]\nexec = [\"/bin/u\"]\nsockets = [{ listen = \"netlink:kobject-uevent:1\", name = \"udev-kernel\" }, { listen = \"unix:@/tmp/.X11-unix/X0\" }]\n").unwrap();
-        assert_eq!(nl.sockets()[0].kind, SockKind::Netlink);
-        assert_eq!(nl.sockets()[0].addr, SockAddr::Netlink { proto: crate::sys::NETLINK_KOBJECT_UEVENT, groups: 1 });
-        assert_eq!(nl.sockets()[1].addr, SockAddr::Abstract("/tmp/.X11-unix/X0".to_string()));
         assert_eq!(parse_ipv6("::"), Some([0; 16]));
         assert!(parse_ipv6("1:2:3:4:5:6:7").is_none() && parse_ipv6("::g").is_none() && parse_ipv6("1::2::3").is_none());
     }
@@ -2672,111 +2385,5 @@ LANG = "en_US.UTF-8"
         assert!(GlobalCfg::from_table(doc, "c").unwrap_err().contains("unknown section"));
         let doc = parse(b"quiet = true\n").unwrap();
         assert!(GlobalCfg::from_table(doc, "c").unwrap_err().contains("top-level keys"));
-    }
-
-    #[test]
-    fn milestone2_unit_keys_and_create_dir_modes() {
-        let u = one_unit(
-            b"[polkit]\nexec = [\"/usr/lib/polkit-1/polkitd\"]\nready = \"dbus\"\nbus_name = \"org.freedesktop.PolicyKit1\"\ndynamic_user = true\ncreate_dirs = [\"/run/polkit\", { path = \"/var/lib/polkit\", mode = \"0750\" }]\n",
-        )
-        .unwrap();
-        assert_eq!(u.ready, Ready::Dbus);
-        assert_eq!(u.bus_name(), Some("org.freedesktop.PolicyKit1"));
-        assert!(u.dynamic_user());
-        assert_eq!(u.create_dirs(), ["/run/polkit", "/var/lib/polkit"]);
-        assert_eq!(u.create_dir_mode(0), 0o755);
-        assert_eq!(u.create_dir_mode(1), 0o750);
-
-        let f = one_unit(
-            b"[sshd]\nexec = [\"/usr/sbin/sshd\"]\nready = \"forking\"\npid_file = \"/run/sshd.pid\"\n",
-        )
-        .unwrap();
-        assert_eq!(f.ready, Ready::Forking);
-        assert_eq!(f.pid_file(), Some("/run/sshd.pid"));
-        assert!(f.cgroups.enabled);
-
-        let j = one_unit(
-            b"[trim]\nexec = [\"/usr/bin/true\"]\nevery = \"1d\"\njitter_ms = 60000\n",
-        )
-        .unwrap();
-        assert_eq!(j.jitter_ms(), 60_000);
-
-        assert!(one_unit(b"[b]\nexec = [\"/bin/true\"]\nready = \"dbus\"\n").is_err());
-        assert!(one_unit(b"[b]\nexec = [\"/bin/true\"]\npid_file = \"/run/b.pid\"\n").is_err());
-        assert!(one_unit(b"[b]\nexec = [\"/bin/true\"]\njitter_ms = 100\n").is_err());
-    }
-
-    #[test]
-    fn user_specifiers_expand_paths_sockets_commands_and_env() {
-        let mut u = one_unit(
-            b"[pw]\nexec = [\"/usr/bin/pipewire\", \"--dir=%t/pw\", \"%%\"]\n\
-            exec_pre = [[\"/bin/mkdir\", \"-p\", \"%t/pulse\"]]\n\
-            exec_stop = [\"/bin/rm\", \"-f\", \"%t/pid\"]\n\
-            chdir = \"%h/.local\"\n\
-            sockets = [{ listen = \"unix:%t/pipewire-0\" }, { listen = \"unix:@%u-pw\" }]\n\
-            create_dirs = [\"%t/pulse\", \"%h/.cache/app\"]\n\
-            env = { HOME = \"%h\", RUNTIME = \"%t\", UID = \"%U\", USER = \"%u\" }\n",
-        )
-        .unwrap();
-        u.expand_user_specifiers("/run/user/1000", "/home/alice", "alice", 1000);
-        assert_eq!(u.exec, ["/usr/bin/pipewire", "--dir=/run/user/1000/pw", "%"]);
-        assert_eq!(u.exec_pre()[0], ["/bin/mkdir", "-p", "/run/user/1000/pulse"]);
-        assert_eq!(u.exec_stop.as_deref().unwrap(), ["/bin/rm", "-f", "/run/user/1000/pid"]);
-        assert_eq!(u.chdir.as_deref(), Some("/home/alice/.local"));
-        assert_eq!(u.sockets()[0].addr, SockAddr::Path("/run/user/1000/pipewire-0".into()));
-        assert_eq!(u.sockets()[1].addr, SockAddr::Abstract("alice-pw".into()));
-        assert_eq!(u.create_dirs(), ["/run/user/1000/pulse", "/home/alice/.cache/app"]);
-        assert_eq!(
-            u.env,
-            vec![
-                ("HOME".into(), "/home/alice".into()),
-                ("RUNTIME".into(), "/run/user/1000".into()),
-                ("UID".into(), "1000".into()),
-                ("USER".into(), "alice".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn user_specifiers_utf8_no_panic_and_traversal_and_socket_meta_rejected() {
-        // Multi-byte UTF-8 after '%' never panics, and unsafe %u falls back to uid.
-        assert_eq!(
-            expand_user_str("--arg=%é-ok-%u-%%-%U", "/run/u/1", "/h/u", "alice", "1000").as_deref(),
-            Some("--arg=%é-ok-alice-%-1000")
-        );
-        assert_eq!(
-            expand_user_str("--user=%u", "/run/u/1", "/h/u", "../evil", "1000").as_deref(),
-            Some("--user=1000")
-        );
-
-        // '..' rejected in %t/%h socket paths and want_abs_paths (exec_pre / env_file etc.).
-        assert!(parse_listen("unix:%t/../../tmp/evil.sock").is_err());
-        assert!(parse_listen("fifo:%h/../etc/fifo").is_err());
-        assert!(one_unit(
-            b"[s]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"unix:%t/../evil.sock\" }]\n"
-        )
-        .is_err());
-        assert!(one_unit(
-            b"[s]\nexec = [\"/bin/true\"]\nread_only_paths = [\"%t/../etc\"]\n"
-        )
-        .is_err());
-        assert!(one_unit(
-            b"[s]\nexec = [\"/bin/true\"]\nread_write_paths = [\"%h/../../tmp\"]\n"
-        )
-        .is_err());
-
-        // mode/user/group rejected on abstract and netlink sockets.
-        assert!(one_unit(
-            b"[a]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"unix:@abs\", mode = \"0600\" }]\n"
-        )
-        .is_err());
-        assert!(one_unit(
-            b"[a]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"unix:@abs\", user = \"root\" }]\n"
-        )
-        .is_err());
-        assert!(one_unit(
-            b"[a]\nexec = [\"/bin/true\"]\nsockets = [{ listen = \"netlink:kobject-uevent:1\", group = \"wheel\" }]\n"
-        )
-        .is_err());
     }
 }

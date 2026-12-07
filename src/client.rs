@@ -53,11 +53,6 @@ usage: graninit COMMAND
   mount-local [--timeout S]  mount the local file systems of /etc/fstab but /
                         and enable swap (what the 'fstab' unit runs)
   tmpfiles OPTIONS      apply tmpfiles.d(5) configuration; see 'tmpfiles --help'
-  sysusers [--root DIR] create missing sysusers.d(5) system accounts
-  zram [--root DIR]     configure zram swap devices (zram-generator.conf)
-  crypttab [--root DIR] unlock non-root encrypted volumes in /etc/crypttab
-  random-seed load|save load or save kernel random-pool seed
-  binfmt [--root DIR]   register binfmt.d(5) binary handlers
   version | help
 
 Options:
@@ -167,9 +162,6 @@ fn fallback_power(name: &str, argv: &[String]) -> Option<i32> {
 /// What `_start` runs when it is not PID 1: `graninit --user` (the supervisor
 /// of a user's session, or its client) or the ordinary client.
 pub fn run_entry(stack: *const usize, t0: u64, argv: &[String]) -> i32 {
-    if argv.first().is_some_and(|s| basename(s) == "systemctl") {
-        return unsafe { crate::systemctl::run(stack, argv) };
-    }
     if argv.get(1).map(String::as_str) == Some("--user") {
         // The environment is only looked at for these.
         let env = unsafe { crate::user::env_from_stack(stack) };
@@ -254,18 +246,6 @@ pub fn run_in(argv: &[String], target: &Target) -> i32 {
             Some("wait-online") => return crate::online::run(&args[1..]),
             Some("mount-local") => return crate::mountlocal::run(&args[1..]),
             Some("tmpfiles") => return crate::tmpfiles::run(&args[1..]),
-            Some("sysusers") => return crate::sysusers::run(&args[1..]),
-            Some("zram") => return crate::storage::run_zram(&args[1..]),
-            Some("crypttab") => return crate::storage::run_crypttab(&args[1..]),
-            Some("random-seed") => return crate::storage::run_random_seed(&args[1..]),
-            Some("binfmt") => return crate::storage::run_binfmt(&args[1..]),
-            Some("journal-sink") => return crate::storage::run_journal_sink(&args[1..]),
-            Some("dbus-bridge") => {
-                let ctl_opt = if target.user { Some(target.path.as_slice()) } else { None };
-                return crate::dbus_bridge::run(&args[1..], target.user, ctl_opt);
-            }
-            Some("syslogd") => return crate::syslogd::run(&args[1..]),
-            Some("logind") => return crate::logind::run(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),
             _ => {}
         }
@@ -358,56 +338,25 @@ pub fn run_in(argv: &[String], target: &Target) -> i32 {
 
 /// One round trip over the control socket.
 pub fn ask(request: &str, path: &[u8]) -> Result<String, sys::Errno> {
-    ask_inner(request, path, None)
-}
-
-#[cold]
-pub fn ask_for_uid(request: &str, path: &[u8], expected_uid: u32) -> Result<String, sys::Errno> {
-    ask_inner(request, path, Some(expected_uid))
-}
-
-fn ask_inner(request: &str, path: &[u8], expected_uid: Option<u32>) -> Result<String, sys::Errno> {
     // Blocking socket: the reply arrives when PID 1 gets around to it.
     let fd = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET)?;
     sys::setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_RCVBUF, 256 << 10)?;
     sys::set_recv_timeout(fd, 10_000)?;
     sys::connect(fd, &SockAddrUn::new(path)?)?;
     // A user's supervisor is that user's: whatever else answers is refused.
-    if path != PATH {
-        let peer = sys::peer_cred(fd).map(|c| c.uid)?;
-        let allowed = match expected_uid {
-            Some(uid) => peer == uid || (sys::geteuid() != 0 && peer == sys::geteuid()),
-            None => peer == sys::geteuid(),
-        };
-        if !allowed {
-            sys::close_quiet(fd);
-            return Err(sys::Errno::PERM);
-        }
+    if path != PATH && sys::peer_cred(fd).map(|c| c.uid)? != sys::geteuid() {
+        sys::close_quiet(fd);
+        return Err(sys::Errno::PERM);
     }
     sys::send(fd, request.as_bytes())?;
     let mut text = Vec::new();
     let mut buf = crate::heap::MmapBuf::new(PACKET)?;
-    // Cap untrusted user-supervisor control replies to 64 KiB and a 10 s wall-clock deadline.
-    const MAX_UID_CTL_REPLY: usize = 64 * 1024;
-    let deadline_ns = expected_uid.map(|_| crate::time::now_ns().saturating_add(10_000_000_000));
     // An empty packet (or EOF) ends the reply. EAGAIN means the timeout hit.
     let mut timed_out = false;
     loop {
-        if let Some(dl) = deadline_ns {
-            if crate::time::now_ns() >= dl {
-                timed_out = true;
-                break;
-            }
-        }
         match sys::recv(fd, &mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                if expected_uid.is_some() && text.len().saturating_add(n) > MAX_UID_CTL_REPLY {
-                    sys::close_quiet(fd);
-                    return Err(sys::Errno::NOMEM);
-                }
-                text.extend_from_slice(&buf[..n]);
-            }
+            Ok(n) => text.extend_from_slice(&buf[..n]),
             Err(sys::Errno::AGAIN) => {
                 timed_out = true;
                 break;
@@ -416,7 +365,7 @@ fn ask_inner(request: &str, path: &[u8], expected_uid: Option<u32>) -> Result<St
         }
     }
     sys::close_quiet(fd);
-    if timed_out && (expected_uid.is_some() || text.is_empty()) {
+    if text.is_empty() && timed_out {
         return Err(sys::Errno::TIMEDOUT);
     }
     Ok(String::from_utf8_lossy(&text).into_owned())

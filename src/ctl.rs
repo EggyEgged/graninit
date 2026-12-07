@@ -375,18 +375,6 @@ impl Manager {
                 }
                 self.ctl_import_env(names, out)
             }
-            "unset-env" if self.rt.user => {
-                if !privileged {
-                    return refuse(out, EXIT_ERROR, verb, ": permission denied", "");
-                }
-                self.ctl_unset_env(names, out)
-            }
-            "show-env" if self.rt.user => {
-                if !privileged {
-                    return refuse(out, EXIT_ERROR, verb, ": permission denied", "");
-                }
-                self.ctl_show_env(out)
-            }
             "poweroff" | "reboot" | "halt" | "kexec" if self.rt.user => {
                 refuse(out, EXIT_ERROR, verb, ": not available in a user session (use: graninit --user exit)", "")
             }
@@ -458,23 +446,6 @@ impl Manager {
                 (true, EXIT_OK)
             }
             "deps" => self.ctl_deps(names, out),
-            "bus-names" => {
-                for u in &self.units {
-                    if let Some(bus) = u.cfg.bus_name() {
-                        out.push_str(&u.cfg.name);
-                        out.byte(b'\t');
-                        out.push_str(bus);
-                        out.byte(b'\n');
-                    }
-                }
-                (true, EXIT_OK)
-            }
-            "bus-ready" => {
-                if !privileged {
-                    return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
-                }
-                self.ctl_bus_ready(names, out)
-            }
             "stats" => {
                 self.write_stats(out);
                 (true, EXIT_OK)
@@ -621,34 +592,6 @@ impl Manager {
             }
         }
         (bad == EXIT_OK, bad)
-    }
-
-    fn ctl_bus_ready(&mut self, names: &[&str], out: &mut Out) -> (bool, u32) {
-        if names.len() != 1 {
-            return refuse(out, EXIT_ERROR, "usage: bus-ready UNIT", "", "");
-        }
-        let Some(idx) = self.find(names[0]) else {
-            return refuse(out, EXIT_ERROR, "no such unit: ", names[0], "");
-        };
-        let u = &self.units[idx as usize];
-        if u.cfg.ready != crate::config::Ready::Dbus {
-            return refuse(out, EXIT_ERROR, "bus-ready: ", names[0], " is not ready = \"dbus\"");
-        }
-        if u.state == State::Active {
-            kv(out, "ready", 1);
-            return (true, EXIT_OK);
-        }
-        if u.state != State::Starting || u.pid == 0 {
-            return refuse(out, EXIT_ERROR, "bus-ready: ", names[0], " is not starting");
-        }
-        self.set_timer(idx, None);
-        if self.units[idx as usize].ready_at == 0 {
-            self.units[idx as usize].ready_at = time::now_ns();
-        }
-        self.become_ready(idx);
-        self.flush_pending();
-        kv(out, "ready", 1);
-        (true, EXIT_OK)
     }
 
     fn write_stats(&self, out: &mut Out) {
@@ -870,38 +813,6 @@ mod tests {
         assert!(core::str::from_utf8(&buf[..n2]).unwrap().starts_with("pong "));
         assert_eq!(sys::recv(slow, &mut buf).unwrap(), 0);
         sys::close_quiet(slow);
-
-        // Add a Ready::Dbus unit in Starting state and verify bus-names + bus-ready.
-        let mut bus_cfg = crate::config::UnitCfg::new("polkit", "polkit.gran");
-        bus_cfg.exec = vec!["/bin/true".into()];
-        bus_cfg.ready = crate::config::Ready::Dbus;
-        let mut extra = crate::config::UnitExtra::default();
-        extra.bus_name = Some("org.freedesktop.PolicyKit1".into());
-        bus_cfg.extra = Some(alloc::boxed::Box::new(extra));
-        let mut bus_unit = crate::unit::Unit::new(bus_cfg);
-        bus_unit.state = State::Starting;
-        bus_unit.pid = 777;
-        m.units.push(bus_unit);
-
-        let bsock = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET).unwrap();
-        sys::connect(bsock, &sa).unwrap();
-        sys::send(bsock, b"bus-names").unwrap();
-        m.ctl_accept();
-        let n1 = sys::recv(bsock, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n1]).unwrap().starts_with("ok 0 "));
-        let n2 = sys::recv(bsock, &mut buf).unwrap();
-        assert_eq!(core::str::from_utf8(&buf[..n2]).unwrap(), "polkit\torg.freedesktop.PolicyKit1\n");
-        sys::close_quiet(bsock);
-
-        let rsock = sys::socket_raw(sys::AF_UNIX, sys::SOCK_SEQPACKET).unwrap();
-        sys::connect(rsock, &sa).unwrap();
-        sys::send(rsock, b"bus-ready polkit").unwrap();
-        m.ctl_accept();
-        let n1 = sys::recv(rsock, &mut buf).unwrap();
-        assert!(core::str::from_utf8(&buf[..n1]).unwrap().starts_with("ok 0 "));
-        let _ = sys::recv(rsock, &mut buf).unwrap();
-        sys::close_quiet(rsock);
-        assert_eq!(m.units[0].state, State::Active);
 
         if let Some(ctl) = m.ctl.take() {
             m.fd_close(ctl.fd);
