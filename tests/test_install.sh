@@ -308,6 +308,58 @@ printf '#!/bin/sh\necho custom\n' > "$R/usr/local/bin/systemctl"; chmod 755 "$R/
 check "uninstall preserves non-graninit systemctl" run_install --uninstall
 check "custom systemctl still present" grep -q "custom" "$R/usr/local/bin/systemctl"
 
+echo "--- Batch 3 security checks: hooks, awk escapes, SELinux config, upgrade backup guard"
+setup merged fedora /usr/lib/systemd/systemd
+mkdir -p "$R/boot/loader/entries" "$R/etc/selinux" "$R/usr/lib64/libdnf5/plugins" "$R/etc/pacman.d"
+: > "$R/usr/lib64/libdnf5/plugins/actions.so"
+printf '#!/bin/sh\n' > "$R/usr/bin/sh"; chmod 755 "$R/usr/bin/sh"
+printf '#!/bin/sh\n' > "$R/usr/bin/dbus-daemon"; chmod 755 "$R/usr/bin/dbus-daemon"
+printf '#!/bin/sh\n' > "$R/usr/bin/agetty"; chmod 755 "$R/usr/bin/agetty"
+
+# Malformed/empty /etc/selinux/config must NOT be treated as SELinux enabled (M11)
+printf 'SELINUX=garbage\n' > "$R/etc/selinux/config"
+printf 'title Fedora BS\nversion 6.7.0-fc45\nlinux /vmlinuz-6.7.0-fc45\noptions root=LABEL=Fedora\\040Root ro quiet\n' \
+    > "$R/boot/loader/entries/0123-6.7.0-fc45.conf"
+check "install succeeds with malformed selinux/config" run_install --add-boot-entry --hooks
+check "SELINUX=garbage does not emit enforcing=0" sh -c "! grep -qw 'enforcing=0' '$R/boot/loader/entries/0123-6.7.0-fc45-graninit.conf'"
+check "render_bls_entry preserves backslashes in options" grep -Fq 'root=LABEL=Fedora\040Root' "$R/boot/loader/entries/0123-6.7.0-fc45-graninit.conf"
+check "ALPM hook quotes INIT_PATH" grep -Fq '"/usr/local/sbin/graninit"' "$R/etc/pacman.d/hooks/90-graninit.hook"
+check "DNF5 actions hook quotes INIT_PATH" grep -Fq '"/usr/local/sbin/graninit"' "$R/etc/dnf/libdnf5-plugins/actions.d/90-graninit.actions"
+
+# Valid SELINUX=permissive + kernel-install hook with backslash options + fixed-string grep (H18, M11)
+printf 'SELINUX=permissive\n' > "$R/etc/selinux/config"
+printf 'title Dummy\nlinux /vmlinuz-other\noptions ro version-6x8x0\n' > "$R/boot/loader/entries/0000-other.conf"
+printf 'title Fedora Target\nversion 6.8.0\nlinux /vmlinuz-6.8.0\noptions root=LABEL=My\\040Disk ro quiet\n' \
+    > "$R/boot/loader/entries/0123-6.8.0.conf"
+check "95-graninit.install matches exact kernel version and preserves backslashes" \
+    env GRANINIT_ROOT="$R" KERNEL_INSTALL_BOOT_ROOT=/boot \
+    sh "$R/etc/kernel/install.d/95-graninit.install" add 6.8.0 /boot/x /boot/vmlinuz-6.8.0
+check "fixed-string grep matched 6.8.0, not 6x8x0" test -f "$R/boot/loader/entries/0123-6.8.0-graninit.conf"
+check "6x8x0 dummy entry left untouched" test ! -e "$R/boot/loader/entries/0000-other-graninit.conf"
+check "hook preserves \\040 in NEW_OPTS" grep -Fq 'root=LABEL=My\040Disk' "$R/boot/loader/entries/0123-6.8.0-graninit.conf"
+check "SELINUX=permissive adds enforcing=0 via hook" grep -qw 'enforcing=0' "$R/boot/loader/entries/0123-6.8.0-graninit.conf"
+
+# Non-eval boot-entry.conf and non-fatal 95-graninit.install exit 0 (H18)
+rm -f "$WORK/pwned"
+printf 'INIT_PATH="/usr/sbin/bad $(touch %s/pwned)"\nSELINUX_ENFORCING=0\nKEEP_RHGB=0\n' "$WORK" \
+    > "$R/etc/graninit/boot-entry.conf"
+check "95-graninit.install exits 0 on malformed boot-entry.conf" \
+    env GRANINIT_ROOT="$R" KERNEL_INSTALL_BOOT_ROOT=/boot \
+    sh "$R/etc/kernel/install.d/95-graninit.install" add 6.8.0 /boot/x /boot/vmlinuz-6.8.0 2>/dev/null
+check "boot-entry.conf is never shell-evaluated" test ! -e "$WORK/pwned"
+
+# Unsafe INIT_PATH rejected cleanly by install.sh (H18)
+check "unsafe PREFIX with space rejected" sh -c "! PREFIX='$R/bad path' sh '$HERE/scripts/install.sh' >/dev/null 2>&1"
+
+# --uninstall must NOT overwrite upgraded non-graninit /sbin/init with .pre-graninit (M11)
+setup merged arch /usr/lib/systemd/systemd
+check "Arch: --replace-init creates .pre-graninit" run_install --replace-init
+rm -f "$R/sbin/init"
+printf '#!/bin/sh\necho upgraded-systemd\n' > "$R/sbin/init"; chmod 755 "$R/sbin/init"
+check "uninstall succeeds after distro upgrade" run_install --uninstall
+check "upgraded non-graninit /sbin/init preserved" grep -q "upgraded-systemd" "$R/sbin/init"
+check "pre-graninit backup left alone rather than clobbering" test -L "$R/sbin/init.pre-graninit"
+
 if [ "$FAILS" -ne 0 ]; then
     echo "$FAILS check(s) failed" >&2
     exit 1

@@ -574,6 +574,63 @@ impl Fs {
         }
     }
 
+    /// Opens a directory and leaf relative strictly to `self.root` (`--root`
+    /// when set, with no host `/` fallback), refusing `..`, source symlinks,
+    /// and mount-point crossings.
+    fn open_source_parent(&self, path: &[u8]) -> Res<(RawFd, Vec<u8>, u64)> {
+        if has_dotdot(path) {
+            return Err(Errno::INVAL);
+        }
+        let comps = split_path(path);
+        let Some((leaf, parents)) = comps.split_last() else {
+            return Err(Errno::INVAL);
+        };
+        if leaf.is_empty() || *leaf == b".." {
+            return Err(Errno::INVAL);
+        }
+        let mut dir = self.reopen_root()?;
+        let root_dev = match sys::fstat(dir) {
+            Ok(st) => st.dev,
+            Err(e) => {
+                sys::close_quiet(dir);
+                return Err(e);
+            }
+        };
+        for &c in parents {
+            if c == b"." {
+                continue;
+            }
+            if c == b".." {
+                sys::close_quiet(dir);
+                return Err(Errno::INVAL);
+            }
+            let next = match sys::open_dir_noxdev(dir, c, sys::o::RDONLY) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    sys::close_quiet(dir);
+                    return Err(e);
+                }
+            };
+            match sys::fstat(next) {
+                Ok(st) if st.dev == root_dev => {
+                    sys::close_quiet(dir);
+                    dir = next;
+                }
+                Ok(_) => {
+                    sys::close_quiet(next);
+                    sys::close_quiet(dir);
+                    return Err(Errno::XDEV);
+                }
+                Err(e) => {
+                    sys::close_quiet(next);
+                    sys::close_quiet(dir);
+                    return Err(e);
+                }
+            }
+        }
+        Ok((dir, leaf.to_vec(), root_dev))
+    }
+
     /// Calls `f(parent, name)` for what `path` names: once, or for each match
     /// if its components contain `*` or `?`.
     fn each(&self, path: &[u8], create: bool, follow_leaf: bool, f: &mut dyn FnMut(RawFd, &[u8]) -> Res<()>) -> Res<()> {
@@ -1167,13 +1224,7 @@ impl<'a> Run<'a> {
             .arg
             .clone()
             .unwrap_or_else(|| format!("/usr/share/factory/{}", it.path.trim_start_matches('/')));
-        let src_path = if !self.fs.root_path.is_empty() && !src_rel.starts_with(&self.fs.root_path) {
-            let rooted = format!("{}{src_rel}", self.fs.root_path);
-            if sys::lstat(rooted.as_bytes()).is_ok() { rooted } else { src_rel }
-        } else {
-            src_rel
-        };
-        let (src_dir, src_leaf) = match open_parent_raw(src_path.as_bytes()) {
+        let (src_dir, src_leaf, src_dev) = match self.fs.open_source_parent(src_rel.as_bytes()) {
             Ok(v) => v,
             Err(Errno::NOENT) => return Ok(()),
             Err(e) => return Err(e),
@@ -1189,6 +1240,10 @@ impl<'a> Run<'a> {
                 return Err(e);
             }
         };
+        if src_st.dev != src_dev {
+            sys::close_quiet(src_dir);
+            return Err(Errno::XDEV);
+        }
         let (dst_dir, dst_leaf) = match self.fs.open_parent(it.path.as_bytes(), true, false) {
             Ok(v) => v,
             Err(e) => {
@@ -1200,7 +1255,18 @@ impl<'a> Run<'a> {
         let res = if exists && !it.plus {
             Ok(())
         } else {
-            copy_entry_at(src_dir, &src_leaf, &src_st, dst_dir, &dst_leaf, it.mode, uid, gid, 0)
+            copy_entry_at(
+                src_dir,
+                &src_leaf,
+                &src_st,
+                dst_dir,
+                &dst_leaf,
+                it.mode,
+                uid,
+                gid,
+                src_dev,
+                0,
+            )
         };
         sys::close_quiet(src_dir);
         sys::close_quiet(dst_dir);
@@ -1212,24 +1278,25 @@ impl<'a> Run<'a> {
         let arg = it.arg.as_deref().ok_or(Errno::INVAL)?;
         let (major, minor) = parse_dev_arg(arg).ok_or(Errno::INVAL)?;
         let ty = if it.typ == b'c' { sys::S_IFCHR } else { sys::S_IFBLK };
+        let expected_rdev = sys::makedev(major, minor);
         let mode = it.mode.unwrap_or(0o600);
         let (dir, leaf) = self.fs.open_parent(it.path.as_bytes(), true, false)?;
         let r = (|| {
-            match sys::mknodat_dev(dir, &leaf, ty | mode, sys::makedev(major, minor)) {
+            match sys::mknodat_dev(dir, &leaf, ty | mode, expected_rdev) {
                 Ok(()) | Err(Errno::EXIST) => {}
                 Err(e) => return Err(e),
             }
             let st = sys::fstatat_in(dir, &leaf, sys::AT_SYMLINK_NOFOLLOW)?;
-            if st.mode & 0o170000 != ty {
+            if !dev_node_matches(&st, ty, expected_rdev) {
                 return Err(Errno::EXIST);
-            }
-            if let Some(m) = it.mode {
-                sys::fchmodat_in(dir, &leaf, m)?;
             }
             if uid.is_some() || gid.is_some() {
                 let u = uid.unwrap_or(u32::MAX);
                 let g = gid.unwrap_or(u32::MAX);
                 sys::fchownat(dir, &leaf, u, g, sys::AT_SYMLINK_NOFOLLOW)?;
+            }
+            if let Some(m) = it.mode {
+                sys::fchmodat_in(dir, &leaf, m)?;
             }
             Ok(())
         })();
@@ -1321,33 +1388,79 @@ impl<'a> Run<'a> {
     }
 }
 
-fn open_parent_raw(path: &[u8]) -> Res<(RawFd, Vec<u8>)> {
-    let mut dir = sys::open(b"/", sys::o::RDONLY | sys::o::DIRECTORY, 0)?;
-    let comps = split_path(path);
-    let Some((leaf, parents)) = comps.split_last() else {
-        sys::close_quiet(dir);
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_regular_file_at(
+    src_dir: RawFd,
+    src_name: &[u8],
+    src_st: &sys::Stat,
+    dst_dir: RawFd,
+    dst_name: &[u8],
+    root_mode: Option<u32>,
+    root_uid: Option<u32>,
+    root_gid: Option<u32>,
+) -> Res<()> {
+    use sys::o;
+    let sfd = sys::openat(
+        src_dir,
+        src_name,
+        o::RDONLY | o::NOFOLLOW | o::NONBLOCK | o::CLOEXEC,
+        0,
+    )?;
+    if !sys::fstat(sfd).is_ok_and(|st| st.is_regular()) {
+        sys::close_quiet(sfd);
         return Err(Errno::INVAL);
+    }
+    let mode = root_mode.unwrap_or(src_st.mode & 0o777);
+    let dfd = match sys::openat(
+        dst_dir,
+        dst_name,
+        o::WRONLY | o::CREAT | o::TRUNC | o::NOFOLLOW | o::NONBLOCK | o::CLOEXEC,
+        mode,
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            sys::close_quiet(sfd);
+            return Err(e);
+        }
     };
-    for &c in parents {
-        if c == b"." {
-            continue;
+    let dst_st = match sys::fstat(dfd) {
+        Ok(st) if st.is_regular() => st,
+        Ok(_) => {
+            sys::close_quiet(dfd);
+            sys::close_quiet(sfd);
+            return Err(Errno::EXIST);
         }
-        if c == b".." {
-            sys::close_quiet(dir);
-            return Err(Errno::INVAL);
+        Err(e) => {
+            sys::close_quiet(dfd);
+            sys::close_quiet(sfd);
+            return Err(e);
         }
-        match sys::openat(dir, c, sys::o::RDONLY | sys::o::DIRECTORY, 0) {
-            Ok(next) => {
-                sys::close_quiet(dir);
-                dir = next;
+    };
+    let mut buf = [0u8; 16 * 1024];
+    let mut res = Ok(());
+    loop {
+        match sys::read(sfd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = sys::write_all(dfd, &buf[..n]) {
+                    res = Err(e);
+                    break;
+                }
             }
+            Err(Errno::INTR) | Err(Errno::AGAIN) => {}
             Err(e) => {
-                sys::close_quiet(dir);
-                return Err(e);
+                res = Err(e);
+                break;
             }
         }
     }
-    Ok((dir, leaf.to_vec()))
+    if res.is_ok() {
+        res = adjust(dfd, &dst_st, root_mode.or(Some(mode)), root_uid, root_gid);
+    }
+    sys::close_quiet(dfd);
+    sys::close_quiet(sfd);
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1360,11 +1473,15 @@ fn copy_entry_at(
     root_mode: Option<u32>,
     root_uid: Option<u32>,
     root_gid: Option<u32>,
+    src_dev: u64,
     depth: u32,
 ) -> Res<()> {
     use sys::o;
     if depth >= MAX_FIX_DEPTH {
         return Err(Errno::NAMETOOLONG);
+    }
+    if src_st.dev != src_dev {
+        return if depth > 0 { Ok(()) } else { Err(Errno::XDEV) };
     }
     if src_st.is_symlink() {
         let Some(target) = sys::readlinkat(src_dir, src_name)? else { return Err(Errno::INVAL) };
@@ -1374,7 +1491,15 @@ fn copy_entry_at(
         }
     }
     if src_st.is_dir() {
-        let sfd = sys::open_dir_nofollow(src_dir, src_name, o::RDONLY)?;
+        let sfd = match sys::open_dir_noxdev(src_dir, src_name, o::RDONLY) {
+            Ok(fd) => fd,
+            Err(Errno::XDEV) if depth > 0 => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !sys::fstat(sfd).is_ok_and(|st| st.dev == src_dev) {
+            sys::close_quiet(sfd);
+            return if depth > 0 { Ok(()) } else { Err(Errno::XDEV) };
+        }
         let mode = root_mode.unwrap_or(src_st.mode & 0o777);
         let mk = match sys::mkdirat(dst_dir, dst_name, mode) {
             Ok(()) | Err(Errno::EXIST) => Ok(()),
@@ -1398,7 +1523,18 @@ fn copy_entry_at(
             let rd = sys::read_dir_each_fd(sfd, |child, _| {
                 match sys::fstatat_in(sfd, child, sys::AT_SYMLINK_NOFOLLOW) {
                     Ok(cst) => {
-                        if let Err(e) = copy_entry_at(sfd, child, &cst, dfd, child, None, None, None, depth + 1) {
+                        if let Err(e) = copy_entry_at(
+                            sfd,
+                            child,
+                            &cst,
+                            dfd,
+                            child,
+                            None,
+                            None,
+                            None,
+                            src_dev,
+                            depth + 1,
+                        ) {
                             if res.is_ok() {
                                 res = Err(e);
                             }
@@ -1423,43 +1559,15 @@ fn copy_entry_at(
         return res;
     }
     if src_st.is_regular() {
-        let sfd = sys::openat(src_dir, src_name, o::RDONLY | o::NOFOLLOW | o::NONBLOCK, 0)?;
-        let mode = root_mode.unwrap_or(src_st.mode & 0o777);
-        let dfd = match sys::openat(dst_dir, dst_name, o::WRONLY | o::CREAT | o::TRUNC | o::NOFOLLOW, mode) {
-            Ok(f) => f,
-            Err(e) => {
-                sys::close_quiet(sfd);
-                return Err(e);
-            }
-        };
-        let mut buf = [0u8; 16 * 1024];
-        let mut res = Ok(());
-        loop {
-            match sys::read(sfd, &mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(e) = sys::write_all(dfd, &buf[..n]) {
-                        res = Err(e);
-                        break;
-                    }
-                }
-                Err(Errno::INTR) => {}
-                Err(e) => {
-                    res = Err(e);
-                    break;
-                }
-            }
-        }
-        if res.is_ok() {
-            if let Ok(dst_st) = sys::fstat(dfd) {
-                res = adjust(dfd, &dst_st, root_mode.or(Some(mode)), root_uid, root_gid);
-            }
-        }
-        sys::close_quiet(dfd);
-        sys::close_quiet(sfd);
-        return res;
+        return copy_regular_file_at(
+            src_dir, src_name, src_st, dst_dir, dst_name, root_mode, root_uid, root_gid,
+        );
     }
     Ok(())
+}
+
+fn dev_node_matches(st: &sys::Stat, ty: u32, expected_rdev: u64) -> bool {
+    st.mode & 0o170000 == ty && st.rdev == expected_rdev
 }
 
 pub fn parse_dev_arg(arg: &str) -> Option<(u32, u32)> {
@@ -1553,10 +1661,15 @@ fn parse_acl_perm(s: &str) -> Option<u16> {
     Some(p)
 }
 
+const MAX_ACL_ENTRIES: usize = 64;
+
 fn parse_acl_args(arg: &str, root: &str) -> Option<AclPair> {
-    let mut access = Vec::new();
-    let mut default = Vec::new();
+    let mut access: Vec<AclEnt> = Vec::new();
+    let mut default: Vec<AclEnt> = Vec::new();
     for raw in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if access.len() + default.len() >= MAX_ACL_ENTRIES {
+            return None;
+        }
         let (is_def, spec) = if let Some(s) = raw.strip_prefix("d:").or_else(|| raw.strip_prefix("default:")) {
             (true, s)
         } else {
@@ -1591,11 +1704,11 @@ fn parse_acl_args(arg: &str, root: &str) -> Option<AclPair> {
             "o" | "other" => AclEnt { tag: ACL_OTHER, id: ACL_UNDEF_ID, perm },
             _ => return None,
         };
-        if is_def {
-            default.push(ent);
-        } else {
-            access.push(ent);
+        let target = if is_def { &mut default } else { &mut access };
+        if target.iter().any(|e| e.tag == ent.tag && e.id == ent.id) {
+            return None;
         }
+        target.push(ent);
     }
     Some(AclPair { access, default })
 }
@@ -2302,6 +2415,80 @@ h- /var/lib/machines - - - - +C
         assert_eq!(&blob[..4], &2u32.to_le_bytes());
         assert_eq!(blob.len(), 4 + 5 * 8);
         assert!(!users.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_tree_respects_root_blocks_symlinks_mounts_and_bounds_acls() {
+        let root = tmp("copy-sec");
+        let host_probe = tmp("copy-host-probe");
+        std::fs::write(format!("{host_probe}/secret"), "host-secret\n").unwrap();
+        std::fs::create_dir_all(format!("{root}/etc")).unwrap();
+        std::fs::create_dir_all(format!("{root}/usr/share/factory")).unwrap();
+        std::fs::write(
+            format!("{root}/etc/passwd"),
+            "root:x:0:0::/root:/bin/sh\ndbus:x:81:0::/:/sbin/nologin\n",
+        )
+        .unwrap();
+        std::fs::write(format!("{root}/etc/group"), "root:x:0:\n").unwrap();
+
+        // H14: `--root` must not fall back to host path outside root, must reject `..`,
+        // and must refuse source directory symlinks or cross-mount traversal.
+        let conf_host_fallback = format!("C /etc/leak 0644 - - - {host_probe}/secret\n");
+        let errs = apply(&conf_host_fallback, &root, true, false);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(!std::path::Path::new(&format!("{root}/etc/leak")).exists());
+
+        std::os::unix::fs::symlink(
+            &host_probe,
+            format!("{root}/usr/share/factory/symdir"),
+        )
+        .unwrap();
+        let errs2 = apply(
+            "C /etc/fromsym 0644 - - - /usr/share/factory/symdir/secret\n",
+            &root,
+            true,
+            false,
+        );
+        assert!(!errs2.is_empty());
+        assert!(!std::path::Path::new(&format!("{root}/etc/fromsym")).exists());
+
+        std::fs::create_dir_all(format!("{root}/usr/share/factory/src/mnt")).unwrap();
+        std::fs::write(format!("{root}/usr/share/factory/src/ok"), "ok\n").unwrap();
+        let did_bind = sys::private_mount_ns()
+            && bind_outside(&root, "/usr/share/factory/src/mnt");
+        let errs3 = apply(
+            "C /etc/copied 0755 - - - /usr/share/factory/src\n",
+            &root,
+            true,
+            false,
+        );
+        if did_bind {
+            let _ = sys::umount2(format!("{root}/usr/share/factory/src/mnt").as_bytes(), 0);
+            assert!(!std::path::Path::new(&format!("{root}/etc/copied/mnt/precious")).exists());
+        }
+        assert!(errs3.is_empty(), "{errs3:?}");
+        assert_eq!(std::fs::read_to_string(format!("{root}/etc/copied/ok")).unwrap(), "ok\n");
+
+        let fs = Fs::open(&root).unwrap();
+        assert_eq!(fs.open_source_parent(b"/usr/share/factory/.."), Err(Errno::INVAL));
+
+        // M9: bounded/deduped ACLs & c/b rdev checks.
+        assert!(parse_acl_args("u:dbus:r-x,u:dbus:rw-", &root).is_none());
+        let mut many = String::from("u:root:rwx");
+        for _ in 0..64 {
+            many.push_str(",u:dbus:r-x");
+        }
+        assert!(parse_acl_args(&many, &root).is_none());
+
+        let mut dev_st: sys::Stat = unsafe { core::mem::zeroed() };
+        dev_st.mode = sys::S_IFCHR | 0o600;
+        dev_st.rdev = sys::makedev(1, 3);
+        assert!(dev_node_matches(&dev_st, sys::S_IFCHR, sys::makedev(1, 3)));
+        assert!(!dev_node_matches(&dev_st, sys::S_IFCHR, sys::makedev(1, 5)));
+        assert!(!dev_node_matches(&dev_st, sys::S_IFBLK, sys::makedev(1, 3)));
+
+        let _ = std::fs::remove_dir_all(&host_probe);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

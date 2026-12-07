@@ -128,6 +128,15 @@ pub fn parse_sysusers(text: &str) -> Result<Vec<Rule>, String> {
                 if !valid_acct_name(&name) {
                     return Err(format!("line {}: invalid user name '{name}'", lineno + 1));
                 }
+                if !valid_passwd_field(&gecos)
+                    || !valid_passwd_field(&home)
+                    || !valid_passwd_field(&shell)
+                {
+                    return Err(format!(
+                        "line {}: invalid passwd field for '{name}'",
+                        lineno + 1
+                    ));
+                }
                 rules.push(Rule::User {
                     name,
                     id: id_opt,
@@ -172,7 +181,15 @@ pub fn parse_sysusers(text: &str) -> Result<Vec<Rule>, String> {
 
 #[cold]
 fn valid_acct_name(s: &str) -> bool {
-    !s.is_empty() && !s.contains(':') && !s.contains('\n') && !s.contains('\0') && !s.contains(',')
+    !s.is_empty()
+        && !s
+            .bytes()
+            .any(|b| matches!(b, b':' | b'\n' | b'\r' | b'\0' | b',') || b.is_ascii_whitespace())
+}
+
+#[cold]
+fn valid_passwd_field(s: &str) -> bool {
+    !s.bytes().any(|b| matches!(b, b':' | b'\n' | b'\r' | b'\0'))
 }
 
 #[derive(Clone, Debug)]
@@ -473,8 +490,10 @@ impl AcctDb {
             let gid_str = format!("{gid}");
             self.add_group(name, Some(&gid_str), range)?;
         }
-        let gecos_clean = gecos.replace(':', " ");
-        let raw = format!("{name}:x:{uid}:{gid}:{gecos_clean}:{home}:{shell}");
+        if !valid_passwd_field(gecos) || !valid_passwd_field(home) || !valid_passwd_field(shell) {
+            return Err(format!("invalid passwd field for user '{name}'"));
+        }
+        let raw = format!("{name}:x:{uid}:{gid}:{gecos}:{home}:{shell}");
         self.passwd.push(PasswdLine {
             name: name.to_string(),
             uid,
@@ -630,17 +649,37 @@ impl AcctDb {
 #[cold]
 fn write_atomic(etc_dfd: RawFd, name: &str, data: &[u8], default_mode: u32) -> Result<(), String> {
     let mode = match sys::fstatat_in(etc_dfd, name.as_bytes(), sys::AT_SYMLINK_NOFOLLOW) {
-        Ok(st) => st.mode & 0o777,
-        Err(_) => default_mode,
+        Ok(st) if st.is_regular() => st.mode & 0o777,
+        Ok(_) => return Err(format!("/etc/{name} is not a regular file")),
+        Err(Errno::NOENT) => default_mode,
+        Err(e) => return Err(format!("stat /etc/{name}: {e}")),
     };
-    let tmp = format!(".{name}.tmp.{}", sys::getpid());
-    let fd = sys::openat(
-        etc_dfd,
-        tmp.as_bytes(),
-        sys::o::WRONLY | sys::o::CREAT | sys::o::TRUNC | sys::o::NOFOLLOW,
-        mode,
-    )
-    .map_err(|e| format!("create /etc/{tmp}: {e}"))?;
+    let pid = sys::getpid();
+    let mut tmp = String::new();
+    let mut fd: Option<RawFd> = None;
+    for attempt in 0..32u32 {
+        tmp = if attempt == 0 {
+            format!(".{name}.tmp.{pid}")
+        } else {
+            format!(".{name}.tmp.{pid}.{attempt}")
+        };
+        match sys::openat(
+            etc_dfd,
+            tmp.as_bytes(),
+            sys::o::WRONLY | sys::o::CREAT | sys::o::EXCL | sys::o::NOFOLLOW | sys::o::CLOEXEC,
+            mode,
+        ) {
+            Ok(f) => {
+                fd = Some(f);
+                break;
+            }
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(format!("create /etc/{tmp}: {e}")),
+        }
+    }
+    let Some(fd) = fd else {
+        return Err(format!("create /etc/{name} temp file: too many collisions"));
+    };
 
     let wr = (|| -> sys::Res<()> {
         sys::write_all(fd, data)?;
@@ -656,6 +695,41 @@ fn write_atomic(etc_dfd: RawFd, name: &str, data: &[u8], default_mode: u32) -> R
             Err(format!("write /etc/{name}: {e}"))
         }
     }
+}
+
+struct PwdLock {
+    fd: RawFd,
+}
+
+impl Drop for PwdLock {
+    #[cold]
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            let _ = sys::flock(self.fd, sys::LOCK_UN);
+            sys::close_quiet(self.fd);
+            self.fd = -1;
+        }
+    }
+}
+
+#[cold]
+fn acquire_pwd_lock(root: &str) -> Result<PwdLock, String> {
+    let etc = format!("{root}/etc");
+    let etc_dfd = sys::open_dir_nofollow(sys::AT_FDCWD, etc.as_bytes(), sys::o::RDONLY)
+        .map_err(|e| format!("open {etc}: {e}"))?;
+    let lock_res = sys::openat(
+        etc_dfd,
+        b".pwd.lock",
+        sys::o::CREAT | sys::o::RDWR | sys::o::NOFOLLOW | sys::o::CLOEXEC,
+        0o600,
+    );
+    sys::close_quiet(etc_dfd);
+    let lfd = lock_res.map_err(|e| format!("open {etc}/.pwd.lock: {e}"))?;
+    if let Err(e) = sys::flock(lfd, sys::LOCK_EX) {
+        sys::close_quiet(lfd);
+        return Err(format!("flock {etc}/.pwd.lock: {e}"));
+    }
+    Ok(PwdLock { fd: lfd })
 }
 
 #[cold]
@@ -726,24 +800,15 @@ pub fn run(args: &[&str]) -> i32 {
         return 0;
     }
 
-    let lock_path = format!("{root}/etc/.pwd.lock");
-    let lock_fd = sys::open(
-        lock_path.as_bytes(),
-        sys::o::WRONLY | sys::o::CREAT | sys::o::CLOEXEC,
-        0o600,
-    );
-    if let Ok(lfd) = lock_fd {
-        if let Err(e) = sys::flock(lfd, sys::LOCK_EX) {
-            print(
-                2,
-                format!("graninit: sysusers: flock {lock_path}: {e}\n").as_bytes(),
-            );
-            sys::close_quiet(lfd);
+    let _lock = match acquire_pwd_lock(&root) {
+        Ok(l) => l,
+        Err(e) => {
+            print(2, format!("graninit: sysusers: {e}\n").as_bytes());
             return 1;
         }
-    }
+    };
 
-    let exit_code = match AcctDb::load(&root) {
+    match AcctDb::load(&root) {
         Ok(mut db) => match db.apply_rules(&rules) {
             Ok(()) => match db.write_all(&root) {
                 Ok(()) => 0,
@@ -761,13 +826,7 @@ pub fn run(args: &[&str]) -> i32 {
             print(2, format!("graninit: sysusers: {e}\n").as_bytes());
             1
         }
-    };
-
-    if let Ok(lfd) = lock_fd {
-        let _ = sys::flock(lfd, sys::LOCK_UN);
-        sys::close_quiet(lfd);
     }
-    exit_code
 }
 
 #[cfg(test)]
@@ -844,5 +903,47 @@ mod tests {
                 std::fs::Permissions::from_mode(0o600),
             );
         }
+    }
+
+    #[test]
+    fn pwd_lock_fails_closed_on_symlink_and_rejects_bad_passwd_fields() {
+        let t = crate::paths::tests::Tree::new("sysusers-sec");
+        t.file("etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
+        t.file("etc/group", "root:x:0:\n");
+        t.file("etc/shadow", "root:*:19000::::::\n");
+        t.file("etc/gshadow", "root:::\n");
+        std::os::unix::fs::symlink("/tmp/evil-lock", format!("{}/etc/.pwd.lock", t.root)).unwrap();
+        t.file("usr/lib/sysusers.d/app.conf", "u app - \"App\" / /sbin/nologin\n");
+
+        // H13: pre-existing symlink at /etc/.pwd.lock must fail closed without touching /etc/passwd.
+        assert_eq!(run(&["--root", &t.root]), 1);
+        let pw = std::fs::read_to_string(format!("{}/etc/passwd", t.root)).unwrap();
+        assert!(!pw.contains("app:"), "wrote passwd unlocked: {pw}");
+
+        // M8: invalid fields (colon / CR / whitespace) rejected cleanly.
+        assert!(!valid_acct_name("bad\rname"));
+        assert!(!valid_acct_name("bad name"));
+        assert!(parse_sysusers("u foo - \"gecos:with:colon\" / /sbin/nologin\n").is_err());
+        assert!(parse_sysusers("u foo - \"ok\" \"/home/bad:dir\" /sbin/nologin\n").is_err());
+        assert!(parse_sysusers("u foo - \"ok\" / \"/bin/sh\r\"\n").is_err());
+
+        // M8: write_atomic refuses non-regular target and avoids colliding temp file.
+        let etc_dfd = sys::open_dir_nofollow(
+            sys::AT_FDCWD,
+            format!("{}/etc", t.root).as_bytes(),
+            sys::o::RDONLY,
+        )
+        .unwrap();
+        let pid = sys::getpid();
+        std::os::unix::fs::symlink(
+            "/tmp/clobber",
+            format!("{}/etc/.passwd.tmp.{pid}", t.root),
+        )
+        .unwrap();
+        assert!(write_atomic(etc_dfd, "passwd", b"root:x:0:0:root:/root:/bin/bash\n", 0o644).is_ok());
+
+        std::os::unix::fs::symlink("/tmp/target", format!("{}/etc/symtarget", t.root)).unwrap();
+        assert!(write_atomic(etc_dfd, "symtarget", b"x", 0o644).is_err());
+        sys::close_quiet(etc_dfd);
     }
 }

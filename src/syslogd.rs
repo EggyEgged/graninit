@@ -190,6 +190,17 @@ fn parse_journal_datagram(raw: &[u8]) -> Option<LogRecord> {
 }
 
 #[cold]
+fn push_sanitized(dst: &mut String, s: &str) {
+    for ch in s.chars() {
+        if ch == '\n' || ch == '\r' || ch == '\0' {
+            dst.push(' ');
+        } else {
+            dst.push(ch);
+        }
+    }
+}
+
+#[cold]
 pub fn format_log_line(rec: &LogRecord) -> String {
     let mut line = String::new();
     if let Some(pri) = rec.priority {
@@ -198,16 +209,10 @@ pub fn format_log_line(rec: &LogRecord) -> String {
         line.push_str("> ");
     }
     if let Some(ref tag) = rec.tag {
-        line.push_str(tag);
+        push_sanitized(&mut line, tag);
         line.push_str(": ");
     }
-    for &b in rec.message.as_bytes() {
-        if b == b'\n' || b == b'\r' {
-            line.push(' ');
-        } else {
-            line.push(b as char);
-        }
-    }
+    push_sanitized(&mut line, &rec.message);
     line.push('\n');
     line
 }
@@ -233,15 +238,21 @@ impl Drop for RotatingLog {
 
 impl RotatingLog {
     #[cold]
-    pub fn open(dir: &str, max_bytes: u64, keep: usize) -> Result<Self, Errno> {
-        sys::mkdirs_nofollow(dir.as_bytes(), 0o755, None)?;
+    fn open_active(dir: &str) -> Result<(RawFd, u64), Errno> {
         let path = format!("{dir}/{LOG_FILENAME}");
         let fd = sys::open(
             path.as_bytes(),
-            sys::o::WRONLY | sys::o::CREAT | sys::o::APPEND | sys::o::NOFOLLOW,
+            sys::o::WRONLY | sys::o::CREAT | sys::o::APPEND | sys::o::NOFOLLOW | sys::o::CLOEXEC,
             0o640,
         )?;
         let size = sys::fstat(fd).map(|s| s.size).unwrap_or(0);
+        Ok((fd, size))
+    }
+
+    #[cold]
+    pub fn open(dir: &str, max_bytes: u64, keep: usize) -> Result<Self, Errno> {
+        sys::mkdirs_nofollow(dir.as_bytes(), 0o755, None)?;
+        let (fd, size) = Self::open_active(dir)?;
         Ok(Self {
             dir: dir.to_string(),
             fd,
@@ -253,33 +264,37 @@ impl RotatingLog {
 
     #[cold]
     fn rotate(&mut self) -> Result<(), Errno> {
-        if self.fd >= 0 {
-            sys::close_quiet(self.fd);
-            self.fd = -1;
-        }
-        let oldest = format!("{}/{LOG_FILENAME}.{}", self.dir, self.keep);
-        let _ = sys::unlink(oldest.as_bytes());
-        for i in (1..self.keep).rev() {
-            let src = format!("{}/{LOG_FILENAME}.{i}", self.dir);
-            let dst = format!("{}/{LOG_FILENAME}.{}", self.dir, i + 1);
-            let _ = sys::rename(src.as_bytes(), dst.as_bytes());
-        }
         let active = format!("{}/{LOG_FILENAME}", self.dir);
         let first = format!("{}/{LOG_FILENAME}.1", self.dir);
-        let _ = sys::rename(active.as_bytes(), first.as_bytes());
-
-        self.fd = sys::open(
-            active.as_bytes(),
-            sys::o::WRONLY | sys::o::CREAT | sys::o::APPEND | sys::o::NOFOLLOW,
-            0o640,
-        )?;
-        self.size = 0;
+        if sys::exists(active.as_bytes()) {
+            let oldest = format!("{}/{LOG_FILENAME}.{}", self.dir, self.keep);
+            let _ = sys::unlink(oldest.as_bytes());
+            for i in (1..self.keep).rev() {
+                let src = format!("{}/{LOG_FILENAME}.{i}", self.dir);
+                let dst = format!("{}/{LOG_FILENAME}.{}", self.dir, i + 1);
+                let _ = sys::rename(src.as_bytes(), dst.as_bytes());
+            }
+            sys::rename(active.as_bytes(), first.as_bytes())?;
+        }
+        let old_fd = self.fd;
+        if old_fd >= 0 {
+            sys::close_quiet(old_fd);
+            self.fd = -1;
+        }
+        let (new_fd, new_size) = Self::open_active(&self.dir)?;
+        self.fd = new_fd;
+        self.size = new_size;
         Ok(())
     }
 
     #[cold]
     pub fn write_record(&mut self, rec: &LogRecord) -> Result<(), Errno> {
         let line = format_log_line(rec);
+        if self.fd < 0 {
+            let (fd, sz) = Self::open_active(&self.dir)?;
+            self.fd = fd;
+            self.size = sz;
+        }
         if self.size.saturating_add(line.len() as u64) >= self.max_bytes && self.size > 0 {
             self.rotate()?;
         }
@@ -289,9 +304,11 @@ impl RotatingLog {
     }
 }
 
+const MAX_DRAIN_PER_TICK: usize = 64;
+
 #[cold]
 fn drain_socket(sock_fd: RawFd, log: &mut RotatingLog, buf: &mut [u8]) {
-    loop {
+    for _ in 0..MAX_DRAIN_PER_TICK {
         match sys::recv(sock_fd, buf) {
             Ok(0) => {
                 // Datagram sockets can deliver zero-length messages, or treat EOF/AGAIN safely.
@@ -400,7 +417,12 @@ pub fn run(args: &[&str]) -> i32 {
     let mut buf = [0u8; 65536];
     let mut sigbuf = [0u8; 128];
 
-    while let Ok(n) = sys::epoll_wait(epfd, &mut events, -1) {
+    loop {
+        let n = match sys::epoll_wait(epfd, &mut events, -1) {
+            Ok(n) => n,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        };
         let mut quit = false;
         for ev in &events[..n] {
             if ev.data == u64::MAX {
@@ -468,5 +490,17 @@ mod tests {
         }
         let rot1 = format!("{log_dir}/syslog.log.1");
         assert!(sys::stat(rot1.as_bytes()).is_ok());
+
+        // H16: simulate failed reopen leaving fd = -1 and verify subsequent write recovers.
+        sys::close_quiet(rl.fd);
+        rl.fd = -1;
+        rl.write_record(&LogRecord {
+            priority: Some(6),
+            tag: Some(String::from("tag\r\ninj")),
+            message: String::from("héllo\nworld"),
+        })
+        .unwrap();
+        let active = std::fs::read_to_string(format!("{log_dir}/syslog.log")).unwrap();
+        assert!(active.contains("<6> tag  inj: héllo world\n"), "{active}");
     }
 }

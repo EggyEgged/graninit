@@ -268,6 +268,41 @@ pub fn pick_fallback_binary<'a>(
     None
 }
 
+const FALLBACK_ENV_PREFIX: &[u8] = b"GRANINIT_SYSTEMCTL_FALLBACK=";
+const FALLBACK_ENV_KV: &[u8] = b"GRANINIT_SYSTEMCTL_FALLBACK=1\0";
+const FALLBACK_DEFAULT_ARGV0: &[u8] = b"systemctl\0";
+const MAX_CTL_ARGS: usize = 63;
+const MAX_CTL_WIRE_BYTES: usize = 16 << 10;
+
+unsafe fn cstr_bytes<'a>(ptr: *const u8, max_len: usize) -> &'a [u8] {
+    if ptr.is_null() {
+        return &[];
+    }
+    let mut len = 0usize;
+    while len < max_len {
+        if unsafe { *ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
+fn prepare_fallback_env(ep: &mut Vec<*const u8>, self_stat_present: bool) -> bool {
+    if !self_stat_present {
+        let already = ep
+            .iter()
+            .copied()
+            .filter(|p| !p.is_null())
+            .any(|p| unsafe { cstr_bytes(p, 4096) }.starts_with(FALLBACK_ENV_PREFIX));
+        if already {
+            return false;
+        }
+        ep.push(FALLBACK_ENV_KV.as_ptr());
+    }
+    true
+}
+
 fn fallback_exec(stack: *const usize, argv: &[String]) -> i32 {
     let self_stat = sys::stat(b"/proc/self/exe")
         .ok()
@@ -284,9 +319,13 @@ fn fallback_exec(stack: *const usize, argv: &[String]) -> i32 {
     let (argv_ptrs, envp_ptrs, _arg_bufs): (Vec<*const u8>, Vec<*const u8>, Vec<Vec<u8>>) =
         if !stack.is_null() {
             let argc = unsafe { *stack };
-            let mut ap: Vec<*const u8> = Vec::with_capacity(argc.saturating_add(1));
-            for i in 0..argc.min(4096) {
-                ap.push(unsafe { *stack.add(1 + i) } as *const u8);
+            let mut ap: Vec<*const u8> = Vec::with_capacity(argc.min(4096).saturating_add(2));
+            if argc == 0 {
+                ap.push(FALLBACK_DEFAULT_ARGV0.as_ptr());
+            } else {
+                for i in 0..argc.min(4096) {
+                    ap.push(unsafe { *stack.add(1 + i) } as *const u8);
+                }
             }
             ap.push(core::ptr::null());
             let mut ep: Vec<*const u8> = Vec::new();
@@ -299,6 +338,10 @@ fn fallback_exec(stack: *const usize, argv: &[String]) -> i32 {
                 ep.push(ptr);
                 p = unsafe { p.add(1) };
             }
+            if !prepare_fallback_env(&mut ep, self_stat.is_some()) {
+                err("systemctl: refusing self-exec fallback loop without /proc\n");
+                return 1;
+            }
             ep.push(core::ptr::null());
             (ap, ep, Vec::new())
         } else {
@@ -309,11 +352,16 @@ fn fallback_exec(stack: *const usize, argv: &[String]) -> i32 {
                 ab.push(b);
             }
             if ab.is_empty() {
-                ab.push(b"systemctl\0".to_vec());
+                ab.push(FALLBACK_DEFAULT_ARGV0.to_vec());
             }
             let mut ap: Vec<*const u8> = ab.iter().map(|b| b.as_ptr()).collect();
             ap.push(core::ptr::null());
-            let ep = vec![core::ptr::null()];
+            let mut ep = Vec::new();
+            if !prepare_fallback_env(&mut ep, self_stat.is_some()) {
+                err("systemctl: refusing self-exec fallback loop without /proc\n");
+                return 1;
+            }
+            ep.push(core::ptr::null());
             (ap, ep, ab)
         };
 
@@ -547,7 +595,29 @@ fn make_admin_ctx(user: bool, env: &[(String, String)]) -> Result<admin::Ctx, St
     Ok(admin::Ctx::user(&dirs.config, &dirs.runtime, env))
 }
 
+pub fn is_valid_unit_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 512
+        && !name
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'/')
+        && !name.contains("..")
+}
+
+fn validate_unit_names(units: &[String]) -> Result<(), i32> {
+    for u in units {
+        if !is_valid_unit_name(u) {
+            err(&format!("systemctl: invalid unit name '{u}'\n"));
+            return Err(1);
+        }
+    }
+    Ok(())
+}
+
 fn query_unit(name: &str, ctl_path: &[u8]) -> Result<Option<UnitRow>, i32> {
+    if !is_valid_unit_name(name) {
+        return Ok(None);
+    }
     let req = format!("status {name}");
     let reply = match client::ask(&req, ctl_path) {
         Ok(r) => r,
@@ -568,16 +638,24 @@ fn query_unit(name: &str, ctl_path: &[u8]) -> Result<Option<UnitRow>, i32> {
 }
 
 fn send_ctl_verb(verb: &str, args: &[String], ctl_path: &[u8], quiet: bool) -> i32 {
+    let max_arg_len = if verb == "import-env" {
+        crate::manager::MAX_IMPORTED_VALUE + 160
+    } else {
+        512
+    };
     let mut req = String::from(verb);
     for a in args {
-        if a.len() > 512 || a.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        if a.is_empty()
+            || a.len() > max_arg_len
+            || a.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
             err(&format!("systemctl: invalid argument '{a}'\n"));
             return 1;
         }
         req.push(' ');
         req.push_str(a);
     }
-    if req.len() >= 16 << 10 {
+    if req.len() >= MAX_CTL_WIRE_BYTES {
         err("systemctl: request too long\n");
         return 1;
     }
@@ -632,6 +710,9 @@ fn dispatch(cmd: &ParsedCmd, ctl_path: &[u8], env: &[(String, String)]) -> i32 {
                 return 2;
             }
             let units = norm_args(&cmd.args);
+            if let Err(rc) = validate_unit_names(&units) {
+                return rc;
+            }
             send_ctl_verb(&cmd.verb, &units, ctl_path, cmd.quiet)
         }
         "try-restart" | "condrestart" => {
@@ -640,6 +721,9 @@ fn dispatch(cmd: &ParsedCmd, ctl_path: &[u8], env: &[(String, String)]) -> i32 {
                 return 2;
             }
             let units = norm_args(&cmd.args);
+            if let Err(rc) = validate_unit_names(&units) {
+                return rc;
+            }
             let mut rc = 0;
             for u in units {
                 match query_unit(&u, ctl_path) {
@@ -662,6 +746,9 @@ fn dispatch(cmd: &ParsedCmd, ctl_path: &[u8], env: &[(String, String)]) -> i32 {
             }
             let try_only = cmd.verb == "try-reload-or-restart";
             let units = norm_args(&cmd.args);
+            if let Err(rc) = validate_unit_names(&units) {
+                return rc;
+            }
             let mut rc = 0;
             for u in units {
                 match query_unit(&u, ctl_path) {
@@ -702,6 +789,10 @@ fn dispatch(cmd: &ParsedCmd, ctl_path: &[u8], env: &[(String, String)]) -> i32 {
         "list-units" => cmd_list_units(cmd, ctl_path),
         "list-unit-files" => cmd_list_unit_files(cmd, env),
         "enable" | "disable" | "mask" | "unmask" | "cat" | "edit" => {
+            let units = norm_args(&cmd.args);
+            if let Err(rc) = validate_unit_names(&units) {
+                return rc;
+            }
             let ctx = match make_admin_ctx(cmd.user, env) {
                 Ok(c) => c,
                 Err(e) => {
@@ -709,7 +800,6 @@ fn dispatch(cmd: &ParsedCmd, ctl_path: &[u8], env: &[(String, String)]) -> i32 {
                     return 1;
                 }
             };
-            let units = norm_args(&cmd.args);
             let mut admin_args: Vec<&str> = Vec::new();
             if cmd.now && matches!(cmd.verb.as_str(), "enable" | "disable" | "mask") {
                 admin_args.push("--now");
@@ -884,6 +974,10 @@ fn cmd_is_enabled(cmd: &ParsedCmd, units: &[String], env: &[(String, String)]) -
     };
     let mut all_enabled = true;
     for u in units {
+        if !is_valid_unit_name(u) {
+            err(&format!("systemctl: invalid unit name '{u}'\n"));
+            return 1;
+        }
         match loaded.units.iter().find(|cfg| cfg.name == *u) {
             Some(cfg) if cfg.masked => {
                 all_enabled = false;
@@ -1108,6 +1202,29 @@ fn is_wire_safe_env_pair(k: &str, v: &str) -> bool {
         && !v.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
+fn batch_import_env_packets(pairs: &[String]) -> Vec<Vec<String>> {
+    const VERB_LEN: usize = "import-env".len();
+    let mut packets: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut cur_bytes = VERB_LEN;
+    for p in pairs {
+        let add = 1 + p.len();
+        if !cur.is_empty()
+            && (cur.len() >= MAX_CTL_ARGS || cur_bytes + add >= MAX_CTL_WIRE_BYTES)
+        {
+            packets.push(cur);
+            cur = Vec::new();
+            cur_bytes = VERB_LEN;
+        }
+        cur_bytes += add;
+        cur.push(p.clone());
+    }
+    if !cur.is_empty() {
+        packets.push(cur);
+    }
+    packets
+}
+
 fn cmd_import_environment(cmd: &ParsedCmd, ctl_path: &[u8], env: &[(String, String)]) -> i32 {
     if !cmd.user {
         err("systemctl: import-environment is only supported with --user\n");
@@ -1153,7 +1270,13 @@ fn cmd_import_environment(cmd: &ParsedCmd, ctl_path: &[u8], env: &[(String, Stri
             return 0;
         }
     }
-    send_ctl_verb("import-env", &pairs, ctl_path, cmd.quiet)
+    for packet in batch_import_env_packets(&pairs) {
+        let rc = send_ctl_verb("import-env", &packet, ctl_path, cmd.quiet);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    0
 }
 
 fn cmd_unset_environment(cmd: &ParsedCmd, ctl_path: &[u8]) -> i32 {
@@ -1370,5 +1493,83 @@ mod tests {
         assert!(is_wire_safe_env_pair("WAYLAND_DISPLAY", "wayland-0"));
         assert!(!is_wire_safe_env_pair("1BAD", "x"));
         assert!(!is_wire_safe_env_pair("HAS_SPACE", "a b"));
+    }
+
+    #[test]
+    fn unit_name_validation_blocks_dot_service_and_smuggling() {
+        assert!(!is_valid_unit_name(&normalize_unit(".service", None)));
+        assert!(!is_valid_unit_name("dbus logind"));
+        assert!(!is_valid_unit_name("foo/bar"));
+        assert!(!is_valid_unit_name("foo..bar"));
+        assert!(!is_valid_unit_name("a\x7fb"));
+        assert!(!is_valid_unit_name(&"x".repeat(513)));
+        assert!(is_valid_unit_name("dbus"));
+        assert!(is_valid_unit_name("multi-user.target"));
+
+        assert_eq!(query_unit("", b"/nonexistent/graninit.ctl"), Ok(None));
+        assert_eq!(
+            query_unit("dbus logind", b"/nonexistent/graninit.ctl"),
+            Ok(None)
+        );
+        assert_eq!(validate_unit_names(&["".to_string()]), Err(1));
+        assert_eq!(validate_unit_names(&["dbus logind".to_string()]), Err(1));
+
+        let bad_cmd = parse_args(&["is-active", ".service"]).unwrap();
+        let bad_units: Vec<String> = bad_cmd
+            .args
+            .iter()
+            .map(|s| normalize_unit(s, None))
+            .collect();
+        assert_eq!(
+            cmd_is_active(&bad_cmd, &bad_units, b"/nonexistent/graninit.ctl"),
+            4
+        );
+    }
+
+    #[test]
+    fn import_env_batches_respect_arg_and_wire_caps() {
+        let mut pairs = Vec::new();
+        for i in 0..64 {
+            pairs.push(format!("V{i}=val"));
+        }
+        let packets = batch_import_env_packets(&pairs);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].len(), 63);
+        assert_eq!(packets[1].len(), 1);
+
+        let large_val = "x".repeat(4096);
+        let large_pair = format!("LS_COLORS={large_val}");
+        assert!(large_pair.len() > 512);
+        assert!(large_pair.len() <= crate::manager::MAX_IMPORTED_VALUE + 160);
+        let big_pairs = vec![large_pair; 5];
+        let big_packets = batch_import_env_packets(&big_pairs);
+        assert!(big_packets.len() >= 2);
+        for pkt in &big_packets {
+            assert!(pkt.len() <= MAX_CTL_ARGS);
+            let wire_len = "import-env".len() + pkt.iter().map(|s| 1 + s.len()).sum::<usize>();
+            assert!(wire_len < MAX_CTL_WIRE_BYTES);
+        }
+
+        assert_eq!(
+            send_ctl_verb("start", &["a".repeat(513)], b"/nonexistent/graninit.ctl", true),
+            1
+        );
+    }
+
+    #[test]
+    fn procless_fallback_guards_loop_and_empty_argv0() {
+        let mut env_ptrs = vec![b"PATH=/usr/bin\0".as_ptr()];
+        assert!(prepare_fallback_env(&mut env_ptrs, false));
+        assert_eq!(env_ptrs.len(), 2);
+        assert!(!prepare_fallback_env(&mut env_ptrs, false));
+        assert!(prepare_fallback_env(&mut env_ptrs, true));
+
+        let fake_stack: [usize; 3] = [0, 0, 0];
+        let argc = fake_stack[0];
+        let mut ap: Vec<*const u8> = Vec::new();
+        if argc == 0 {
+            ap.push(FALLBACK_DEFAULT_ARGV0.as_ptr());
+        }
+        assert_eq!(unsafe { cstr_bytes(ap[0], 32) }, b"systemctl");
     }
 }

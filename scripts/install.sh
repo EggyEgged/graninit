@@ -35,6 +35,23 @@ OS_RELEASE="${OS_RELEASE:-$ROOT/etc/os-release}"
 KERNEL_RELEASE="${KERNEL_RELEASE:-$(uname -r)}"
 # What the kernel command line names: the path as seen on the target system.
 INIT_PATH="${PREFIX#"$ROOT"}/sbin/graninit"
+# Reject unsafe paths so generated hooks/awk/systemd entries stay shell-safe.
+valid_init_path() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        ""|*[!A-Za-z0-9._/@+-]*|*/../*|*/..) return 1 ;;
+    esac
+    return 0
+}
+
+if ! valid_init_path "$INIT_PATH"; then
+    echo "unsafe INIT_PATH: $INIT_PATH" >&2
+    exit 2
+fi
+
 DO_IMPORT=0
 DO_DESKTOP=0
 ADD_BOOT_ENTRY=0
@@ -169,12 +186,17 @@ uninstall_graninit() {
 
     for cmd in init $POWER_CMDS; do
         bak="$SBIN/$cmd.pre-graninit"
+        cur="$SBIN/$cmd"
         if [ -e "$bak" ] || [ -L "$bak" ]; then
-            mv -f "$bak" "$SBIN/$cmd"
-            echo "restored $SBIN/$cmd from $bak"
-        elif is_graninit_link "$SBIN/$cmd"; then
-            rm -f "$SBIN/$cmd"
-            echo "removed $SBIN/$cmd"
+            if { [ ! -e "$cur" ] && [ ! -L "$cur" ]; } || is_graninit_link "$cur"; then
+                mv -f "$bak" "$cur"
+                echo "restored $cur from $bak"
+            else
+                echo "note: keeping non-graninit $cur (leaving backup $bak)"
+            fi
+        elif is_graninit_link "$cur"; then
+            rm -f "$cur"
+            echo "removed $cur"
         fi
     done
     if [ -e "$SBIN/halt.runit" ] && [ ! -e "$SBIN/halt" ] && [ ! -L "$SBIN/halt" ]; then
@@ -223,11 +245,11 @@ if [ "$SYSTEMCTL_SHIM" -eq 1 ]; then
     echo "installed systemctl shim $PREFIX/bin/systemctl -> ../sbin/graninit"
 fi
 
-# Returns 0 when SELinux is configured and not disabled on the target root.
+# Returns 0 only when SELinux is explicitly enforcing or permissive on the target root.
 selinux_enabled() {
     cfg="$ROOT/etc/selinux/config"
     [ -f "$cfg" ] || return 1
-    ! grep -qi '^[[:space:]]*SELINUX[[:space:]]*=[[:space:]]*disabled' "$cfg" 2>/dev/null
+    grep -Eiq '^[[:space:]]*SELINUX[[:space:]]*=[[:space:]]*(enforcing|permissive)([[:space:]]*(#.*)?)?$' "$cfg" 2>/dev/null
 }
 
 label_selinux_binary() {
@@ -292,7 +314,7 @@ bls_template() {
     best=""
     for f in "$dir"/*.conf; do
         case "$f" in *-graninit.conf) continue ;; esac
-        if grep -q "$KERNEL_RELEASE" "$f" 2>/dev/null || case "$f" in *"$KERNEL_RELEASE"*) true ;; *) false ;; esac; then
+        if grep -Fq "$KERNEL_RELEASE" "$f" 2>/dev/null || case "$f" in *"$KERNEL_RELEASE"*) true ;; *) false ;; esac; then
             echo "$f"
             return 0
         fi
@@ -327,14 +349,14 @@ render_bls_entry() {
     fi
 
     tmp_bls="${dest}.tmp.$$"
-    awk -v new_opts="$new_opts" '
+    NEW_OPTS="$new_opts" awk '
         /^title[[:space:]]+/ {
             sub(/^title[[:space:]]+/, "")
             print "title " $0 " (graninit)"
             next
         }
         /^options[[:space:]]+/ {
-            print "options " new_opts
+            print "options " ENVIRON["NEW_OPTS"]
             next
         }
         { print }
@@ -385,31 +407,14 @@ install_kernel_hook() {
 #!/bin/sh
 # Installed by graninit scripts/install.sh: maintains the secondary *-graninit.conf
 # Boot Loader Specification entry across kernel upgrades without blocking kernel-install.
-set -eu
-
-COMMAND="${1:-}"
-KERNEL_VERSION="${2:-}"
-ROOT="${GRANINIT_ROOT:-}"
-ROOT="${ROOT%/}"
-
-[ -n "$COMMAND" ] && [ -n "$KERNEL_VERSION" ] || exit 0
-CONF="$ROOT/etc/graninit/boot-entry.conf"
-[ -r "$CONF" ] || exit 0
-
-INIT_PATH="/usr/local/sbin/graninit"
-SELINUX_ENFORCING=0
-KEEP_RHGB=0
-# shellcheck disable=SC1090
-. "$CONF"
-
-[ -x "$ROOT$INIT_PATH" ] || exit 0
 
 find_bls_dir() {
-    if [ -n "${KERNEL_INSTALL_BOOT_ROOT:-}" ] && [ -d "$ROOT${KERNEL_INSTALL_BOOT_ROOT}/loader/entries" ]; then
-        echo "$ROOT${KERNEL_INSTALL_BOOT_ROOT}/loader/entries"
+    root="$1"
+    if [ -n "${KERNEL_INSTALL_BOOT_ROOT:-}" ] && [ -d "$root${KERNEL_INSTALL_BOOT_ROOT}/loader/entries" ]; then
+        echo "$root${KERNEL_INSTALL_BOOT_ROOT}/loader/entries"
         return 0
     fi
-    for d in "$ROOT/boot/loader/entries" "$ROOT/efi/loader/entries" "$ROOT/boot/efi/loader/entries"; do
+    for d in "$root/boot/loader/entries" "$root/efi/loader/entries" "$root/boot/efi/loader/entries"; do
         if [ -d "$d" ]; then
             echo "$d"
             return 0
@@ -418,87 +423,144 @@ find_bls_dir() {
     return 1
 }
 
-BLS_DIR="$(find_bls_dir)" || exit 0
+graninit_hook_main() (
+    set -eu
+    COMMAND="${1:-}"
+    KERNEL_VERSION="${2:-}"
+    ROOT="${GRANINIT_ROOT:-}"
+    ROOT="${ROOT%/}"
 
-case "$COMMAND" in
-    remove)
-        for f in "$BLS_DIR"/*-"$KERNEL_VERSION"-graninit.conf "$BLS_DIR"/*-"$KERNEL_VERSION"+*-graninit.conf; do
-            [ -e "$f" ] || [ -L "$f" ] || continue
-            rm -f "$f"
-        done
-        if [ -n "${KERNEL_INSTALL_ENTRY_NAME:-}" ]; then
-            rm -f "$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}-graninit.conf" "$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}"+*-graninit.conf
-        fi
-        exit 0
-        ;;
-    add)
-        ;;
-    *)
-        exit 0
-        ;;
-esac
+    [ -n "$COMMAND" ] && [ -n "$KERNEL_VERSION" ] || return 0
+    CONF="$ROOT/etc/graninit/boot-entry.conf"
+    [ -r "$CONF" ] || return 0
 
-TPL=""
-if [ -n "${KERNEL_INSTALL_ENTRY_NAME:-}" ] && [ -f "$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}.conf" ]; then
-    TPL="$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}.conf"
-fi
-if [ -z "$TPL" ]; then
-    for f in "$BLS_DIR"/*-"$KERNEL_VERSION".conf "$BLS_DIR"/*.conf; do
-        [ -f "$f" ] || continue
-        case "$f" in *-graninit.conf) continue ;; esac
-        if grep -q "$KERNEL_VERSION" "$f" 2>/dev/null || case "$f" in *"$KERNEL_VERSION"*) true ;; *) false ;; esac; then
-            TPL="$f"
-            break
-        fi
-    done
-fi
-[ -n "$TPL" ] && grep -q '^options[[:space:]]' "$TPL" || exit 0
+    INIT_PATH="/usr/local/sbin/graninit"
+    SELINUX_ENFORCING=0
+    KEEP_RHGB=0
 
-DEST="${TPL%.conf}-graninit.conf"
-if [ "$KEEP_RHGB" -eq 0 ] && [ -d "$ROOT/etc/graninit/services.d" ]; then
-    for pf in "$ROOT/etc/graninit/services.d"/*.gran; do
-        [ -f "$pf" ] || continue
-        if grep -q '^\[plymouth-quit\]' "$pf" 2>/dev/null; then
-            KEEP_RHGB=1
-            break
-        fi
-    done
-fi
-SE_PRESENT=0
-if [ -f "$ROOT/etc/selinux/config" ] && ! grep -qi '^[[:space:]]*SELINUX[[:space:]]*=[[:space:]]*disabled' "$ROOT/etc/selinux/config" 2>/dev/null; then
-    SE_PRESENT=1
-fi
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        case "$k" in
+            ""|\#*) continue ;;
+        esac
+        v="${v#\"}"
+        v="${v%\"}"
+        case "$k" in
+            INIT_PATH)
+                case "$v" in
+                    /*) ;;
+                    *) return 1 ;;
+                esac
+                case "$v" in
+                    ""|*[!A-Za-z0-9._/@+-]*|*/../*|*/..) return 1 ;;
+                    *) INIT_PATH="$v" ;;
+                esac
+                ;;
+            SELINUX_ENFORCING)
+                case "$v" in
+                    0|1) SELINUX_ENFORCING="$v" ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            KEEP_RHGB)
+                case "$v" in
+                    0|1) KEEP_RHGB="$v" ;;
+                    *) return 1 ;;
+                esac
+                ;;
+        esac
+    done < "$CONF"
 
-RAW_OPTS="$(sed -n 's/^options[[:space:]]\{1,\}//p' "$TPL" | head -n 1)"
-NEW_OPTS=""
-set -f
-for tok in $RAW_OPTS; do
-    case "$tok" in
-        rhgb) [ "$KEEP_RHGB" -eq 1 ] || continue ;;
-        enforcing=0|enforcing=1|selinux=0) continue ;;
-        init=*) continue ;;
+    [ -x "$ROOT$INIT_PATH" ] || return 0
+    BLS_DIR="$(find_bls_dir "$ROOT")" || return 0
+
+    case "$COMMAND" in
+        remove)
+            for f in "$BLS_DIR"/*-"$KERNEL_VERSION"-graninit.conf "$BLS_DIR"/*-"$KERNEL_VERSION"+*-graninit.conf; do
+                [ -e "$f" ] || [ -L "$f" ] || continue
+                rm -f "$f"
+            done
+            if [ -n "${KERNEL_INSTALL_ENTRY_NAME:-}" ]; then
+                rm -f "$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}-graninit.conf" "$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}"+*-graninit.conf
+            fi
+            return 0
+            ;;
+        add)
+            ;;
+        *)
+            return 0
+            ;;
     esac
-    NEW_OPTS="${NEW_OPTS:+$NEW_OPTS }$tok"
-done
-set +f
-NEW_OPTS="${NEW_OPTS:+$NEW_OPTS }init=$INIT_PATH"
-if [ "$SE_PRESENT" -eq 1 ] && [ "$SELINUX_ENFORCING" -eq 0 ]; then
-    NEW_OPTS="$NEW_OPTS enforcing=0"
-fi
 
-TMP="${DEST}.tmp.$$"
-awk -v new_opts="$NEW_OPTS" '
-    /^title[[:space:]]+/ {
-        sub(/^title[[:space:]]+/, "")
-        print "title " $0 " (graninit)"
-        next
-    }
-    /^options[[:space:]]+/ {
-        print "options " new_opts
-        next
-    }
-    { print }
-' "$TPL" > "$TMP" && mv -f "$TMP" "$DEST" || rm -f "$TMP"
+    TPL=""
+    if [ -n "${KERNEL_INSTALL_ENTRY_NAME:-}" ] && [ -f "$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}.conf" ]; then
+        TPL="$BLS_DIR/${KERNEL_INSTALL_ENTRY_NAME}.conf"
+    fi
+    if [ -z "$TPL" ]; then
+        for f in "$BLS_DIR"/*-"$KERNEL_VERSION".conf "$BLS_DIR"/*.conf; do
+            [ -f "$f" ] || continue
+            case "$f" in *-graninit.conf) continue ;; esac
+            if grep -Fq "$KERNEL_VERSION" "$f" 2>/dev/null || case "$f" in *"$KERNEL_VERSION"*) true ;; *) false ;; esac; then
+                TPL="$f"
+                break
+            fi
+        done
+    fi
+    [ -n "$TPL" ] && grep -q '^options[[:space:]]' "$TPL" || return 0
+
+    DEST="${TPL%.conf}-graninit.conf"
+    if [ "$KEEP_RHGB" -eq 0 ] && [ -d "$ROOT/etc/graninit/services.d" ]; then
+        for pf in "$ROOT/etc/graninit/services.d"/*.gran; do
+            [ -f "$pf" ] || continue
+            if grep -q '^\[plymouth-quit\]' "$pf" 2>/dev/null; then
+                KEEP_RHGB=1
+                break
+            fi
+        done
+    fi
+    SE_PRESENT=0
+    if [ -f "$ROOT/etc/selinux/config" ] && grep -Eiq '^[[:space:]]*SELINUX[[:space:]]*=[[:space:]]*(enforcing|permissive)([[:space:]]*(#.*)?)?$' "$ROOT/etc/selinux/config" 2>/dev/null; then
+        SE_PRESENT=1
+    fi
+
+    RAW_OPTS="$(sed -n 's/^options[[:space:]]\{1,\}//p' "$TPL" | head -n 1)"
+    NEW_OPTS=""
+    set -f
+    for tok in $RAW_OPTS; do
+        case "$tok" in
+            rhgb) [ "$KEEP_RHGB" -eq 1 ] || continue ;;
+            enforcing=0|enforcing=1|selinux=0) continue ;;
+            init=*) continue ;;
+        esac
+        NEW_OPTS="${NEW_OPTS:+$NEW_OPTS }$tok"
+    done
+    set +f
+    NEW_OPTS="${NEW_OPTS:+$NEW_OPTS }init=$INIT_PATH"
+    if [ "$SE_PRESENT" -eq 1 ] && [ "$SELINUX_ENFORCING" -eq 0 ]; then
+        NEW_OPTS="$NEW_OPTS enforcing=0"
+    fi
+
+    TMP="${DEST}.tmp.$$"
+    if ! NEW_OPTS="$NEW_OPTS" awk '
+        /^title[[:space:]]+/ {
+            sub(/^title[[:space:]]+/, "")
+            print "title " $0 " (graninit)"
+            next
+        }
+        /^options[[:space:]]+/ {
+            print "options " ENVIRON["NEW_OPTS"]
+            next
+        }
+        { print }
+    ' "$TPL" > "$TMP" || ! mv -f "$TMP" "$DEST"; then
+        rm -f "$TMP"
+        return 1
+    fi
+    return 0
+)
+
+if ! graninit_hook_main "$@"; then
+    echo "graninit: warning: 95-graninit.install failed cleanly (non-fatal)" >&2
+fi
 exit 0
 EOF
     chmod 755 "$tmp_hook"
@@ -524,7 +586,7 @@ Target = usr/lib/systemd/user/*
 [Action]
 Description = Refreshing graninit unit definitions...
 When = PostTransaction
-Exec = /bin/sh -c '$INIT_PATH import >/dev/null 2>&1 || true; if [ -d /etc/graninit/user/services.d ]; then $INIT_PATH import --user --system-defaults >/dev/null 2>&1 || true; fi; if [ -S /run/graninit/control ]; then $INIT_PATH daemon-reload >/dev/null 2>&1 || true; fi'
+Exec = /bin/sh -c '"$INIT_PATH" import >/dev/null 2>&1 || true; if [ -d /etc/graninit/user/services.d ]; then "$INIT_PATH" import --user --system-defaults >/dev/null 2>&1 || true; fi; if [ -S /run/graninit/control ]; then "$INIT_PATH" daemon-reload >/dev/null 2>&1 || true; fi'
 EOF
         mv -f "$tmp_ah" "$ah_dir/90-graninit.hook"
         echo "installed Arch ALPM hook $ah_dir/90-graninit.hook"
@@ -540,7 +602,7 @@ EOF
             tmp_dh="$dh_dir/.90-graninit.actions.tmp.$$"
             cat > "$tmp_dh" <<EOF
 # Refresh graninit units after DNF5 package transactions (libdnf5-plugin-actions)
-post_transaction::::/bin/sh -c '$INIT_PATH import >/dev/null 2>&1 || true; if [ -d /etc/graninit/user/services.d ]; then $INIT_PATH import --user --system-defaults >/dev/null 2>&1 || true; fi; if [ -S /run/graninit/control ]; then $INIT_PATH daemon-reload >/dev/null 2>&1 || true; fi'
+post_transaction::::/bin/sh -c '"$INIT_PATH" import >/dev/null 2>&1 || true; if [ -d /etc/graninit/user/services.d ]; then "$INIT_PATH" import --user --system-defaults >/dev/null 2>&1 || true; fi; if [ -S /run/graninit/control ]; then "$INIT_PATH" daemon-reload >/dev/null 2>&1 || true; fi'
 EOF
             mv -f "$tmp_dh" "$dh_dir/90-graninit.actions"
             echo "installed DNF5 actions hook $dh_dir/90-graninit.actions"

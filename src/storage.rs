@@ -141,10 +141,13 @@ pub fn parse_meminfo_mib(meminfo: &str) -> Option<u64> {
     None
 }
 
+const MAX_ZRAM_EXPR_DEPTH: usize = 64;
+
 struct ExprParser<'a> {
     s: &'a [u8],
     pos: usize,
     ram_mib: u64,
+    depth: usize,
 }
 
 impl<'a> ExprParser<'a> {
@@ -208,6 +211,17 @@ impl<'a> ExprParser<'a> {
 
     #[cold]
     fn factor(&mut self) -> Result<u64, String> {
+        if self.depth >= MAX_ZRAM_EXPR_DEPTH {
+            return Err("zram-size expression nested too deeply".to_string());
+        }
+        self.depth += 1;
+        let res = self.factor_inner();
+        self.depth -= 1;
+        res
+    }
+
+    #[cold]
+    fn factor_inner(&mut self) -> Result<u64, String> {
         let Some(c) = self.peek() else {
             return Err("unexpected end of zram-size expression".to_string());
         };
@@ -272,6 +286,7 @@ pub fn eval_zram_expr(expr: &str, ram_mib: u64) -> Result<u64, String> {
         s: expr.as_bytes(),
         pos: 0,
         ram_mib,
+        depth: 0,
     };
     let val = p.expr()?;
     p.skip_ws();
@@ -632,10 +647,43 @@ pub fn parse_crypttab(text: &str) -> Vec<CryptEntry> {
 }
 
 #[cold]
+fn valid_crypt_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s != "."
+        && s != ".."
+        && !s.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+}
+
+#[cold]
+fn build_cryptsetup_open_args(cryptsetup: &str, entry: &CryptEntry, src: &str) -> Vec<String> {
+    let mut argv = vec![cryptsetup.to_string(), "open".to_string()];
+    if entry.discard {
+        argv.push("--allow-discards".to_string());
+    }
+    if let Some(kf) = &entry.keyfile {
+        argv.push("--key-file".to_string());
+        argv.push(kf.clone());
+    }
+    argv.push("--".to_string());
+    argv.push(src.to_string());
+    argv.push(entry.name.clone());
+    argv
+}
+
+#[cold]
 fn resolve_crypt_source(spec: &str, scan: &mut Option<Vec<Found>>) -> String {
     let Some((tag, val)) = spec.split_once('=') else {
         return spec.to_string();
     };
+    if matches!(tag, "UUID" | "PARTUUID")
+        && (val.is_empty()
+            || val.contains('/')
+            || val.contains("..")
+            || val.bytes().any(|b| b == 0 || b.is_ascii_whitespace()))
+    {
+        return String::new();
+    }
     let by_path = match tag {
         "UUID" => Some(format!("/dev/disk/by-uuid/{val}")),
         "PARTUUID" => Some(format!("/dev/disk/by-partuuid/{val}")),
@@ -694,7 +742,7 @@ pub fn run_crypttab(args: &[&str]) -> i32 {
     let mut cryptsetup_bin: Option<Option<String>> = None;
 
     for entry in entries {
-        if entry.noauto || entry.name.contains('/') || entry.name.contains("..") {
+        if entry.noauto || entry.name.contains('/') || !valid_crypt_token(&entry.name) {
             continue;
         }
         let mapper = format!("{root}/dev/mapper/{}", entry.name);
@@ -710,16 +758,17 @@ pub fn run_crypttab(args: &[&str]) -> i32 {
             break;
         };
         let src = resolve_crypt_source(&entry.source, &mut scan);
-        let mut argv = vec![cryptsetup.to_string(), "open".to_string()];
-        if entry.discard {
-            argv.push("--allow-discards".to_string());
+        if !valid_crypt_token(&src) {
+            if !entry.nofail {
+                print(
+                    2,
+                    format!("graninit: crypttab: unsafe source for {}\n", entry.name).as_bytes(),
+                );
+                failed = true;
+            }
+            continue;
         }
-        if let Some(kf) = &entry.keyfile {
-            argv.push("--key-file".to_string());
-            argv.push(kf.clone());
-        }
-        argv.push(src.clone());
-        argv.push(entry.name.clone());
+        let argv = build_cryptsetup_open_args(cryptsetup, &entry, &src);
         let inherit_stdin = entry.keyfile.is_none();
         match spawn_wait(&argv, inherit_stdin) {
             Ok(0) => {
@@ -810,18 +859,35 @@ fn write_seed_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
     sys::mkdirs_nofollow(dir.as_bytes(), 0o755, None).map_err(|e| format!("mkdir {dir}: {e}"))?;
     let dfd = sys::open_dir_nofollow(sys::AT_FDCWD, dir.as_bytes(), sys::o::RDONLY)
         .map_err(|e| format!("open {dir}: {e}"))?;
-    let tmp = format!(".{leaf}.tmp.{}", sys::getpid());
-    let fd = match sys::openat(
-        dfd,
-        tmp.as_bytes(),
-        sys::o::WRONLY | sys::o::CREAT | sys::o::TRUNC | sys::o::NOFOLLOW,
-        0o600,
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            sys::close_quiet(dfd);
-            return Err(format!("create {dir}/{tmp}: {e}"));
+    let pid = sys::getpid();
+    let mut tmp = String::new();
+    let mut fd: Option<RawFd> = None;
+    for attempt in 0..32u32 {
+        tmp = if attempt == 0 {
+            format!(".{leaf}.tmp.{pid}")
+        } else {
+            format!(".{leaf}.tmp.{pid}.{attempt}")
+        };
+        match sys::openat(
+            dfd,
+            tmp.as_bytes(),
+            sys::o::WRONLY | sys::o::CREAT | sys::o::EXCL | sys::o::NOFOLLOW | sys::o::CLOEXEC,
+            0o600,
+        ) {
+            Ok(f) => {
+                fd = Some(f);
+                break;
+            }
+            Err(Errno::EXIST) => continue,
+            Err(e) => {
+                sys::close_quiet(dfd);
+                return Err(format!("create {dir}/{tmp}: {e}"));
+            }
         }
+    }
+    let Some(fd) = fd else {
+        sys::close_quiet(dfd);
+        return Err(format!("create {path} temp file: too many collisions"));
     };
     let wr = sys::write_all(fd, bytes).and_then(|()| sys::fsync(fd));
     sys::close_quiet(fd);
@@ -835,6 +901,49 @@ fn write_seed_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
     };
     sys::close_quiet(dfd);
     res
+}
+
+#[cold]
+fn read_seed_nofollow(path: &str) -> Result<Option<Vec<u8>>, String> {
+    let fd = match sys::open(
+        path.as_bytes(),
+        sys::o::RDONLY | sys::o::NOFOLLOW | sys::o::NONBLOCK | sys::o::CLOEXEC,
+        0,
+    ) {
+        Ok(f) => f,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(format!("open {path}: {e}")),
+    };
+    let st = match sys::fstat(fd) {
+        Ok(s) if s.is_regular() => s,
+        Ok(_) => {
+            sys::close_quiet(fd);
+            return Err(format!("{path} is not a regular file"));
+        }
+        Err(e) => {
+            sys::close_quiet(fd);
+            return Err(format!("stat {path}: {e}"));
+        }
+    };
+    let cap = (st.size as usize).min(MAX_SEED_BYTES);
+    let mut out = alloc::vec![0u8; MAX_SEED_BYTES];
+    let mut off = 0usize;
+    let limit = cap.max(MAX_SEED_BYTES);
+    while off < limit {
+        match sys::read(fd, &mut out[off..limit]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => break,
+            Err(e) => {
+                sys::close_quiet(fd);
+                return Err(format!("read {path}: {e}"));
+            }
+        }
+    }
+    sys::close_quiet(fd);
+    out.truncate(off);
+    Ok(Some(out))
 }
 
 #[cold]
@@ -876,8 +985,8 @@ pub fn run_random_seed(args: &[&str]) -> i32 {
 
     match act {
         "load" => {
-            match sys::read_file(seed_path.as_bytes(), MAX_SEED_BYTES) {
-                Ok(seed) if !seed.is_empty() => {
+            match read_seed_nofollow(seed_path) {
+                Ok(Some(seed)) if !seed.is_empty() => {
                     let fd = match sys::open(b"/dev/urandom", sys::o::WRONLY, 0) {
                         Ok(f) => f,
                         Err(e) => {
@@ -920,7 +1029,7 @@ pub fn run_random_seed(args: &[&str]) -> i32 {
                     }
                     sys::close_quiet(fd);
                 }
-                Ok(_) | Err(Errno::NOENT) => {}
+                Ok(_) => {}
                 Err(e) => {
                     print(
                         2,
@@ -1264,5 +1373,49 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(md.permissions().mode() & 0o777, 0o600);
         }
+
+        // M10: random-seed load rejects symlinks and save survives colliding temp names.
+        let sym_seed = format!("{}/var/lib/systemd/sym-seed", t.root);
+        std::os::unix::fs::symlink(&seed_path, &sym_seed).unwrap();
+        assert_eq!(run_random_seed(&["--file", &sym_seed, "load"]), 1);
+        assert!(read_seed_nofollow(&sym_seed).is_err());
+
+        let pid = sys::getpid();
+        std::os::unix::fs::symlink(
+            "/tmp/evil",
+            format!("{}/var/lib/systemd/.random-seed.tmp.{pid}", t.root),
+        )
+        .unwrap();
+        assert_eq!(run_random_seed(&["--file", &seed_path, "save"]), 0);
+    }
+
+    #[test]
+    fn zram_depth_limit_and_crypttab_injection_guards() {
+        let mut deep = String::from("1");
+        for _ in 0..80 {
+            deep = format!("({deep})");
+        }
+        assert!(eval_zram_expr(&deep, 4096).is_err());
+        assert_eq!(eval_zram_expr("((((ram))))", 4096), Ok(4096));
+
+        assert!(!valid_crypt_token("-flag"));
+        assert!(!valid_crypt_token(".."));
+        assert!(!valid_crypt_token("a b"));
+        assert!(valid_crypt_token("/dev/vda2"));
+
+        assert_eq!(resolve_crypt_source("UUID=../../evil", &mut None), "");
+        assert_eq!(resolve_crypt_source("PARTUUID=a/b", &mut None), "");
+
+        let e = CryptEntry {
+            name: "cryptroot".to_string(),
+            source: "/dev/vdb1".to_string(),
+            keyfile: None,
+            discard: false,
+            nofail: false,
+            noauto: false,
+            swap: false,
+        };
+        let argv = build_cryptsetup_open_args("/sbin/cryptsetup", &e, "/dev/vdb1");
+        assert_eq!(argv, vec!["/sbin/cryptsetup", "open", "--", "/dev/vdb1", "cryptroot"]);
     }
 }

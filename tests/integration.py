@@ -2827,6 +2827,10 @@ sockets = [{ listen = "unixgram:/run/test-dev-log", mode = "0666", name = "syslo
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
             sock.sendto(b"<30>app[9]: hello from m2 syslogd\n", rfs.path("run/test-dev-log"))
+            sock.sendto(
+                "PRIORITY=6\nSYSLOG_IDENTIFIER=utftag\nMESSAGE=h\u00e9llo utf8\n".encode("utf-8"),
+                rfs.path("run/test-dev-log"),
+            )
         finally:
             sock.close()
         m.wait_state("syslogd", ("running",), timeout=3.0)
@@ -2835,11 +2839,12 @@ sockets = [{ listen = "unixgram:/run/test-dev-log", mode = "0666", name = "syslo
         content = ""
         while time.monotonic() < deadline:
             if os.path.exists(log_path):
-                content = open(log_path).read()
-                if "hello from m2 syslogd" in content:
+                content = open(log_path, encoding="utf-8").read()
+                if "hello from m2 syslogd" in content and "<6> utftag: h\u00e9llo utf8" in content:
                     break
             time.sleep(0.02)
         check("hello from m2 syslogd" in content, f"syslog message missing: {content!r}")
+        check("<6> utftag: h\u00e9llo utf8" in content, f"syslog utf8 failed: {content!r}")
         s = m.stats()
         check(s["runtime_allocs"] == "0" and s["runtime_frees"] == "0", f"syslogd allocated post-boot: {s}")
     finally:
@@ -3396,6 +3401,16 @@ def systemctl_shim_and_fallback(t):
     r = sctl("list-unit-files", "--no-legend")
     check(r.returncode == 0 and "web.service" in r.stdout and "multi-user.target" in r.stdout, f"list-unit-files: {r.stdout!r}")
 
+    # H6: invalid/empty-after-strip unit names never match unrelated units or smuggle args
+    r = sctl("is-active", ".service")
+    check(r.returncode in (3, 4) and r.returncode != 0, f".service is-active: rc={r.returncode} out={r.stdout!r}")
+    r = sctl("status", ".service")
+    check(r.returncode in (3, 4) and r.returncode != 0, f".service status: rc={r.returncode} out={r.stdout!r}")
+    r = sctl("is-active", "dbus logind")
+    check(r.returncode in (3, 4) and r.returncode != 0, f"smuggled is-active: rc={r.returncode} out={r.stdout!r}")
+    r = sctl("start", ".service")
+    check(r.returncode != 0, f".service start succeeded unexpectedly: {r.returncode}")
+
     st = m.stats()
     check(st["runtime_allocs"] == "0" and st["runtime_frees"] == "0", f"PID 1 allocated during systemctl ops: {st}")
     m.stop()
@@ -3452,6 +3467,21 @@ def systemctl_shim_and_fallback(t):
         while time.monotonic() < deadline and not os.path.exists(os.path.join(marks_d, "uenv")):
             time.sleep(0.02)
         check(open(os.path.join(marks_d, "uenv")).read().strip() == "from-shim|", f"user env after import/unset: {open(os.path.join(marks_d, 'uenv')).read()!r}")
+
+        # H17: batch >= 64 args (two packets: 63 + 1) and accept > 512 B (1 KiB) values cleanly
+        big_val = "z" * 1024
+        batch_args = (
+            ["import-environment", "MY_VAR=from-shim"]
+            + [f"B{i}=v{i}" for i in range(62)]
+            + [f"BIG_VAR={big_val}"]
+        )
+        r = u_sctl(batch_args)
+        check(r.returncode == 0, f"user 64-var + 1KiB import-environment failed: {r.stderr!r}")
+        r = u_sctl(["show-environment"])
+        check(
+            r.returncode == 0 and "B0=v0" in r.stdout and "B61=v61" in r.stdout and f"BIG_VAR={big_val}" in r.stdout,
+            f"64-var + 1KiB vars missing from show-environment: len={len(r.stdout)}",
+        )
         r = u_sctl(["exit"])
         check(r.returncode == 0, f"user exit: {r.stderr!r}")
         sup.wait(timeout=5)
