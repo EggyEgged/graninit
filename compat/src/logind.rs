@@ -246,6 +246,69 @@ fn spawn_user_manager(uid: u32, pw: &PasswdEntry, runtime_dir: &str) -> i32 {
     pid
 }
 
+const POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
+
+/// Encodes a Linux `system.posix_acl_access` xattr granting `rw-` to `uid`
+/// while preserving owner/group/other permission bits from `mode`.
+pub fn build_uaccess_acl(mode: u32, uid: u32) -> [u8; 44] {
+    let mut buf = [0u8; 44];
+    let u_perm = ((mode >> 6) & 7) as u16;
+    let g_perm = ((mode >> 3) & 7) as u16;
+    let o_perm = (mode & 7) as u16;
+    let mask_perm = g_perm | 6;
+    let put = |b: &mut [u8], off: usize, tag: u16, perm: u16, id: u32| {
+        b[off..off + 2].copy_from_slice(&tag.to_le_bytes());
+        b[off + 2..off + 4].copy_from_slice(&perm.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&id.to_le_bytes());
+    };
+    buf[0..4].copy_from_slice(&2u32.to_le_bytes()); // POSIX_ACL_XATTR_VERSION
+    put(&mut buf, 4, 0x01, u_perm, u32::MAX);       // ACL_USER_OBJ
+    put(&mut buf, 12, 0x02, 6, uid);                // ACL_USER (rw-)
+    put(&mut buf, 20, 0x04, g_perm, u32::MAX);      // ACL_GROUP_OBJ
+    put(&mut buf, 28, 0x10, mask_perm, u32::MAX);   // ACL_MASK
+    put(&mut buf, 36, 0x20, o_perm, u32::MAX);      // ACL_OTHER
+    buf
+}
+
+fn set_dev_uaccess(path: &[u8], uid: Option<u32>) {
+    let Ok(st) = sys::stat(path) else { return };
+    if !st.is_char() {
+        return;
+    }
+    match uid {
+        Some(u) if u != 0 && u != st.uid => {
+            let acl = build_uaccess_acl(st.mode, u);
+            let _ = sys::setxattr(path, POSIX_ACL_ACCESS, &acl, 0);
+        }
+        _ => {
+            let _ = sys::removexattr(path, POSIX_ACL_ACCESS);
+        }
+    }
+}
+
+/// Applies `systemd-logind` `uaccess` POSIX ACLs on seat0 DRM, audio, video,
+/// HID, and KVM device nodes for the active foreground session's UID.
+fn apply_seat_uaccess(active_uid: Option<u32>) {
+    for (dir, prefix) in [
+        ("/dev/dri", "card"),
+        ("/dev/snd", ""),
+        ("/dev", "video"),
+        ("/dev", "hidraw"),
+        ("/dev/input", "js"),
+    ] {
+        let _ = sys::read_dir_each(dir.as_bytes(), |name, _| {
+            if let Ok(n) = core::str::from_utf8(name) {
+                if n != "." && n != ".." && (prefix.is_empty() || n.starts_with(prefix)) {
+                    let p = format!("{dir}/{n}");
+                    set_dev_uaccess(p.as_bytes(), active_uid);
+                }
+            }
+            true
+        });
+    }
+    set_dev_uaccess(b"/dev/kvm", active_uid);
+}
+
 fn open_device_by_majmin(major: u32, minor: u32) -> Option<RawFd> {
     if major != MAJOR_DRM && major != MAJOR_INPUT {
         return None;
@@ -457,7 +520,9 @@ fn teardown_session(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, 
         write_session_state(next);
     }
     let active_id = sessions.iter().rev().find(|s| s.active).map(|s| s.id.as_str());
+    let active_uid = sessions.iter().rev().find(|s| s.active).map(|s| s.uid);
     write_seat0_state(active_id, sessions);
+    apply_seat_uaccess(active_uid);
     let mut enc = Encoder::new();
     enc.push_str(&sess.id);
     enc.push_str(&sess.obj_path());
@@ -629,6 +694,7 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             write_session_state(&sess);
             sessions.push(sess);
             write_seat0_state(Some(&id), sessions);
+            apply_seat_uaccess(Some(uid));
 
             let mut enc = Encoder::new();
             enc.push_str(&id);
@@ -748,6 +814,8 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
                 write_session_state(s);
             }
             write_seat0_state(Some(&id), sessions);
+            let active_uid = sessions.iter().rev().find(|s| s.active).map(|s| s.uid);
+            apply_seat_uaccess(active_uid);
             reply(conn, &msg, "", Vec::new(), Vec::new());
         }
         (IFACE_MANAGER, "TerminateSession" | "ReleaseSession") => {
@@ -772,7 +840,7 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             enc.push_str(if can { "yes" } else { "no" });
             reply(conn, &msg, "s", enc.buf, Vec::new());
         }
-        (IFACE_MANAGER, "CanHibernate") => {
+        (IFACE_MANAGER, "CanHibernate" | "CanHybridSleep" | "CanSuspendThenHibernate" | "CanRebootToFirmwareSetup" | "CanRebootToBootLoaderMenu") => {
             let mut enc = Encoder::new();
             enc.push_str("no");
             reply(conn, &msg, "s", enc.buf, Vec::new());
@@ -837,9 +905,16 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             let maj = d.u32().unwrap_or(0);
             let min = d.u32().unwrap_or(0);
             if let Some(fd) = open_device_by_majmin(maj, min) {
+                let mut sess_uid = None;
                 if let Some(id) = path.strip_prefix("/org/freedesktop/login1/session/") {
                     if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
+                        sess_uid = Some(s.uid);
                         s.devices.push(TrackedDev { major: maj, minor: min, fd });
+                    }
+                }
+                if maj == MAJOR_DRM {
+                    if let Some(u) = sess_uid {
+                        apply_seat_uaccess(Some(u));
                     }
                 }
                 let mut enc = Encoder::new();
@@ -938,7 +1013,25 @@ fn encode_property(path: &str, iface: &str, prop: &str, sessions: &[Session], en
         match prop {
             "VConsoleKeymap" | "X11Layout" => enc.push_variant_str(&km),
             "X11Model" | "X11Variant" | "X11Options" => enc.push_variant_str(""),
-            "Locale" => enc.push_variant_str_array(&["LANG=en_US.UTF-8"]),
+            "Locale" => {
+                let owned: Vec<String> = sys::read_file(b"/etc/locale.conf", 4096)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|t| {
+                        t.lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains('='))
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if owned.is_empty() {
+                    enc.push_variant_str_array(&["LANG=en_US.UTF-8"]);
+                } else {
+                    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+                    enc.push_variant_str_array(&refs);
+                }
+            }
             _ => return false,
         }
         return true;
@@ -1000,5 +1093,16 @@ mod tests {
             Some("c2".to_string())
         );
         assert_eq!(parse_session_from_cgroup("0::/system.slice/sddm.service\n"), None);
+    }
+
+    #[test]
+    fn applies_posix_uaccess_acl_on_file() {
+        let p = format!("/tmp/graninit-acl-test-{}", sys::getpid());
+        std::fs::write(&p, b"").unwrap();
+        let uid = sys::geteuid();
+        let acl = build_uaccess_acl(0o660, uid.saturating_add(1));
+        sys::setxattr(p.as_bytes(), POSIX_ACL_ACCESS, &acl, 0).unwrap();
+        sys::removexattr(p.as_bytes(), POSIX_ACL_ACCESS).unwrap();
+        let _ = std::fs::remove_file(&p);
     }
 }

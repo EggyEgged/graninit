@@ -64,6 +64,8 @@ pub mod nr {
     pub const SWAPOFF: usize = 168;
     pub const REBOOT: usize = 169;
     pub const SETHOSTNAME: usize = 170;
+    pub const SETXATTR: usize = 188;
+    pub const REMOVEXATTR: usize = 197;
     pub const FUTEX: usize = 202;
     pub const GETDENTS64: usize = 217;
     pub const CLOCK_GETTIME: usize = 228;
@@ -453,9 +455,11 @@ pub struct Stat {
 
 impl Stat {
     pub const DIR: u32 = 0o040000;
+    pub const CHR: u32 = 0o020000;
     pub const LNK: u32 = 0o120000;
     pub const REG: u32 = 0o100000;
     pub fn is_dir(&self) -> bool { self.mode & 0o170000 == Self::DIR }
+    pub fn is_char(&self) -> bool { self.mode & 0o170000 == Self::CHR }
     pub fn is_symlink(&self) -> bool { self.mode & 0o170000 == Self::LNK }
     pub fn is_regular(&self) -> bool { self.mode & 0o170000 == Self::REG }
     pub fn executable(&self) -> bool { self.is_regular() && self.mode & 0o111 != 0 }
@@ -1054,6 +1058,19 @@ pub fn pidfd_open(pid: i32, flags: u32) -> Res<RawFd> {
 
 pub fn chown_path(path: &[u8], uid: u32, gid: u32) -> Res<()> {
     with_path(path, |p| unsafe { ck(sc5(nr::FCHOWNAT, AT_FDCWD as usize, p as usize, uid as usize, gid as usize, 0)) }).map(|_| ())
+}
+
+pub fn setxattr(path: &[u8], name: &[u8], value: &[u8], flags: i32) -> Res<()> {
+    with_path(path, |p| {
+        with_path(name, |n| unsafe {
+            ck(sc5(nr::SETXATTR, p as usize, n as usize, value.as_ptr() as usize, value.len(), flags as usize))
+        })
+    })
+    .map(|_| ())
+}
+
+pub fn removexattr(path: &[u8], name: &[u8]) -> Res<()> {
+    with_path(path, |p| with_path(name, |n| unsafe { ck(sc2(nr::REMOVEXATTR, p as usize, n as usize)) })).map(|_| ())
 }
 
 #[repr(C)]
