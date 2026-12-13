@@ -210,6 +210,14 @@ export GRUB_CMDLINE_LINUX GRUB_DISABLE_RECOVERY
 EOF
     chmod 755 "$GRUB_SCRIPT"
     echo "wrote $GRUB_SCRIPT"
+    # Ensure GRUB menu is visible (Fedora hides it via menu_auto_hide, Ubuntu via GRUB_TIMEOUT_STYLE=hidden).
+    if [ -z "$ROOT" ] && command -v grub2-editenv >/dev/null 2>&1; then
+        grub2-editenv - unset menu_auto_hide 2>/dev/null || true
+    fi
+    if [ -f "$ROOT/etc/default/grub" ]; then
+        sed -i -e 's/^GRUB_TIMEOUT_STYLE=hidden/GRUB_TIMEOUT_STYLE=menu/' \
+               -e 's/^GRUB_TIMEOUT=0$/GRUB_TIMEOUT=5/' "$ROOT/etc/default/grub"
+    fi
     regen_grub || true
 }
 

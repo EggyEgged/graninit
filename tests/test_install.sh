@@ -55,6 +55,7 @@ DESC="Solus: graninit-compat binary installed"; assert test -x "$R/usr/local/lib
 DESC="Solus: dual-boot systemctl wrapper installed"; assert test -L "$R/usr/local/bin/systemctl"
 DESC="Solus: BLS entry prefixed graninit-"; assert test -f "$R/boot/loader/entries/graninit-Solus-current-7.3.8-378.conf"
 DESC="Solus: BLS entry has init="; assert grep -q 'init=/usr/local/sbin/graninit' "$R/boot/loader/entries/graninit-Solus-current-7.3.8-378.conf"
+DESC="Solus: loader.conf sets visible menu timeout"; assert grep -q '^timeout 5$' "$R/boot/loader/loader.conf"
 DESC="Solus: systemd-resolved imported with ambient_caps"; assert grep -q 'CAP_NET_BIND_SERVICE' "$R/etc/graninit/services.d/50-systemd-resolved.gran"
 DESC="Solus: systemd-booted sync path installed"; assert test -f "$R/etc/systemd/system/graninit-sync.path"
 

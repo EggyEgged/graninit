@@ -105,6 +105,36 @@ fn sync_bls_dir(root: &str, dir: &str, init_path: &str, uninstall: bool) -> usiz
     touched
 }
 
+fn ensure_loader_timeout(loader_dir: &str, timeout: u32) {
+    let conf = format!("{loader_dir}/loader.conf");
+    let existing = sys::read_file(conf.as_bytes(), 16 << 10)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    let mut out = String::new();
+    let mut saw_timeout = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("timeout").and_then(|r| r.strip_prefix([' ', '\t'])) {
+            saw_timeout = true;
+            let cur: u32 = rest.trim().parse().unwrap_or(0);
+            if cur == 0 {
+                out.push_str(&format!("timeout {timeout}\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !saw_timeout {
+        out.push_str(&format!("timeout {timeout}\n"));
+    }
+    let _ = sys::write_file(conf.as_bytes(), out.as_bytes(), 0o644);
+}
+
 pub fn run(args: &[&str]) -> i32 {
     let (mut root, mut init_path, mut uninstall) = ("", DEFAULT_INIT, false);
     let mut i = 0;
@@ -118,11 +148,14 @@ pub fn run(args: &[&str]) -> i32 {
         i += 1;
     }
 
-    // Solus `clr-boot-manager`: mount /boot ESP temporarily if not mounted.
+    // Solus `clr-boot-manager`: set a visible menu timeout and mount /boot ESP temporarily if not mounted.
     let mut mounted_cbm = false;
     let cbm = format!("{root}/usr/bin/clr-boot-manager");
-    if root.is_empty() && sys::stat(cbm.as_bytes()).is_ok() && sys::stat(b"/boot/loader/entries").is_err() {
-        if run_cmd(&[cbm.clone(), "mount-boot".into()]) == 0 {
+    if root.is_empty() && sys::stat(cbm.as_bytes()).is_ok() {
+        if !uninstall {
+            let _ = run_cmd(&[cbm.clone(), "set-timeout".into(), "5".into()]);
+        }
+        if sys::stat(b"/boot/loader/entries").is_err() && run_cmd(&[cbm.clone(), "mount-boot".into()]) == 0 {
             mounted_cbm = true;
         }
     }
@@ -132,6 +165,11 @@ pub fn run(args: &[&str]) -> i32 {
         let dir = format!("{root}{rel}");
         if sys::stat(dir.as_bytes()).is_ok() {
             total += sync_bls_dir(root, &dir, init_path, uninstall);
+            if !uninstall {
+                if let Some(loader_dir) = dir.strip_suffix("/entries") {
+                    ensure_loader_timeout(loader_dir, 5);
+                }
+            }
         }
     }
 
