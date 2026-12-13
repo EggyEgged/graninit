@@ -2,7 +2,7 @@
 
 An ultra-fast single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) paired with a freestanding `graninit-compat` companion binary for full drop-in dual-boot compatibility on `systemd` desktop and server distributions (Fedora, Arch Linux, Solus, Debian/Ubuntu).
 
-- **310 KiB** static freestanding `x86_64` PID 1 binary (`graninit`) + **155 KiB** companion (`graninit-compat`: `logind`, `dbus-bridge`, `syslogd`, `import`, `mount-local`, `boot-sync`, and dual-boot `systemctl`/`journalctl`/`loginctl` wrappers)
+- **310 KiB** static freestanding `x86_64` PID 1 binary (`graninit`) + **210 KiB** companion (`graninit-compat`: `logind`, `dbus-bridge`, `syslogd`, `import`, `mount-local`, `boot-sync`, and dual-boot `systemctl`/`journalctl`/`loginctl` wrappers)
 - **372–464 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
 - **0.94 ms** boot to 10 running services; **1.89 ms** boot to 50 running services (64-way zero-COW multi-core `CLONE_VM` parallel spawning)
 - **0.000 ms/s** idle CPU and **0 runtime heap allocations** in steady-state supervision
@@ -45,23 +45,39 @@ Measured from `CLOCK_BOOTTIME` immediately before `execv("/sbin/init")` to all 5
 
 ---
 
+## Drop-In `systemd` Replacement & Desktop Support
+
+Running `sudo sh scripts/install.sh` (zero-touch dual-boot by default) installs `graninit` alongside your existing `systemd` installation without modifying any package-owned files:
+
+- **Automatic unit import (`graninit-compat import`)**: Imports enabled system and user units, `.socket` units, display managers (`sddm`/`gdm`/`lightdm`, with `plymouth-quit` and `getty@tty1` conflict handling), `systemd-resolved` (with `ambient_caps`), PipeWire/WirePlumber, and XDG desktop portals into `/etc/graninit/`.
+- **Freestanding `logind` (`org.freedesktop.login1` + `locale1`/`hostname1`/`timedate1`)**: Handles `pam_systemd.so` (`CreateSession`/`CreateSessionWithPIDFD`), `/run/user/<uid>` tmpfs, cgroup session scopes, `graninit --user` spawning, pure-Rust `system.posix_acl_access` `uaccess` ACLs on `/dev/dri/card*`, `/dev/snd/*`, `/dev/video*`, `/dev/hidraw*`, `/dev/kvm`, and full DRM master / `EVIOCREVOKE` / `PauseDevice` / `ResumeDevice` / `EPOLLPRI` VT handoff.
+- **D-Bus activation bridge (`graninit-compat dbus-bridge [--user]`)**: Claims `org.freedesktop.systemd1` on the system and user buses, translates `StartUnit`/`LoadUnit`/`ActivationRequest` with fast `NoSuchUnit` replies for disabled services, spawns `Exec=`-only desktop services via `StartTransientUnit`, and forwards `SetEnvironment`/`UnsetAndSetEnvironment` to `graninit --user` and `dbus-broker`.
+- **Journal/syslog sink (`graninit-compat syslogd`)**: Socket-activated `/run/systemd/journal/socket`, `/run/systemd/journal/dev-log`, and `/dev/log` receiver writing to `/var/log/graninit/syslog.log`.
+- **Dual-boot CLI shims & bootloader sync**: `/usr/local/bin/{systemctl,journalctl,loginctl}` transparently pass through to `/usr/bin/<tool>` when booted under `systemd`, and `boot-sync` adds a visible `(graninit)` entry to systemd-boot / BLS (`clr-boot-manager`, Fedora `kernel-install`), GRUB, or Limine with kernel-upgrade hooks and full rollback via `sudo sh scripts/install.sh --uninstall`.
+- **Early SELinux policy loading**: Loads `/etc/selinux/config` policy and re-execs PID 1 before spawning services (`graninit.selinux=permissive` override supported).
+
+---
+
 ## Quick Start
 
 ```sh
-# Build the freestanding x86_64 binary
+# Build both freestanding x86_64 binaries (graninit + graninit-compat)
 cargo build --release
 
-# Run unit tests, syscall ABI verification, and binary layout check
-cargo test --lib --target x86_64-unknown-linux-gnu
+# Run workspace unit tests, syscall ABI verification, layout & installer checks
+cargo test --workspace --lib --target x86_64-unknown-linux-gnu
 python3 tests/check_sys_numbers.py
 python3 tests/check_layout.py   # client-only code stays out of PID 1's pages
-sh tests/test_install.sh        # install.sh on usr-merged and split-usr scratch roots (no root needed)
+sh tests/test_install.sh        # Solus/Fedora/Arch scratch-root install & rollback (no root needed)
 
 # Run full PID 1 namespace integration tests (requires root)
 doas env GRANINIT_TEST_BUSYBOX=/path/to/busybox.static python3 -I tests/integration.py
 
-# Install next to your current init and add a boot entry
-doas sh scripts/install.sh --add-boot-entry
+# Zero-touch dual-boot install (imports units, installs shims, adds (graninit) boot entry)
+sudo sh scripts/install.sh
+
+# Clean rollback (removes graninit binaries, shims, config, and boot entry)
+sudo sh scripts/install.sh --uninstall
 ```
 
 See [docs/DAILY_DRIVE.md](docs/DAILY_DRIVE.md) for safe single-boot installation (`init=/usr/local/sbin/graninit`) and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the complete config & CLI reference.
@@ -71,6 +87,12 @@ See [docs/DAILY_DRIVE.md](docs/DAILY_DRIVE.md) for safe single-boot installation
 ## Tested matrix
 
 **What "booted" means here.** `tests/vm/run_vm_tests.py` builds a minimal image of each distribution from its official artifacts with the distribution's own package manager, runs `graninit import` inside the image against its real init configuration, and boots it in `qemu-system-x86_64` (KVM, 512 MiB, `-snapshot`) with `init=/usr/local/sbin/graninit`. A probe unit that runs after every other unit checks the system from inside, then runs `graninit poweroff`; the runner requires QEMU to exit 0 after the kernel's `Power down` with no panic in the serial log. Checked: PID 1 is graninit; `oom_score_adj` is `-1000` for PID 1 and `0` for services; `/proc`, `/sys`, `/dev`, `/run` and `/sys/fs/cgroup` are mounted and `/` is remounted read-write (the kernel mounts it `ro`); `lo` is up with `127.0.0.1`; the hostname matches `/etc/hostname`; no unit failed; the device manager, D-Bus and the gettys are running and are still the same processes 2 s later.
+
+### Real hardware desktop boot (2026-12-13)
+
+| Distribution | Hardware & Stack | Boot Result |
+| --- | --- | --- |
+| **Solus 4.9 (Current)** | Dual-GPU Intel `i915` + NVIDIA (`nvidia-drm.modeset=1`), Btrfs `/@` + `/@home`, `clr-boot-manager` BLS, `dbus-broker`, Plymouth, SDDM Wayland (`kwin_wayland`), KDE Plasma 6.8.4 Wayland + Xwayland | **Boot completed in 1 s (`47` units, PID 1 RSS `564 KiB`)** — full KDE Plasma 6 Wayland desktop, `graninit --user` (`dbus-broker`, PipeWire/WirePlumber, XDG portals, `dconf`), Wi-Fi (`NetworkManager` + `wpa_supplicant` + `systemd-resolved`), Bluetooth, Polkit, UPower, UDisks2, CUPS, `scx_loader` all running cleanly |
 
 ### Actually booted in QEMU (2026-11-30)
 
@@ -102,24 +124,24 @@ Images are cached in `~/.cache/graninit-vm/` and reassembled (graninit + `import
 
 ### Untested / experimental
 
-Not booted by `tests/vm`; `import` and the early-boot builtins know their layouts (unit tests with mocked trees only):
+Not yet booted on real hardware or in `tests/vm`; `import`, `boot-sync`, and the early-boot builtins support their layouts (covered by unit & scratch-root installer tests):
 
-- **Fedora** (`dbus-broker`, SELinux not handled), **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links);
-- any desktop session (GNOME, KDE, Xfce through elogind or seatd), real hardware, UEFI boot through a boot loader entry written by `scripts/install.sh --add-boot-entry`;
-- root on dm-crypt, LVM, mdadm, btrfs subvolumes or ZFS; dm-crypt/LVM-backed fstab entries (`UUID=`/`LABEL=`/`PARTUUID=` entries for plain second disks are booted by `tests/vm`: ext4 by UUID, ext4 by a label with a space, swap by PARTUUID, on Alpine with mdev too).
+- **Fedora** (`dbus-broker`, SELinux early load, BLS `kernel-install` hook), **Ubuntu**, **Gentoo** (OpenRC or systemd), **Void** (runit, eudev, elogind), **Devuan** (SysV rc links);
+- GNOME / Xfce desktop sessions;
+- root on dm-crypt, LVM, mdadm, or ZFS (Btrfs subvolumes `/@` + `/@home` are verified on real hardware).
 
 ## Distribution compatibility
 
-The binary needs only a Linux kernel: no libc and no distribution files beyond the ones every distribution uses (`/etc/fstab`, `/etc/hostname`, `sysctl.d`, `modules-load.d`, `vconsole.conf`, `/etc/passwd`/`/etc/group`) plus `/etc/graninit`. Where distributions differ, graninit reads the older spellings too (`/etc/modules`, Void's `/etc/rc.conf`, OpenRC's `/etc/conf.d/{hostname,keymaps,consolefont}`, `/lib/sysctl.d` on split-usr systems).
+The binaries need only a Linux kernel: no libc and no distribution files beyond the ones every distribution uses (`/etc/fstab`, `/etc/hostname`, `sysctl.d`, `modules-load.d`, `vconsole.conf`, `/etc/passwd`/`/etc/group`) plus `/etc/graninit`. Where distributions differ, graninit reads the older spellings too (`/etc/modules`, Void's `/etc/rc.conf`, OpenRC's `/etc/conf.d/{hostname,keymaps,consolefont}`, `/lib/sysctl.d` on split-usr systems).
 
-| | Arch | Debian / Ubuntu | Fedora | Alpine | Gentoo | Void |
-| --- | --- | --- | --- | --- | --- | --- |
-| Layout | usr-merged | usr-merged (12+) or split | usr-merged | split, BusyBox | split or merged | usr-merged |
-| `import` reads | systemd units | systemd units (SysV rc links on Devuan) | systemd units | OpenRC runlevels | OpenRC runlevels (or systemd) | runit `/var/service` |
-| Device manager | `systemd-udevd` | `systemd-udevd` | `systemd-udevd` | `mdev` (or eudev) | eudev or `systemd-udevd` | eudev `udevd` |
-| D-Bus unit | `dbus-daemon` | `dbus-daemon` | `dbus-broker` | `dbus-daemon` | `dbus-daemon` | `dbus-daemon` + elogind |
+| | Solus | Arch | Debian / Ubuntu | Fedora | Alpine | Gentoo | Void |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Layout | usr-merged (stateless) | usr-merged | usr-merged (12+) or split | usr-merged | split, BusyBox | split or merged | usr-merged |
+| `import` reads | systemd units | systemd units | systemd units (SysV on Devuan) | systemd units | OpenRC runlevels | OpenRC (or systemd) | runit `/var/service` |
+| Device manager | `systemd-udevd` | `systemd-udevd` | `systemd-udevd` | `systemd-udevd` | `mdev` (or eudev) | eudev or `systemd-udevd` | eudev `udevd` |
+| D-Bus unit | `dbus-broker` | `dbus-broker` / `dbus-daemon` | `dbus-daemon` | `dbus-broker` | `dbus-daemon` | `dbus-daemon` | `dbus-daemon` + elogind |
 
-**Installing.** `scripts/install.sh` puts graninit in `/usr/local/sbin` and changes nothing your package manager owns, so it is safe everywhere. `--import` writes units for the machine (only files that do not exist yet). `--add-boot-entry` adds a second boot menu entry with `init=/usr/local/sbin/graninit`: a copy of the running kernel's Boot Loader Specification entry (systemd-boot, or GRUB with BLS as on Fedora), or a GRUB `/etc/grub.d/42_graninit` script that repeats the `10_linux` entries. Without it, the installer prints what to do.
+**Installing.** `scripts/install.sh` installs `graninit` (`/usr/local/sbin/graninit`), `graninit-compat` (`/usr/local/libexec/graninit-compat`), dual-boot CLI shims (`/usr/local/bin/{systemctl,journalctl,loginctl}`), imports your system and user units into `/etc/graninit/`, and adds a second `(graninit)` boot menu entry with `init=/usr/local/sbin/graninit` (BLS / `clr-boot-manager` / Fedora `kernel-install`, GRUB `/etc/grub.d/42_graninit`, or Limine) without touching any package-owned files. Run `sudo sh scripts/install.sh --uninstall` at any time to remove everything cleanly.
 
 **`--replace-init`** links `/sbin/init`, `poweroff`, `reboot`, `halt` and `shutdown` to graninit. It checks `/etc/os-release` (`ID`/`ID_LIKE` must name one of the distributions above, or pass `--any-distro`), detects a usr-merged `/sbin` and says where the links really go, and keeps every file it replaces as `<name>.pre-graninit` (runit's `halt` also as `halt.runit`). When the machine is booted with its previous init, `poweroff`/`reboot`/`halt`/`shutdown` hand over to those copies. It never touches `/sbin/kexec` (kexec-tools). These links replace files owned by your init package (systemd-sysv, systemd-sysvcompat, runit-void, BusyBox ...); updating that package restores them, so re-run `--replace-init` afterwards. The boot entry route has no such problem.
 

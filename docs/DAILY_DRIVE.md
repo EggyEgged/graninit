@@ -8,17 +8,18 @@
 
 ```sh
 cargo build --release
-cargo test --lib --target x86_64-unknown-linux-gnu
+cargo test --workspace --lib --target x86_64-unknown-linux-gnu
 ./target/x86_64-unknown-none/release/graninit --version
+./target/x86_64-unknown-none/release/graninit-compat --version
 ```
 
-## 2. Install & Write Units (Non-Destructive)
+## 2. Zero-Touch Dual-Boot Install (Non-Destructive)
 
 ```sh
-doas sh scripts/install.sh
+sudo sh scripts/install.sh
 ```
 
-This installs `/usr/local/sbin/graninit` (and `graninitctl`) **without touching `/sbin/init`** or anything else your package manager owns. Copy and adapt the templates from `examples/graninit.conf` and `examples/services.d/` into `/etc/graninit/`.
+This installs `/usr/local/sbin/graninit`, `/usr/local/libexec/graninit-compat`, and dual-boot `/usr/local/bin/{systemctl,journalctl,loginctl}` wrappers (which pass through to `/usr/bin/*` under `systemd`), imports your system and user units into `/etc/graninit/`, and adds a visible `(graninit)` bootloader entry **without touching `/sbin/init`** or any package-owned file. Run `sudo sh scripts/install.sh --uninstall` at any time to roll back completely.
 
 ## 3. Review & Validate
 
