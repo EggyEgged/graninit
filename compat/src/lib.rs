@@ -101,8 +101,14 @@ pub fn dispatch(argv: &[String], envp: &[(String, String)]) -> i32 {
     }
 }
 
-/// Sends `READY=1\n` to `$NOTIFY_SOCKET` if present.
+/// Sends `READY=1\n` to `$NOTIFY_SOCKET` and/or fd 3 (when graninit uses a readiness pipe).
 pub fn sd_notify_ready(envp: &[(String, String)]) {
+    if let Ok(st) = sys::fstat(3) {
+        if st.mode & 0o170000 == 0o010000 {
+            let _ = sys::write(3, b"READY=1\n");
+            sys::close_quiet(3);
+        }
+    }
     let Some(sock) = envp.iter().rev().find(|(k, _)| k == "NOTIFY_SOCKET").map(|(_, v)| v.as_str()) else {
         return;
     };

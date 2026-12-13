@@ -470,6 +470,7 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
     let Ok(ep) = sys::epoll_create() else { return 1 };
     let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_ADD, conn.fd, EpollEvent { events: sys::EPOLIN, data: EV_DBUS });
     crate::sd_notify_ready(envp);
+    let _ = sys::write_all(2, b"logind: ready\n");
 
     let mut sessions: Vec<Session> = Vec::new();
     let mut next_id = 1u32;
