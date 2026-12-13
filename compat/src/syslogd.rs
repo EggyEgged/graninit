@@ -111,6 +111,7 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
 
     let Ok(ep) = sys::epoll_create() else { return 1 };
     for &fd in &fds {
+        let _ = sys::set_nonblocking(fd, true);
         let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_ADD, fd, EpollEvent { events: sys::EPOLIN, data: fd as u64 });
     }
     let mask = sys::sigbit(sys::SIGTERM) | sys::sigbit(sys::SIGINT);

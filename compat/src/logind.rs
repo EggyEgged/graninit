@@ -188,8 +188,14 @@ fn write_session_state(s: &Session) {
 fn prepare_user_runtime_dir(uid: u32, gid: u32) -> String {
     let dir = format!("/run/user/{uid}");
     let _ = sys::mkdirs(dir.as_bytes(), 0o700);
-    let opts = format!("mode=0700,uid={uid},gid={gid},size=10%");
-    let _ = sys::mount(Some(b"tmpfs"), dir.as_bytes(), Some(b"tmpfs"), sys::MS_NOSUID | sys::MS_NODEV, Some(opts.as_bytes()));
+    let already_mounted = sys::stat(dir.as_bytes())
+        .ok()
+        .zip(sys::stat(b"/run/user").ok())
+        .map_or(false, |(a, b)| a.dev != b.dev);
+    if !already_mounted {
+        let opts = format!("mode=0700,uid={uid},gid={gid},size=10%");
+        let _ = sys::mount(Some(b"tmpfs"), dir.as_bytes(), Some(b"tmpfs"), sys::MS_NOSUID | sys::MS_NODEV, Some(opts.as_bytes()));
+    }
     let _ = sys::chown_path(dir.as_bytes(), uid, gid);
     let _ = sys::chmod_path(dir.as_bytes(), 0o700);
     dir
@@ -577,6 +583,7 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             let pw = lookup_uid(uid);
             let id = format!("c{}", *next_id);
             *next_id += 1;
+            let _ = sys::write_all(2, format!("logind: CreateSession id={id} uid={uid}({}) leader={leader} type={session_type} class={class} seat={seat} vtnr={vtnr}\n", pw.name).as_bytes());
             let runtime_dir = prepare_user_runtime_dir(uid, pw.gid);
             if leader > 0 {
                 place_session_cgroup(uid, &id, leader);

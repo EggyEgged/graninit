@@ -266,6 +266,8 @@ pub fn convert_systemd_unit(name: &str, text: &str, sock_entries: &[String], boo
             _ => None,
         };
         if let Some(m) = mapped { out.push_str(&format!("restart = \"{m}\"\n")); }
+    } else if ty != "oneshot" && ty != "forking" && name == "epoch" {
+        out.push_str("restart = \"never\"\n");
     }
     if !sock_entries.is_empty() {
         out.push_str("on_demand = false\nsockets = [\n");
