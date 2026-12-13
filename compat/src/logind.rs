@@ -383,7 +383,7 @@ fn introspect_xml(path: &str) -> &'static str {
     <method name="GetSessionByPID"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
     <method name="GetSeat"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
     <method name="GetUser"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
-    <method name="ListSessions"><arg type="a(ussuo)" direction="out"/></method>
+    <method name="ListSessions"><arg type="a(susso)" direction="out"/></method>
     <method name="ListSeats"><arg type="a(so)" direction="out"/></method>
     <method name="ListUsers"><arg type="a(uso)" direction="out"/></method>
     <method name="ActivateSession"><arg type="s" direction="in"/></method>
@@ -679,7 +679,27 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
                     });
                 }
             });
-            reply(conn, &msg, "a(ussuo)", enc.buf, Vec::new());
+            reply(conn, &msg, "a(susso)", enc.buf, Vec::new());
+        }
+        (IFACE_MANAGER, "ListSessionsEx") => {
+            let mut enc = Encoder::new();
+            enc.push_array(8, |e| {
+                for s in sessions.iter() {
+                    e.push_struct(|st| {
+                        st.push_str(&s.id);
+                        st.push_u32(s.uid);
+                        st.push_str(&s.user);
+                        st.push_str(&s.seat);
+                        st.push_u32(s.leader);
+                        st.push_str(&s.class);
+                        st.push_str(&s.tty);
+                        st.push_bool(false);
+                        st.push_u64(0);
+                        st.push_str(&s.obj_path());
+                    });
+                }
+            });
+            reply(conn, &msg, "a(sussussbto)", enc.buf, Vec::new());
         }
         (IFACE_MANAGER, "ListSeats") => {
             let mut enc = Encoder::new();
@@ -774,10 +794,10 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             }
             reply(conn, &msg, "", Vec::new(), Vec::new());
         }
-        (IFACE_SEAT, "ActivateSession" | "Terminate") => {
+        (IFACE_SEAT, "ActivateSession" | "Terminate" | "SwitchToNext" | "SwitchToPrevious") => {
             reply(conn, &msg, "", Vec::new(), Vec::new());
         }
-        (IFACE_SESSION, "TakeControl" | "Activate" | "Lock" | "Unlock" | "SetIdleHint" | "PauseDeviceComplete") => {
+        (IFACE_SESSION, "TakeControl" | "Activate" | "Lock" | "Unlock" | "SetIdleHint" | "SetLockedHint" | "SetClass" | "SetType" | "SetDisplay" | "SetTTY" | "Kill" | "PauseDeviceComplete") => {
             reply(conn, &msg, "", Vec::new(), Vec::new());
         }
         (IFACE_SESSION, "ReleaseControl") => {
