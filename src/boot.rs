@@ -56,6 +56,12 @@ pub fn name_pid1() {
     let mut name = *b"graninit\0\0\0\0\0\0\0\0";
     let _ = sys::prctl(sys::PR_SET_NAME, name.as_mut_ptr() as usize);
     let _ = sys::prctl(sys::PR_SET_CHILD_SUBREAPER, 1);
+    // Detach any controlling terminal accidentally inherited from initramfs so
+    // /dev/tty1 is always free for display managers (TIOCSCTTY).
+    if let Ok(tty) = sys::open(b"/dev/tty", sys::o::RDWR | sys::o::NOCTTY | sys::o::NONBLOCK, 0) {
+        let _ = sys::ioctl_us(tty, sys::TIOCNOTTY, 0);
+        sys::close_quiet(tty);
+    }
     // Out of the box the kernel answers Ctrl-Alt-Del with an immediate
     // reset: no sync, no unmount, and `ctrl_alt_del` in graninit.conf never
     // consulted. With this it sends PID 1 SIGINT instead, handled in
@@ -291,7 +297,7 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
             }
         }
         const DEV_SUBS: [MountSpec; 2] = [
-            MountSpec { what: "devpts", src: b"devpts", target: b"/dev/pts", fstype: b"devpts", flags: sys::MS_NOSUID | sys::MS_NOEXEC, data: Some(b"mode=0620,gid=5,newinstance,ptmxmode=000"), magics: &[sys::DEVPTS_SUPER_MAGIC] },
+            MountSpec { what: "devpts", src: b"devpts", target: b"/dev/pts", fstype: b"devpts", flags: sys::MS_NOSUID | sys::MS_NOEXEC, data: Some(b"mode=0620,gid=5,newinstance,ptmxmode=0666"), magics: &[sys::DEVPTS_SUPER_MAGIC] },
             MountSpec { what: "shm", src: b"shm", target: b"/dev/shm", fstype: b"tmpfs", flags: sys::MS_NOSUID | sys::MS_NODEV, data: Some(b"mode=1777"), magics: &[sys::TMPFS_MAGIC] },
         ];
         for m in &DEV_SUBS { ensure(m); }

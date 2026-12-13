@@ -119,6 +119,8 @@ struct Session {
     seat: String,
     class: String,
     session_type: String,
+    service: String,
+    desktop: String,
     tty: String,
     display: String,
     active: bool,
@@ -161,12 +163,17 @@ fn ensure_runtime_tree() {
 
 fn write_seat0_state(active: Option<&str>, sessions: &[Session]) {
     let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
-    let mut body = String::from("IS_VTCONSOLE=1\nCAN_MULTI_SESSION=1\nCAN_TTY=1\nCAN_GRAPHICAL=1\n");
+    let mut body = String::from("IS_SEAT0=1\nIS_VTCONSOLE=1\nCAN_MULTI_SESSION=1\nCAN_TTY=1\nCAN_GRAPHICAL=1\n");
     if let Some(a) = active {
         body.push_str(&format!("ACTIVE={a}\n"));
+        if let Some(s) = sessions.iter().find(|s| s.id == a) {
+            body.push_str(&format!("ACTIVE_UID={}\n", s.uid));
+        }
     }
     if !ids.is_empty() {
         body.push_str(&format!("SESSIONS={}\n", ids.join(" ")));
+        let uids: Vec<String> = sessions.iter().map(|s| s.uid.to_string()).collect();
+        body.push_str(&format!("UIDS={}\n", uids.join(" ")));
     }
     let _ = sys::write_file(b"/run/systemd/seats/seat0", body.as_bytes(), 0o644);
 }
@@ -571,10 +578,10 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             } else {
                 d.u32().unwrap_or(0)
             };
-            let _service = d.str().unwrap_or_default();
+            let service = d.str().unwrap_or_default();
             let session_type = d.str().unwrap_or_else(|| "wayland".into());
             let class = d.str().unwrap_or_else(|| "user".into());
-            let _desktop = d.str().unwrap_or_default();
+            let desktop = d.str().unwrap_or_default();
             let seat = d.str().unwrap_or_else(|| "seat0".into());
             let vtnr = d.u32().unwrap_or(1);
             let tty = d.str().unwrap_or_default();
@@ -583,7 +590,7 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             let pw = lookup_uid(uid);
             let id = format!("c{}", *next_id);
             *next_id += 1;
-            let _ = sys::write_all(2, format!("logind: CreateSession id={id} uid={uid}({}) leader={leader} type={session_type} class={class} seat={seat} vtnr={vtnr}\n", pw.name).as_bytes());
+            let _ = sys::write_all(2, format!("logind: CreateSession id={id} uid={uid}({}) leader={leader} type={session_type} class={class} seat={seat} vtnr={vtnr} tty={tty}\n", pw.name).as_bytes());
             let runtime_dir = prepare_user_runtime_dir(uid, pw.gid);
             if leader > 0 {
                 place_session_cgroup(uid, &id, leader);
@@ -609,6 +616,8 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
                 seat: if seat.is_empty() { "seat0".into() } else { seat },
                 class: if class.is_empty() { "user".into() } else { class },
                 session_type: if session_type.is_empty() { "wayland".into() } else { session_type },
+                service,
+                desktop,
                 tty,
                 display,
                 active: true,
@@ -862,6 +871,17 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
 }
 
 fn encode_property(path: &str, iface: &str, prop: &str, sessions: &[Session], enc: &mut Encoder) -> bool {
+    if iface == IFACE_MANAGER || path == "/org/freedesktop/login1" {
+        match prop {
+            "NAutoVTs" => enc.push_variant_u32(6),
+            "KillUserProcesses" | "PreparingForShutdown" | "PreparingForSleep" | "Docked" | "LidClosed" => {
+                enc.push_variant_bool(false)
+            }
+            "OnExternalPower" => enc.push_variant_bool(true),
+            _ => return false,
+        }
+        return true;
+    }
     if iface == IFACE_SEAT || path.starts_with("/org/freedesktop/login1/seat/") {
         match prop {
             "Id" => enc.push_variant_str("seat0"),
@@ -902,6 +922,9 @@ fn encode_property(path: &str, iface: &str, prop: &str, sessions: &[Session], en
             "State" => enc.push_variant_str(if s.active { "active" } else { "online" }),
             "Type" => enc.push_variant_str(&s.session_type),
             "Class" => enc.push_variant_str(&s.class),
+            "Service" => enc.push_variant_str(&s.service),
+            "Desktop" => enc.push_variant_str(&s.desktop),
+            "Scope" => enc.push_variant_str(&format!("session-{}.scope", s.id)),
             "TTY" => enc.push_variant_str(&s.tty),
             "Display" => enc.push_variant_str(&s.display),
             "Remote" => enc.push_variant_bool(false),
@@ -941,10 +964,12 @@ fn encode_property(path: &str, iface: &str, prop: &str, sessions: &[Session], en
 }
 
 fn encode_all_properties(path: &str, iface: &str, sessions: &[Session], enc: &mut Encoder) {
-    let keys: &[&str] = if iface == IFACE_SEAT || path.starts_with("/org/freedesktop/login1/seat/") {
-        &["Id", "CanMultiSession", "CanTTY", "CanGraphical", "ActiveSession"]
+    let keys: &[&str] = if iface == IFACE_MANAGER || path == "/org/freedesktop/login1" {
+        &["NAutoVTs", "KillUserProcesses", "PreparingForShutdown", "PreparingForSleep", "Docked", "LidClosed", "OnExternalPower"]
+    } else if iface == IFACE_SEAT || path.starts_with("/org/freedesktop/login1/seat/") {
+        &["Id", "CanMultiSession", "CanTTY", "CanGraphical", "ActiveSession", "Sessions"]
     } else if iface == IFACE_SESSION || path.starts_with("/org/freedesktop/login1/session/") {
-        &["Id", "Name", "User", "Seat", "VTNr", "Active", "State", "Type", "Class", "Remote", "Leader"]
+        &["Id", "Name", "User", "Seat", "VTNr", "Active", "State", "Type", "Class", "Service", "Desktop", "Scope", "TTY", "Display", "Remote", "Leader"]
     } else if iface == IFACE_LOCALE || path == "/org/freedesktop/locale1" {
         &["Locale", "VConsoleKeymap", "X11Layout", "X11Model", "X11Variant", "X11Options"]
     } else if iface == IFACE_HOSTNAME || path == "/org/freedesktop/hostname1" {

@@ -293,6 +293,7 @@ pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 pub const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
 
 pub const TIOCSCTTY: usize = 0x540e;
+pub const TIOCNOTTY: usize = 0x5422;
 pub const SIOCGIFFLAGS: usize = 0x8913;
 pub const SIOCSIFFLAGS: usize = 0x8914;
 pub const IFF_UP: u16 = 0x1;

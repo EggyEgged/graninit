@@ -299,7 +299,7 @@ pub fn convert_systemd_unit(name: &str, text: &str, sock_entries: &[String], boo
         out.push_str("needs = [\"dbus-session\"]\n");
     } else if is_dm {
         out.push_str("needs = [\"dbus\", \"logind\"]\n");
-        out.push_str("after = [\"udev-trigger\", \"plymouth-quit\", \"dbus-bridge\"]\n");
+        out.push_str("after = [\"udev-trigger\", \"user-sessions\", \"plymouth-quit\", \"dbus-bridge\"]\n");
         out.push_str("conflicts = [\"getty@tty1\"]\n");
     } else if ty == "dbus" {
         out.push_str("needs = [\"dbus\"]\n");
@@ -349,7 +349,7 @@ fn import_system(root: &str, refresh: bool) {
         .iter()
         .any(|rel| sys::read_link(format!("{root}{rel}").as_bytes()).ok().flatten().is_some());
     let ttys = if has_dm {
-        "[\"tty2\", \"tty3\", \"tty4\", \"tty5\", \"tty6\"]"
+        "[\"tty3\", \"tty4\", \"tty5\", \"tty6\"]"
     } else {
         "[\"tty1\", \"tty2\", \"tty3\", \"tty4\", \"tty5\", \"tty6\"]"
     };
@@ -404,6 +404,7 @@ fn import_system(root: &str, refresh: bool) {
             esc_toml(&tmpfiles)
         ));
     }
+    mounts.push_str("\n[user-sessions]\ntype = \"oneshot\"\nexec = [\"/bin/sh\", \"-c\", \"rm -f /run/nologin\"]\nafter = [\"tmpfiles\"]\nrescue = true\n");
     if let Some(rseed) = find_in_root(root, &["/usr/lib/systemd/systemd-random-seed", "/lib/systemd/systemd-random-seed"]) {
         mounts.push_str(&format!(
             "\n[random-seed]\ntype = \"oneshot\"\nexec = [{}, \"load\"]\nexec_stop = [{}, \"save\"]\nafter = [\"fstab\"]\n",
@@ -436,9 +437,12 @@ fn import_system(root: &str, refresh: bool) {
          [logind]\nexec = [\"/usr/local/libexec/graninit-compat\", \"logind\"]\nready = \"notify\"\nneeds = [\"dbus\", \"dbus-bridge\"]\nafter = [\"udev-trigger\", \"tmpfiles\"]\n"
     );
     if let Some(ply) = find_in_root(root, &["/usr/bin/plymouth", "/bin/plymouth"]) {
+        let cmd = format!(
+            "if {ply} --ping 2>/dev/null; then {ply} update-root-fs --read-write 2>/dev/null || true; {ply} quit 2>/dev/null || true; i=0; while [ $i -lt 50 ] && {ply} --ping 2>/dev/null; do sleep 0.1; i=$((i+1)); done; fi; true"
+        );
         core.push_str(&format!(
-            "\n[plymouth-quit]\ntype = \"oneshot\"\nexec = [{}, \"quit\"]\ncondition_path_exists = [\"/run/plymouth/pid\"]\nafter = [\"udev-trigger\", \"logind\"]\n",
-            esc_toml(&ply)
+            "\n[plymouth-quit]\ntype = \"oneshot\"\nexec = [\"/bin/sh\", \"-c\", {}]\nafter = [\"fstab\", \"udev-trigger\", \"logind\"]\n",
+            esc_toml(&cmd)
         ));
     }
     write_if_allowed(&format!("{svcs}/20-dbus-login.gran"), &core, refresh);
