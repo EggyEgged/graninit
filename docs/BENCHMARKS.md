@@ -29,7 +29,7 @@ Every init system is launched via [bench/launch.c](../bench/launch.c) inside an 
 
 - **CPU**: Intel Core i5-13420H (8 cores / 12 threads)
 - **Kernel**: Linux `6.18.65_1` (`x86_64`, `PREEMPT_DYNAMIC`)
-- **Binary**: `graninit v0.1.0` (`532 KiB` freestanding static ELF, `no_std`, no libc, zero dependencies; ~345 KiB hot `.text`+`.rodata` mapped by PID 1, ~183 KiB `.text.cold` isolated for CLI)
+- **Binary**: `graninit v0.1.0` (`302 KiB` freestanding static ELF, `no_std`, no libc, zero dependencies; ~216 KiB hot `.text`, ~11 KiB `.text.cold` isolated for CLI)
 - **Rootfses**:
   - `voidbench` (Void Linux): `graninit`, `dinit`, `s6-linux-init`/`s6-svscan`, `runit`
   - `alpinebench` (Alpine Linux 3.21): `busybox 1.37.0`, `openrc 0.55.1`
@@ -41,8 +41,7 @@ Every init system is launched via [bench/launch.c](../bench/launch.c) inside an 
 
 | Init System | Boot to Ready | First Up | Spread | Procs | Tree PSS | PID 1 RSS | Idle CPU | Respawn | Status | Teardown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **graninit (default)**² | **1.35 ms** | **1.00 ms** | **0.35 ms** | **11** | **811 KiB** | **432 KiB** | **0.000 ms/s** | **0.43 ms** | **3.73 ms** | **34.8 ms** |
-| **graninit (`output=null`)**² | **2.97 ms** | **1.75 ms** | **0.75 ms** | **11** | **807 KiB** | **428 KiB** | **0.000 ms/s** | **1.43 ms** | **5.43 ms** | **24.3 ms** |
+| **graninit (default)**² | **0.94 ms** | **0.58 ms** | **0.30 ms** | **11** | **578 KiB** | **372 KiB** | **0.000 ms/s** | **0.39 ms** | **1.11 ms** | **8.7 ms** |
 | busybox | 3.79 ms | 2.43 ms | 1.47 ms | 11 | 1,350 KiB | 912 KiB | 0.000 ms/s | 1001.02 ms | n/a | 2020.9 ms |
 | dinit | 4.90 ms | 3.70 ms | 1.17 ms | 11 | 4,590 KiB | 4,152 KiB | 0.000 ms/s | 1.28 ms | 6.15 ms | 1074.0 ms |
 | s6 (`s6-linux-init`) | 24.55 ms | 22.18 ms | 2.37 ms | 27 | 4,212 KiB | 1,708 KiB | 0.000 ms/s | 1003.99 ms | 4.93 ms | 3076.8 ms |
@@ -61,8 +60,7 @@ Raw JSON: [graninit_10svc.json](../bench/results/graninit_10svc.json), [void_10s
 
 | Init System | Boot to Ready | First Up | Spread | Procs | Tree PSS | PID 1 RSS | Idle CPU | Respawn | Status | Teardown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **graninit (default)**² | **5.30 ms** | **1.96 ms** | **3.35 ms** | **51** | **2,177 KiB** | **516 KiB** | **0.000 ms/s** | **0.88 ms** | **5.52 ms** | **23.0 ms** |
-| **graninit (`output=null`)**² | **6.04 ms** | **2.24 ms** | **3.50 ms** | **51** | **2,201 KiB** | **516 KiB** | **0.000 ms/s** | **1.01 ms** | **5.41 ms** | **23.1 ms** |
+| **graninit (default)**² | **1.89 ms** | **0.75 ms** | **1.11 ms** | **51** | **1,461 KiB** | **464 KiB** | **0.000 ms/s** | **0.35 ms** | **1.05 ms** | **8.7 ms** |
 | busybox | 9.68 ms | 2.56 ms | 6.94 ms | 51 | 2,506 KiB | 976 KiB | 0.000 ms/s | 1001.39 ms | n/a | 2019.7 ms |
 | dinit | 10.92 ms | 4.22 ms | 6.41 ms | 51 | 5,802 KiB | 4,252 KiB | 0.000 ms/s | 0.95 ms | 9.18 ms | 1078.0 ms |
 | s6 (`s6-linux-init`) | 79.60 ms | 59.73 ms | 19.03 ms | 107 | 9,293 KiB | 1,752 KiB | 0.000 ms/s | 1004.55 ms | 4.21 ms | 3079.0 ms |
@@ -93,7 +91,7 @@ Raw JSON: [graninit_50svc.json](../bench/results/graninit_50svc.json), [void_50s
 
 ## Why graninit Is So Fast and Light
 
-1. **Zero runtime linkage (`no_std`, no libc, zero crates)**: A single 532 KiB static x86_64 binary with direct `syscall` instructions — no dynamic linker (`ld.so`), no glibc/libstdc++ startup cost, no shared library page faults.
+1. **Zero runtime linkage (`no_std`, no libc, zero crates)**: A single 302 KiB static x86_64 binary with direct `syscall` instructions — no dynamic linker (`ld.so`), no glibc/libstdc++ startup cost, no shared library page faults.
 2. **Parallel zero-COW multi-core boot (`SpawnPool`)**: During boot, up to 64 services are launched concurrently across all CPU cores via `clone(CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD)` on a temporary demand-paged stack pool (`MmapBuf`, zero heap allocations). Unlike `vfork`, PID 1 does not stall waiting for each `execve()` sequentially; unlike `fork`, it never copies page tables or triggers COW faults in PID 1. The kernel atomically clears each slot's `ctid` and wakes `futex` on `mm_release`, and the entire stack pool is `munmap`ped immediately after boot for 0 KiB steady-state RSS. Steady-state respawns use zero-pipe `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
 3. **Single demand-paged scratch arena (`MmapBuf`)**: The FD table, log buffers, and control reply buffer share one anonymous mapping (1 `mmap` syscall, 1 VMA) backed by lazy kernel zero pages — untouched pages consume 0 bytes of RSS and trigger 0 page faults at boot.
 4. **Shared environment blocks & `O(N)` unit loading**: Services inheriting the global environment share a single reference-counted `EnvBlock` (`Rc<EnvBlock>`), and dependency resolution uses an open-addressed FNV-1a `NameIndex` hash table instead of `O(N²)` scans.

@@ -23,9 +23,7 @@ The syntax is a strict subset of TOML (`[section]`, `key = value`, basic/literal
 | `cgroup2` | bool | `true` | Mount unified cgroup v2 on `/sys/fs/cgroup` if absent |
 | `services_dir` | string \| array | `["/etc/graninit/services.d"]` | Directories containing `*.gran` unit files |
 | `quiet` | bool | `false` | Suppress routine boot/shutdown progress on `/dev/console` |
-| `watchdog_sec` | int | `0` (off) | Keep the hardware watchdog `watchdog_device` (default `/dev/watchdog`) armed with this timeout and pet it every half of it. A driver that loads after boot is waited for a minute. Disarmed (the magic close) at an orderly shutdown; not in a `--user` session |
-| `sandbox_mount_setattr` | bool | `true` | Make mount trees read-only with `mount_setattr(2)` (Linux 5.12); `false` (or an older kernel) uses `/proc/self/mountinfo`, mount by mount |
-| `sandbox_openat2` | bool | `true` | Open sandbox paths with `openat2(2)` and `RESOLVE_NO_SYMLINKS` (Linux 5.6); `false` (or an older kernel) walks them component by component. Either way a path with a symlink in it is refused | 
+| `watchdog_sec` | int | `0` (off) | Keep the hardware watchdog `watchdog_device` (default `/dev/watchdog`) armed with this timeout and pet it every half of it. A driver that loads after boot is waited for a minute. Disarmed (the magic close) at an orderly shutdown |
 | `default_target` | string | — | A [target](#targets-hooks-conditions-and-sockets) started at boot, with what it needs and wants, in addition to the units marked `boot` (not in rescue mode). `graninit.unit=NAME` on the kernel command line overrides it |
 | `debug` | bool | `false` | Record every spawn, exit, timer, and shutdown transition in `graninit.log` |
 
@@ -83,15 +81,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `condition_virtualization` | string | — | `"true"` (any VM or container), `"false"` (real hardware), `"vm"` or `"container"`; otherwise skipped |
 | `sockets` | array of tables | `[]` | Sockets PID 1 binds and passes to the unit (see below) |
 | `on_demand` | bool | `true` | With `sockets`: start the unit when something connects, not at boot |
-| `no_new_privs` | bool | on with any key below | `PR_SET_NO_NEW_PRIVS`: the process and its children can never gain privileges (setuid files, file capabilities) |
-| `cap_bounding` | array | — | Capabilities (`"CAP_NET_BIND_SERVICE"`) the process and its children can ever have; `[]` drops all. Unset: unchanged |
-| `cap_ambient` | array | `[]` | Capabilities kept across the switch to `user` (a service that is not root and binds port 443); must be in `cap_bounding` |
-| `private_tmp` | bool | `false` | A private `tmpfs` on `/tmp` (and `/var/tmp`, if that is a directory) |
-| `protect_system` | bool \| string | `false` | `true`: `/usr`, `/boot`, `/efi` read-only; `"full"`: also `/etc`; `"strict"`: everything except `/dev`, `/proc`, `/sys`, `/run`, `create_dirs`, `read_write_paths` (and `/tmp` with `private_tmp`) |
-| `read_only_paths`, `read_write_paths` | array | `[]` | Read-only trees, and writable ones inside what `protect_system` made read-only (a mount that was read-only before the sandbox stays so, inside the hole too). A path that does not exist is skipped; one with a symbolic link anywhere in it (the last component too) fails the unit |
 | `watchdog_ms` | int | — | The service must send `WATCHDOG=1` to `$NOTIFY_SOCKET` at least this often (100 ms or more); it gets `WATCHDOG_USEC` and `WATCHDOG_PID`. Silence, or `WATCHDOG=trigger`, stops it and, unless `restart = "never"`, starts it again |
-| `persistent` | bool | `false` | With `cron`: a run missed while the machine was off happens at boot (the time of the last run is kept in `/var/lib/graninit/timers/NAME`, or `$XDG_STATE_HOME/graninit/timers/` in a user session). Not on a clock that was never set (before 2020-09-13), and not for a unit with no stamp yet |
-| `timezone` | string | `"local"` | `cron` is read in the time of `/etc/localtime` (TZif v1-v3 with the POSIX rule for later years; UTC if there is none) or, with `"utc"`, UTC. A time the clocks skip is not run that day; one they repeat runs once, the first time |
 | `after` | string \| array | `[]` | Soft ordering: wait until listed units settle (active, stopped, or failed) |
 | `before` | string \| array | `[]` | Inverse of `after` |
 | `restart` | string | `"always"` | `"always"`, `"on-failure"`, or `"never"` |
@@ -102,14 +92,7 @@ One or more `[unit-name]` sections per file. Unit names may contain ASCII alphan
 | `max_backoff_ms` | int | `1000` | Maximum exponential backoff delay |
 | `stop_signal` | string | `"TERM"` | Stop signal (`HUP`, `INT`, `QUIT`, `USR1`, `USR2`, `TERM`) |
 | `stop_timeout_ms` | int | `5000` | Time after `stop_signal` before escalating to `SIGKILL` |
-| `kill_mode` | string | `"group"` | `"group"` (`-pgid`; members of the group that outlive the main process get until `stop_timeout_ms`, then `SIGKILL`), `"process"` (main PID only), `"cgroup"` (whole subtree, nested cgroups included; `SIGKILL` through `cgroup.kill`, other signals with the cgroup briefly frozen so no PID can be reused in between), or `"mixed"` |
-| `cgroup` | bool | *(auto)* | Isolate unit in `/sys/fs/cgroup/graninit.slice/<unit>` (auto-enabled when limits/cgroup kill are set) |
-| `cgroup_delegate` | bool | `false` | Delegate subtree controllers under `<unit>` (e.g. for `dockerd`/`containerd`) |
-| `memory_max` | int \| string | — | Cgroup v2 hard memory cap (e.g. `"512M"`, `"4G"`, `"max"`) |
-| `memory_high` | int \| string | — | Cgroup v2 soft memory throttle threshold |
-| `cpu_quota` | string | — | Cgroup v2 `cpu.max` quota percentage (e.g. `"50%"`, `"200%"`, `"max"`) |
-| `cpu_weight` | int | — | Cgroup v2 `cpu.weight` share (`1..=10000`) |
-| `pids_max` | int \| `"max"` | — | Cgroup v2 max tasks/processes in the unit |
+| `kill_mode` | string | `"group"` | `"group"` (`-pgid`; members of the group that outlive the main process get until `stop_timeout_ms`, then `SIGKILL`), `"process"` (main PID only), or `"mixed"` (`stop_signal` to main PID, escalating to group `SIGKILL`) |
 | `every` | string | — | Run periodically on a monotonic interval (e.g. `"30s"`, `"5m"`, `"1h"`); non-overlapping |
 | `cron` | string | — | Run on a 5-field UTC cron schedule or `@hourly`/`@daily`/`@weekly`/`@monthly` |
 | `on_boot` | bool | *(true for `every`, false for `cron`)* | Also run immediately during boot for scheduled units |
@@ -145,14 +128,6 @@ sockets = [
 ```
 
 `listen` is `unix:`, `unixgram:`, `unixseq:`, `fifo:` plus an absolute path, or `tcp:`, `udp:` plus `a.b.c.d:port`, or `tcp6:`, `udp6:` plus `[addr]:port`; `mode` (octal string, default `"0666"`) applies to socket and FIFO files; `name` (default: the unit name) is what `LISTEN_FDNAMES` says. At most 13 per unit. PID 1 creates them (and the directories, never through a symlink) at boot, shows the unit as `listening`, and starts it when something connects or writes. The process gets them as fds 3, 4, ... with `LISTEN_PID`, `LISTEN_FDS` and `LISTEN_FDNAMES` set. PID 1 keeps the sockets while the service is down or restarting, so clients queue instead of being refused. A unit that stops listens again (`mask` it to keep it down); one that ends within `settle_ms` of starting (without having taken what woke it, say) is not listened for at once: after `burst` such ends the wait doubles from `backoff_ms` up to `max_backoff_ms`, as for a crashing service. With `on_demand = false` the unit starts at boot as usual and only the sockets outlive it. `ready = "notify"` together with `sockets` uses `NOTIFY_SOCKET` only: fd 3 is the first socket, not the readiness pipe. A socket that cannot be bound (the address is in use, a file is in the way) fails the unit; a reload tries again. One process per connection (`socket_accept = true`) is not supported. `graninit import` does not turn `.socket` units into `sockets` yet.
-
----
-
-## Sandboxing, watchdogs and timers
-
-A unit with `no_new_privs`, capabilities, `private_tmp`, `protect_system` or `read_only_paths` is started in a mount namespace of its own, made a slave of the host's before anything is mounted, outside the boot pool. `protect_system = "strict"` makes the whole tree read-only with `mount_setattr(2)` and `AT_RECURSIVE` (a bind mount remounted read-only would leave submounts writable), then binds the writable holes over themselves. It needs PID 1's privileges: a `--user` supervisor cannot start such a unit, and the unit fails with "cannot set up its sandbox". `/` must be a mount's root, as it is for PID 1; in a chroot the unit refuses to start rather than risk mounting through a shared parent.
-
-`graninit import` maps `NoNewPrivileges=`, `CapabilityBoundingSet=` (including `~`), `AmbientCapabilities=`, `PrivateTmp=`, `ProtectSystem=`, `ReadOnlyPaths=`, `ReadWritePaths=`, `WatchdogSec=` and, for timers, `Persistent=` and local time (`OnCalendar=... UTC` becomes `timezone = "utc"`). Services whose unit files had `ProtectSystem=strict` really are strict now: what they write must be in `StateDirectory=`/`RuntimeDirectory=`/`ReadWritePaths=`.
 
 ---
 
@@ -203,23 +178,11 @@ When invoked with PID != 1 (or via `graninitctl`, `poweroff`, `reboot`, `halt`, 
 | `graninit analyze` | Print boot duration and per-unit start/ready timeline |
 | `graninit deps [NAME...]` | Show `needs` and `after` dependency edges |
 | `graninit logs NAME [-n N] [-f]` | Show the last `N` lines (default 50; `0` = all) of a unit's log (after a rotation, from `NAME.log.1` too). `-f` keeps printing what is appended, across rotations and truncation, without losing or repeating a line |
-| `graninit enable\|disable [--now] NAME...` | Start the unit at boot (or not): writes `overrides.d/NAME.d/10-enable.conf` (`boot = true\|false`), tells the supervisor to reload; `--now` also starts or stops it. A masked unit is not enabled |
-| `graninit mask [--now] NAME...` / `unmask NAME...` | Never start the unit, even when asked (`overrides.d/NAME.mask`, a link to `/dev/null`); `unmask` refuses to remove anything that is not such a mask |
-| `graninit edit NAME` | Edit `overrides.d/NAME.d/override.conf` with `$VISUAL`, `$EDITOR` or `vi`. The result is loaded with the unit's other drop-ins, as the supervisor would, before it replaces the file (all or nothing: a crash never leaves half of one); an error is shown, and you can edit again or abandon the change |
-| `graninit tree [--ascii] [NAME...]` | What depends on what: `[needs]`, `[binds]`, `[wants]` (also from `wanted_by`) and `[after]`, with live states when the supervisor runs; `(*)` marks what was shown above, `(cycle)` a loop. Without names, the top of the graph |
-| `graninit cat NAME...` | The unit's section of its file, each drop-in with its path, whether it is masked, and the settings that result |
-| `graninit --user [VERB ...]` | The supervisor of a user's session (no verb) or its client: every command above works on the user's own units and files; also `exit` and `import-env KEY[=VALUE]...`. See docs/DAILY_DRIVE.md |
 | `graninit reopen-logs` | Close open log FDs for external log rotation |
 | `graninit poweroff \| reboot \| halt` | Orderly system shutdown |
 | `graninit kexec` (or `reboot --kexec`) | Orderly shutdown, then boot the kernel loaded with `kexec -l` (kexec-tools). Refused, with nothing stopped, if `/sys/kernel/kexec_loaded` is not `1`; if the kernel is unloaded during shutdown, it reboots normally instead |
 | `graninit stats` | Internal PID 1 counters (boot time, wakeups, heap stats, event counts) |
 | `graninit check` | Validate config and unit files offline before rebooting |
-| `graninit convert-systemd FILE [TIMER]` | Convert a systemd `.service` (and `.timer`) into `.gran` TOML |
-| `graninit import [--root DIR] [--out DIR] [--from auto\|systemd\|runit\|openrc\|sysv\|none] [--dry-run] [--force]` | Write units for the system under `--root` (default `/`) into `--out` (default `/etc/graninit/services.d`): `00-early.gran`, `10-devices.gran` (systemd-udevd, eudev or mdev), `20-system.gran` (D-Bus, ready once it accepts connections, and elogind), `50-<name>.gran` per enabled service of the current init system, `30-network-online.gran` when one of them orders itself after `network-online.target` (see `wait-online`), and `graninit.conf` with `[getty] program` if there is none. Never overwrites an existing file (unless `--force`) and never defines a unit twice; dependencies on units that do not exist are left out with a comment |
-| `graninit wait-online [--timeout SECONDS]` | Wait until there is a default route (IPv4 or IPv6) on an interface other than `lo`; exit `0` then, or `1` after `SECONDS` (default 30). Woken by rtnetlink route changes, no polling loop. It is what the `network-online` oneshot written by `import` runs unless NetworkManager is imported (then it runs `nm-online -q -t 30`); units are ordered `after` it, so an offline machine still boots |
-| `graninit mount-local [--timeout SECONDS]` | Mount the local file systems of `/etc/fstab` other than `/` and enable swap, once devices exist (the unit `fstab` that `import` writes runs it after `udev-trigger`). `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=` devices are waited for in `/dev/disk/by-*` up to `SECONDS` (default 5), then looked for by reading superblocks (ext2/3/4, XFS, btrfs, FAT, swap) and GPT/MBR partition tables, so it also works with BusyBox `mdev`, which makes no such links. An identifier found on more than one device (a cloned disk, two sticks with the same label) is not guessed at: a warning names the devices and the entry is left as it is, so it fails to mount. Exits `1` if something not marked `nofail` failed |
-| `graninit tmpfiles [--create] [--remove] [--boot] [--root DIR] [--prefix PATH]... [FILE...]` | Apply `tmpfiles.d(5)` from `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and `/lib` `tmpfiles.d/*.conf` (a file name in an earlier directory hides the same name in a later one; an empty file or a link to `/dev/null` masks): types `d D q Q e f p L w z Z r R`, modifiers `+ ! - =`, specifiers `%t %T %V %S %C %L %u %U %g %G %h %H %m %b %v`, globs in `w z Z r R`. `--create` makes and adjusts, `--remove` removes (`r`, `R`, the contents of `D`), `--boot` also applies `!` lines. Never follows a symlink that is not owned by root (so a user cannot redirect a `/tmp` entry), stays on one file system when it recurses and never enters another mount, a bind mount of the same file system included (`openat2(2)` with `RESOLVE_NO_XDEV`, Linux 5.6; before it only a different file system is told apart). `r`/`R`/`D` removal reads a directory a batch at a time and has no depth limit; `Z` goes at most 128 levels deep (a deeper tree is an error), and a glob has at most 32 components after its first wildcard. Ages are ignored: nothing is cleaned by age. Types needing more (`C`, `c`, `b`, `a`, `h`...) are counted and skipped. The `tmpfiles` unit that `import` writes runs it with `--create --remove --boot` |
-| `graninit selftest` | Exercise every Linux kernel interface `graninit` depends on |
 
 Pass `--tsv` to any command for script-friendly tab-separated output.
 

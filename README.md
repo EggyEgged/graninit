@@ -1,12 +1,12 @@
 # graninit
 
-An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for minimal systems: early boot is done natively in PID 1, and `graninit import` turns the services your current init system enables into graninit units. It has booted minimal Alpine, Debian and Arch images built from their stock packages in QEMU (see the [Tested matrix](#tested-matrix)), but it is **not yet a drop-in replacement for systemd, OpenRC, runit, s6 or dinit on a desktop**: there is no logind and no journal.
+An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for minimal systems: early boot is done natively in PID 1, and services are configured with compact TOML `.gran` files. It is **not a drop-in replacement for systemd on a desktop**: there is no logind and no journal.
 
-- **532 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `graninit import` + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); PID 1 maps only its own ~345 KiB of it (280 KiB of code, 66 KiB of read-only data); the ~183 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
-- **428–516 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
-- **1.35 ms** boot to 10 running services; **5.30–6.04 ms** boot to 50 running services (64-way zero-COW multi-core `CLONE_VM` parallel spawning)
+- **302 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); the ~11 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
+- **372–464 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
+- **0.94 ms** boot to 10 running services; **1.89 ms** boot to 50 running services (64-way zero-COW multi-core `CLONE_VM` parallel spawning)
 - **0.000 ms/s** idle CPU and **0 runtime heap allocations** in steady-state supervision
-- **23 ms** full orderly shutdown (50 services)
+- **8.7 ms** full orderly shutdown (50 services)
 
 ---
 
@@ -16,8 +16,7 @@ Measured from `CLOCK_BOOTTIME` immediately before `execv("/sbin/init")` to all 5
 
 | Init System | Boot (50 svcs) | PID 1 RSS | Tree PSS | Procs | Idle CPU | Respawn | Teardown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **graninit (default, logging ON)** | **5.30 ms** | **516 KiB** | **2,177 KiB** | **51** | **0.000 ms/s** | **0.88 ms** | **23.0 ms** |
-| **graninit (`output=null`)** | **6.04 ms** | **516 KiB** | **2,201 KiB** | **51** | **0.000 ms/s** | **1.01 ms** | **23.1 ms** |
+| **graninit (default, logging ON)** | **1.89 ms** | **464 KiB** | **1,461 KiB** | **51** | **0.000 ms/s** | **0.35 ms** | **8.7 ms** |
 | busybox | 9.68 ms | 976 KiB | 2,506 KiB | 51 | 0.000 ms/s | 1001.39 ms | 2019.7 ms |
 | dinit | 10.92 ms | 4,252 KiB | 5,802 KiB | 51 | 0.000 ms/s | 0.95 ms | 1078.0 ms |
 | s6 (`s6-linux-init`) | 79.60 ms | 1,752 KiB | 9,293 KiB | 107 | 0.000 ms/s | 1004.55 ms | 3079.0 ms |
@@ -30,19 +29,16 @@ Measured from `CLOCK_BOOTTIME` immediately before `execv("/sbin/init")` to all 5
 ## Daily-Driver Features
 
 - **Dependency-ordered parallel boot**: DAG topological ordering with `needs` (hard dependencies), `after` / `before` (soft ordering), automatic cycle isolation, and transitive `needs` startup on `graninit start`.
-- **Distribution-agnostic early boot, inside PID 1**: kernel filesystems (`/proc`, `/sys`, `devtmpfs`, `/dev/pts`, `/dev/shm`, `/run`, `cgroup2`, skipping what the initramfs mounted), `builtin = "fstab"` (remount `/` rw, `fsck` only where the pass field is non-zero and the filesystem is not mounted yet, nested mounts level by level with each level mounted in parallel, `UUID=`/`LABEL=`, `swapon`; or `fstab-root` before the device manager and `graninit mount-local` after it, which also finds `UUID=`/`LABEL=` disks by reading their superblocks when no udev links exist), `graninit tmpfiles` (`tmpfiles.d(5)`, symlink-safe), `builtin = "hostname"` (`/etc/hostname` or OpenRC's `conf.d`), `builtin = "sysctl"` (`sysctl.d(5)` order, written straight to `/proc/sys`) and `builtin = "linkup"` (rtnetlink). Absent configuration costs a failed `open()`, never a process.
+- **Distribution-agnostic early boot, inside PID 1**: kernel filesystems (`/proc`, `/sys`, `devtmpfs`, `/dev/pts`, `/dev/shm`, `/run`, `cgroup2`, skipping what the initramfs mounted), `builtin = "fstab"` / `"fstab-root"` (remount `/` rw, `fsck` only where the pass field is non-zero and the filesystem is not mounted yet, nested mounts level by level with each level mounted in parallel, `/dev/disk/by-*` `UUID=`/`LABEL=`, `swapon`), `builtin = "hostname"` (`/etc/hostname` or OpenRC's `conf.d`), `builtin = "sysctl"` (`sysctl.d(5)` order, written straight to `/proc/sys`) and `builtin = "linkup"` (rtnetlink). Absent configuration costs a failed `open()`, never a process.
 - **Background helpers that never hold up boot**: `builtin = "modules"` batches `modules-load.d(5)` and `/etc/modules` into one `modprobe -a`, and `builtin = "vconsole-keymap"` / `"vconsole-font"` run `loadkeys` / `setfont` for `vconsole.conf(5)` (or Void's `rc.conf`, OpenRC's `conf.d`). They start from the parallel boot pool alongside services and nothing waits for them.
-- **`graninit import`**: offline and non-destructive. It finds the system's device manager (`systemd-udevd`, eudev, `mdev`), getty (`agetty`, `getty`, `fgetty`, BusyBox), D-Bus (`dbus-daemon`, `dbus-broker`), elogind, `modprobe`/`loadkeys`/`setfont` on usr-merged and split-usr layouts, bakes their absolute paths into units, and converts enabled systemd `.service`/`.timer` units (with drop-ins, templates, `Wants=`/`Requires=` closure), runit services and OpenRC/SysV scripts. A normal boot never searches `$PATH`.
-- **Readiness notification**: `ready = "notify"` supports both an fd-3 pipe (s6-style: any byte; `dbus-daemon --print-address=3`) and systemd-style `NOTIFY_SOCKET` datagrams (a `READY=1` line; `STATUS=` and friends are ignored) with configurable fallback timeout. `import` makes D-Bus ready only once it accepts connections, and turns `network-online.target` into a bounded `network-online` oneshot (`graninit wait-online`, or `nm-online` with NetworkManager).
+- **Readiness notification**: `ready = "notify"` supports both an fd-3 pipe (s6-style: any byte; `dbus-daemon --print-address=3`) and systemd-style `NOTIFY_SOCKET` datagrams (a `READY=1` line; `STATUS=` and friends are ignored) with configurable fallback timeout.
 - **Process supervision & crash-loop protection**: `always`, `on-failure`, and `never` policies with configurable settle time, burst tolerance, and bounded exponential backoff.
-- **Per-service credentials, cgroup v2 & resource controls**: `user`, `group` (with supplementary groups), `chdir`, `umask`, `env_file`, `create_dirs` (like `RuntimeDirectory=`), `nice`, `oom_score_adj` (PID 1 itself runs at `-1000`; every service is reset to `0` or its configured value), `limit_*`, plus opt-in per-unit cgroup v2 limits (`memory_max`, `memory_high`, `cpu_quota`, `cpu_weight`, `pids_max`, `cgroup_delegate`) and `kill_mode` (`group`, `process`, `cgroup`, `mixed`).
+- **Per-service credentials & resource limits**: `user`, `group` (with supplementary groups), `chdir`, `umask`, `env_file`, `create_dirs` (like `RuntimeDirectory=`), `nice`, `oom_score_adj` (PID 1 itself runs at `-1000`; every service is reset to `0` or its configured value), `limit_*`, and `kill_mode` (`group`, `process`, `mixed`).
 - **Native cron & periodic scheduling**: `cron` (5-field UTC + `@hourly`/`@daily`/`@weekly`/`@monthly`) and `every` interval timers run in PID 1's existing `epoll_wait` loop with non-overlapping guards — zero extra cron daemons needed.
-- **Targets, hooks and sockets**: `type = "target"` milestones with `wants`/`wanted_by`/`default_target`, `exec_pre`/`exec_post`/`exec_reload`, `binds_to`, `conflicts`, `condition_path_exists`/`condition_virtualization`, and `sd_listen_fds` socket activation (PID 1 holds the sockets, so clients queue while a service restarts).
-- **Hardening and timers**: `no_new_privs`, capability sets (`cap_bounding`, `cap_ambient`), `private_tmp`, `protect_system`, read-only/read-write paths, per-service `watchdog_ms` (`WATCHDOG=1`), a petted hardware watchdog (`watchdog_sec`), `cron` in local time (TZif) and `persistent` timers that catch up after the machine was off.
-- **Administration without editing unit files**: `graninit enable|disable|mask|unmask|edit|cat|tree` write drop-ins and masks next to your units (all-or-nothing, checked before use), and `graninit --user` supervises a user's session (PipeWire, portals, the session bus) with its own control socket, config and logs.
+- **Targets, hooks, watchdogs and sockets**: `type = "target"` milestones with `wants`/`wanted_by`/`default_target`, `exec_pre`/`exec_post`/`exec_reload`, `binds_to`, `conflicts`, `condition_path_exists`/`condition_virtualization`, per-service `watchdog_ms` (`WATCHDOG=1`), a petted hardware watchdog (`watchdog_sec`), drop-in `*.d/*.conf` overrides & `/dev/null` masks, and `sd_listen_fds` socket activation (PID 1 holds the sockets, so clients queue while a service restarts).
 - **Built-in timestamped logging**: ISO-8601 UTC millisecond timestamps per line, size-based rotation of every log, `graninit.log` included (`<name>.log` -> `.1` ... `.N`, `log_keep`), `reopen-logs`, and `graninit logs NAME [-n N] [-f]`.
-- **Live configuration & migration**: `graninit daemon-reload` reloads `graninit.conf` and `services.d/*.gran` with zero downtime for running services, and `graninit convert-systemd` translates `.service`/`.timer` files to `.gran` (see [examples/services.d/40-docker-host.gran](examples/services.d/40-docker-host.gran)).
-- **Boot & graph inspection**: `graninit analyze` (microsecond per-unit boot timeline), `graninit deps`, `graninit status`, `graninit stats`, `graninit check`, and `graninit selftest`.
+- **Live configuration reload**: `graninit daemon-reload` reloads `graninit.conf` and `services.d/*.gran` with zero downtime for running services.
+- **Boot & graph inspection**: `graninit analyze` (microsecond per-unit boot timeline), `graninit deps`, `graninit status`, `graninit stats`, and `graninit check`.
 - **OOM safety**: PID 1 runs at `oom_score_adj = -1000` and keeps it through the parallel boot pool and every later respawn, restart and timer start (each a `vfork` child, which the kernel exempts from `oom_score_adj` propagation; covered by unit and integration tests). `graninit stats` reports PID 1's current value.
 - **Orderly shutdown & safety**: Reverse-order service stop with per-unit `stop_signal` and `stop_timeout_ms`, oneshot `exec_stop` commands, `/etc/graninit/shutdown.d` hooks, `SIGINT` (Ctrl-Alt-Del, trapped so the kernel never resets the machine on its own), every wait bounded (a service process that never reaches `execve` is killed after 5 s, a hung `exec_stop` or hook is left behind at the shutdown deadline, the control socket keeps slots for root and drops idle clients) & `SIGPWR` handling, its own log files closed and `swapoff` before filesystem unmount (busy ones remounted read-only first), `sync`, read-only root remount, rescue mode (`graninit.rescue` / `single`), and PID 1 panic isolation. If `reboot(2)` fails, PID 1 falls back to restart/halt and otherwise stays up rather than exiting (which would panic the kernel).
 - **kexec**: `kexec -l <kernel> ...` (kexec-tools) then `reboot --kexec` (or `graninit kexec`). Refused up front if `/sys/kernel/kexec_loaded` is not `1`.
@@ -55,21 +51,17 @@ Measured from `CLOCK_BOOTTIME` immediately before `execv("/sbin/init")` to all 5
 # Build the freestanding x86_64 binary
 cargo build --release
 
-# Run unit tests, syscall ABI verification, binary layout check, and kernel selftest
+# Run unit tests, syscall ABI verification, and binary layout check
 cargo test --lib --target x86_64-unknown-linux-gnu
 python3 tests/check_sys_numbers.py
 python3 tests/check_layout.py   # client-only code stays out of PID 1's pages
-./target/x86_64-unknown-none/release/graninit selftest
 sh tests/test_install.sh        # install.sh on usr-merged and split-usr scratch roots (no root needed)
-
-# Boot Alpine, Debian and Arch in QEMU under graninit (no root needed; see "Tested matrix")
-python3 -I tests/vm/run_vm_tests.py
 
 # Run full PID 1 namespace integration tests (requires root)
 doas env GRANINIT_TEST_BUSYBOX=/path/to/busybox.static python3 -I tests/integration.py
 
-# Install next to your current init, write units for this system, add a boot entry
-doas sh scripts/install.sh --import --add-boot-entry
+# Install next to your current init and add a boot entry
+doas sh scripts/install.sh --add-boot-entry
 ```
 
 See [docs/DAILY_DRIVE.md](docs/DAILY_DRIVE.md) for safe single-boot installation (`init=/usr/local/sbin/graninit`) and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the complete config & CLI reference.
