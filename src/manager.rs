@@ -647,7 +647,9 @@ impl Manager {
         self.pids = PidMap::with_capacity(units.len() + 16);
         self.cyclic = cyclic;
         self.units = units;
-        self.prepare_sockets();
+        if !self.silent {
+            self.prepare_sockets();
+        }
         self.detect_virt_if_needed();
         self.order = order;
         for e in &errors { self.error(e.as_bytes()); }
