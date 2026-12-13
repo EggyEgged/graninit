@@ -343,10 +343,18 @@ fn import_system(root: &str, refresh: bool) {
     let svcs = format!("{etc}/services.d");
     let _ = sys::mkdirs(svcs.as_bytes(), 0o755);
 
+    let has_dm = ["/etc/systemd/system/display-manager.service", "/usr/lib/systemd/system/display-manager.service"]
+        .iter()
+        .any(|rel| sys::read_link(format!("{root}{rel}").as_bytes()).ok().flatten().is_some());
+    let ttys = if has_dm {
+        "[\"tty2\", \"tty3\", \"tty4\", \"tty5\", \"tty6\"]"
+    } else {
+        "[\"tty1\", \"tty2\", \"tty3\", \"tty4\", \"tty5\", \"tty6\"]"
+    };
     let getty = find_in_root(root, &["/usr/sbin/agetty", "/sbin/agetty", "/usr/bin/agetty", "/sbin/getty"])
         .unwrap_or_else(|| "/sbin/agetty".into());
     let conf = format!(
-        "{HEADER}[graninit]\nlog_dir = \"/var/log/graninit\"\n\n[getty]\nttys = [\"tty1\", \"tty2\", \"tty3\", \"tty4\", \"tty5\", \"tty6\"]\nprogram = {}\n",
+        "{HEADER}[graninit]\nlog_dir = \"/var/log/graninit\"\n\n[getty]\nttys = {ttys}\nprogram = {}\n",
         esc_toml(&getty)
     );
     write_if_allowed(&format!("{etc}/graninit.conf"), &conf, refresh);
