@@ -224,6 +224,7 @@ pub const SIG_BLOCK: i32 = 0;
 pub const SIG_SETMASK: i32 = 2;
 
 pub const EPOLIN: u32 = 0x001;
+pub const EPOLLPRI: u32 = 0x002;
 pub const EPOLL_CTL_ADD: i32 = 1;
 pub const EPOLL_CTL_DEL: i32 = 2;
 pub const EPOLL_CLOEXEC: i32 = o::CLOEXEC;

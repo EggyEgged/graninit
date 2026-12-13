@@ -36,6 +36,7 @@ const EVIOCREVOKE: usize = 0x4004_4591;
 const VT_ACTIVATE: usize = 0x5606;
 
 const EV_DBUS: u64 = 1;
+const EV_VT_ACTIVE: u64 = 2;
 const EV_FIFO_BASE: u64 = 100;
 
 #[derive(Clone, Debug)]
@@ -66,6 +67,69 @@ pub fn lookup_uid(uid: u32) -> PasswdEntry {
         }
     }
     PasswdEntry { name: format!("uid{uid}"), gid: uid, home: "/".into(), shell: "/bin/sh".into() }
+}
+
+/// Parses supplementary GIDs for `username` from `/etc/group` text.
+pub fn parse_user_groups(group_text: &str, username: &str, primary_gid: u32) -> Vec<u32> {
+    let mut gids = Vec::new();
+    gids.push(primary_gid);
+    for line in group_text.lines() {
+        let mut f = line.split(':');
+        let (Some(_name), Some(_pw), Some(gid_s), Some(members)) =
+            (f.next(), f.next(), f.next(), f.next())
+        else { continue };
+        if members.split(',').any(|m| m.trim() == username) {
+            if let Ok(g) = gid_s.trim().parse::<u32>() {
+                if !gids.contains(&g) {
+                    gids.push(g);
+                }
+            }
+        }
+    }
+    gids
+}
+
+fn lookup_user_groups(username: &str, primary_gid: u32) -> Vec<u32> {
+    if let Ok(raw) = sys::read_file(b"/etc/group", 4 << 20) {
+        if let Ok(text) = core::str::from_utf8(&raw) {
+            return parse_user_groups(text, username, primary_gid);
+        }
+    }
+    alloc::vec![primary_gid]
+}
+
+/// Parses `/sys/class/tty/tty0/active` (e.g. `"tty2\n"`) into a VT number.
+pub fn parse_active_vt(text: &str) -> Option<u32> {
+    text.trim().strip_prefix("tty")?.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn read_active_vt(fd: RawFd) -> Option<u32> {
+    if fd < 0 {
+        return None;
+    }
+    let _ = sys::seek_to(fd, 0);
+    let mut buf = [0u8; 32];
+    let n = sys::read(fd, &mut buf).ok()?;
+    let text = core::str::from_utf8(&buf[..n]).ok()?;
+    parse_active_vt(text)
+}
+
+fn current_active_vt() -> Option<u32> {
+    let raw = sys::read_file(b"/sys/class/tty/tty0/active", 32).ok()?;
+    parse_active_vt(core::str::from_utf8(&raw).ok()?)
+}
+
+fn switch_vt(vtnr: u32) {
+    if vtnr == 0 {
+        return;
+    }
+    if current_active_vt() == Some(vtnr) {
+        return;
+    }
+    if let Ok(tty0) = sys::open(b"/dev/tty0", sys::o::RDWR | sys::o::CLOEXEC, 0) {
+        let _ = sys::ioctl_us(tty0, VT_ACTIVATE, vtnr as usize);
+        sys::close_quiet(tty0);
+    }
 }
 
 /// Extracts `c1` from `/proc/<pid>/cgroup` containing `.../session-c1.scope`.
@@ -136,12 +200,14 @@ impl Session {
 
     fn release_all_devices(&mut self) {
         for dev in self.devices.drain(..) {
-            if dev.major == MAJOR_DRM {
-                let _ = sys::ioctl_us(dev.fd, DRM_IOCTL_DROP_MASTER, 0);
-            } else if dev.major == MAJOR_INPUT {
-                let _ = sys::ioctl_us(dev.fd, EVIOCREVOKE, 0);
+            if dev.fd >= 0 {
+                if dev.major == MAJOR_DRM {
+                    let _ = sys::ioctl_us(dev.fd, DRM_IOCTL_DROP_MASTER, 0);
+                } else if dev.major == MAJOR_INPUT {
+                    let _ = sys::ioctl_us(dev.fd, EVIOCREVOKE, 0);
+                }
+                sys::close_quiet(dev.fd);
             }
-            sys::close_quiet(dev.fd);
         }
     }
 }
@@ -230,7 +296,8 @@ fn spawn_user_manager(uid: u32, pw: &PasswdEntry, runtime_dir: &str) -> i32 {
         (String::from("PATH"), graninit::manager::DEFAULT_PATH.to_string()),
     ];
     let Ok(mut setup) = ExecSetup::new(&argv, &env) else { return 0 };
-    setup.set_user((uid, pw.gid, Vec::new()));
+    let groups = lookup_user_groups(&pw.name, pw.gid);
+    setup.set_user((uid, pw.gid, groups));
     let null = sys::open(b"/dev/null", sys::o::RDWR | sys::o::CLOEXEC, 0).unwrap_or(0);
     let fds = [(null, 0), (null, 1), (null, 2)];
     let pid = setup.spawn(&fds, None, true).unwrap_or(0);
@@ -309,7 +376,7 @@ fn apply_seat_uaccess(active_uid: Option<u32>) {
     set_dev_uaccess(b"/dev/kvm", active_uid);
 }
 
-fn open_device_by_majmin(major: u32, minor: u32) -> Option<RawFd> {
+fn open_device_by_majmin(major: u32, minor: u32, set_master: bool) -> Option<(RawFd, i32)> {
     if major != MAJOR_DRM && major != MAJOR_INPUT {
         return None;
     }
@@ -332,10 +399,15 @@ fn open_device_by_majmin(major: u32, minor: u32) -> Option<RawFd> {
     });
     let path = found?;
     let fd = sys::open(path.as_bytes(), sys::o::RDWR | sys::o::CLOEXEC | sys::o::NONBLOCK, 0).ok()?;
-    if major == MAJOR_DRM {
-        let _ = sys::ioctl_us(fd, DRM_IOCTL_SET_MASTER, 0);
-    }
-    Some(fd)
+    let master_rc = if major == MAJOR_DRM && set_master {
+        match sys::ioctl_us(fd, DRM_IOCTL_SET_MASTER, 0) {
+            Ok(_) => 0,
+            Err(e) => e.0,
+        }
+    } else {
+        0
+    };
+    Some((fd, master_rc))
 }
 
 fn reply(conn: &mut BusConn, req: &Message, sig: &str, body: Vec<u8>, fds: Vec<RawFd>) {
@@ -506,8 +578,145 @@ fn find_session_by_pid<'a>(sessions: &'a [Session], pid: u32) -> Option<&'a Sess
     sessions.iter().rev().find(|s| s.active).or_else(|| sessions.last())
 }
 
+fn emit_session_active_changed(conn: &mut BusConn, sess: &Session) {
+    let mut enc = Encoder::new();
+    enc.push_str(IFACE_SESSION);
+    enc.push_array(8, |e| {
+        e.push_dict_entry("Active", |e2| e2.push_variant_bool(sess.active));
+        e.push_dict_entry("State", |e2| e2.push_variant_str(if sess.active { "active" } else { "online" }));
+    });
+    enc.push_str_array(&[]);
+    let _ = conn.emit_signal(&sess.obj_path(), IFACE_PROPS, "PropertiesChanged", "sa{sv}as", enc.buf, Vec::new());
+}
+
+fn emit_seat_active_changed(conn: &mut BusConn, sessions: &[Session]) {
+    let mut enc = Encoder::new();
+    enc.push_str(IFACE_SEAT);
+    enc.push_array(8, |e| {
+        e.push_dict_entry("ActiveSession", |e2| {
+            if let Some(s) = sessions.iter().rev().find(|s| s.active) {
+                e2.push_variant_struct_so(&s.id, &s.obj_path());
+            } else {
+                e2.push_variant_struct_so("", "/");
+            }
+        });
+    });
+    enc.push_str_array(&[]);
+    let _ = conn.emit_signal("/org/freedesktop/login1/seat/seat0", IFACE_PROPS, "PropertiesChanged", "sa{sv}as", enc.buf, Vec::new());
+}
+
+/// Drops DRM master, revokes input fds, and notifies the compositor via `PauseDevice`
+/// and `PropertiesChanged(Active=false)` so another session or VT can take over cleanly.
+fn pause_session(conn: &mut BusConn, sess: &mut Session) {
+    sess.active = false;
+    write_session_state(sess);
+    let obj_path = sess.obj_path();
+    let _ = sys::write_all(2, format!("logind: pause session {} ({} devices)\n", sess.id, sess.devices.len()).as_bytes());
+    for dev in &mut sess.devices {
+        if dev.major == MAJOR_DRM {
+            if dev.fd >= 0 {
+                let _ = sys::ioctl_us(dev.fd, DRM_IOCTL_DROP_MASTER, 0);
+            }
+        } else if dev.major == MAJOR_INPUT && dev.fd >= 0 {
+            let _ = sys::ioctl_us(dev.fd, EVIOCREVOKE, 0);
+            sys::close_quiet(dev.fd);
+            dev.fd = -1;
+        }
+        let mut enc = Encoder::new();
+        enc.push_u32(dev.major);
+        enc.push_u32(dev.minor);
+        enc.push_str("force");
+        let _ = conn.emit_signal(&obj_path, IFACE_SESSION, "PauseDevice", "uus", enc.buf, Vec::new());
+    }
+    emit_session_active_changed(conn, sess);
+}
+
+/// Restores DRM master and fresh input fds for a previously paused session.
+fn resume_session(conn: &mut BusConn, sess: &mut Session) {
+    sess.active = true;
+    write_session_state(sess);
+    let obj_path = sess.obj_path();
+    let _ = sys::write_all(2, format!("logind: resume session {} ({} devices)\n", sess.id, sess.devices.len()).as_bytes());
+    for dev in &mut sess.devices {
+        if dev.major == MAJOR_DRM {
+            if dev.fd >= 0 {
+                let _ = sys::ioctl_us(dev.fd, DRM_IOCTL_SET_MASTER, 0);
+                let mut enc = Encoder::new();
+                enc.push_u32(dev.major);
+                enc.push_u32(dev.minor);
+                enc.push_u32(0);
+                let _ = conn.emit_signal(&obj_path, IFACE_SESSION, "ResumeDevice", "uuh", enc.buf, alloc::vec![dev.fd]);
+            }
+        } else if dev.major == MAJOR_INPUT {
+            if let Some((new_fd, _)) = open_device_by_majmin(dev.major, dev.minor, false) {
+                dev.fd = new_fd;
+                let mut enc = Encoder::new();
+                enc.push_u32(dev.major);
+                enc.push_u32(dev.minor);
+                enc.push_u32(0);
+                let _ = conn.emit_signal(&obj_path, IFACE_SESSION, "ResumeDevice", "uuh", enc.buf, alloc::vec![new_fd]);
+            }
+        }
+    }
+    emit_session_active_changed(conn, sess);
+}
+
+fn activate_session_by_id(conn: &mut BusConn, sessions: &mut [Session], target_id: &str, do_vt_switch: bool) {
+    for s in sessions.iter_mut() {
+        if s.id != target_id && s.active {
+            pause_session(conn, s);
+        }
+    }
+    let mut target_vtnr = 0u32;
+    let mut target_uid = None;
+    if let Some(s) = sessions.iter_mut().find(|s| s.id == target_id) {
+        target_vtnr = s.vtnr;
+        target_uid = Some(s.uid);
+        if !s.active {
+            resume_session(conn, s);
+        }
+    }
+    let active_id = sessions.iter().rev().find(|s| s.active).map(|s| s.id.as_str());
+    write_seat0_state(active_id, sessions);
+    apply_seat_uaccess(target_uid);
+    emit_seat_active_changed(conn, sessions);
+    if do_vt_switch && target_vtnr > 0 {
+        switch_vt(target_vtnr);
+    }
+}
+
+fn sync_active_vt(conn: &mut BusConn, sessions: &mut [Session], vtnr: u32) {
+    let target_idx = sessions
+        .iter()
+        .rposition(|s| s.vtnr == vtnr && s.seat == "seat0" && s.class != "manager" && s.class != "background");
+    let already_synced = match target_idx {
+        Some(ti) => sessions.iter().enumerate().all(|(i, s)| s.active == (i == ti)),
+        None => sessions.iter().all(|s| !s.active),
+    };
+    if already_synced {
+        return;
+    }
+    let _ = sys::write_all(2, format!("logind: vt switch -> tty{vtnr}\n").as_bytes());
+    for (i, s) in sessions.iter_mut().enumerate() {
+        if s.active && Some(i) != target_idx {
+            pause_session(conn, s);
+        }
+    }
+    if let Some(ti) = target_idx {
+        if !sessions[ti].active {
+            resume_session(conn, &mut sessions[ti]);
+        }
+    }
+    let active_id = sessions.iter().rev().find(|s| s.active).map(|s| s.id.as_str());
+    let active_uid = sessions.iter().rev().find(|s| s.active).map(|s| s.uid);
+    write_seat0_state(active_id, sessions);
+    apply_seat_uaccess(active_uid);
+    emit_seat_active_changed(conn, sessions);
+}
+
 fn teardown_session(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, idx: usize) {
     let mut sess = sessions.remove(idx);
+    let was_active = sess.active;
     sess.release_all_devices();
     let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_DEL, sess.fifo_read, EpollEvent { events: 0, data: 0 });
     sys::close_quiet(sess.fifo_read);
@@ -515,14 +724,27 @@ fn teardown_session(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, 
     if sess.user_mgr_pid > 0 && !sessions.iter().any(|s| s.uid == sess.uid) {
         let _ = sys::kill(sess.user_mgr_pid, sys::SIGTERM);
     }
-    if let Some(next) = sessions.last_mut() {
-        next.active = true;
-        write_session_state(next);
+    while matches!(sys::wait_any_nohang(), Ok((pid, _)) if pid > 0) {}
+    if was_active {
+        let mut next_vtnr = 0u32;
+        if let Some(next) = sessions.iter_mut().rev().find(|s| s.seat == "seat0" && s.class != "manager") {
+            next_vtnr = next.vtnr;
+            if !next.active {
+                resume_session(conn, next);
+            }
+        }
+        let active_id = sessions.iter().rev().find(|s| s.active).map(|s| s.id.as_str());
+        let active_uid = sessions.iter().rev().find(|s| s.active).map(|s| s.uid);
+        write_seat0_state(active_id, sessions);
+        apply_seat_uaccess(active_uid);
+        emit_seat_active_changed(conn, sessions);
+        if next_vtnr > 0 {
+            switch_vt(next_vtnr);
+        }
+    } else {
+        let active_id = sessions.iter().rev().find(|s| s.active).map(|s| s.id.as_str());
+        write_seat0_state(active_id, sessions);
     }
-    let active_id = sessions.iter().rev().find(|s| s.active).map(|s| s.id.as_str());
-    let active_uid = sessions.iter().rev().find(|s| s.active).map(|s| s.uid);
-    write_seat0_state(active_id, sessions);
-    apply_seat_uaccess(active_uid);
     let mut enc = Encoder::new();
     enc.push_str(&sess.id);
     enc.push_str(&sess.obj_path());
@@ -547,6 +769,11 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
 
     let Ok(ep) = sys::epoll_create() else { return 1 };
     let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_ADD, conn.fd, EpollEvent { events: sys::EPOLIN, data: EV_DBUS });
+    let vt_fd = sys::open(b"/sys/class/tty/tty0/active", sys::o::RDONLY | sys::o::CLOEXEC, 0).unwrap_or(-1);
+    if vt_fd >= 0 {
+        let _ = read_active_vt(vt_fd);
+        let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_ADD, vt_fd, EpollEvent { events: sys::EPOLLPRI, data: EV_VT_ACTIVE });
+    }
     crate::sd_notify_ready(envp);
     let _ = sys::write_all(2, b"logind: ready\n");
 
@@ -557,6 +784,12 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
     loop {
         let Ok(n) = sys::epoll_wait(ep, &mut events, -1) else { continue };
         for ev in &events[..n] {
+            if ev.data == EV_VT_ACTIVE {
+                if let Some(vt) = read_active_vt(vt_fd) {
+                    sync_active_vt(&mut conn, &mut sessions, vt);
+                }
+                continue;
+            }
             if ev.data >= EV_FIFO_BASE {
                 let fd = (ev.data - EV_FIFO_BASE) as RawFd;
                 if let Some(pos) = sessions.iter().position(|s| s.fifo_read == fd) {
@@ -670,22 +903,32 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
                 return;
             };
             let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_ADD, r_fd, EpollEvent { events: sys::EPOLIN, data: EV_FIFO_BASE + r_fd as u64 });
-            for s in sessions.iter_mut() { s.active = false; }
+            let eff_seat = if seat.is_empty() { "seat0".to_string() } else { seat };
+            let eff_class = if class.is_empty() { "user".to_string() } else { class };
+            let eff_vtnr = if vtnr == 0 { 1 } else { vtnr };
+            let is_fg_seat = eff_seat == "seat0" && eff_class != "manager" && eff_class != "background";
+            if is_fg_seat {
+                for s in sessions.iter_mut() {
+                    if s.active {
+                        pause_session(conn, s);
+                    }
+                }
+            }
             let sess = Session {
                 id: id.clone(),
                 uid,
                 gid: pw.gid,
                 user: pw.name,
                 leader,
-                vtnr: if vtnr == 0 { 1 } else { vtnr },
-                seat: if seat.is_empty() { "seat0".into() } else { seat },
-                class: if class.is_empty() { "user".into() } else { class },
+                vtnr: eff_vtnr,
+                seat: eff_seat,
+                class: eff_class,
                 session_type: if session_type.is_empty() { "wayland".into() } else { session_type },
                 service,
                 desktop,
                 tty,
                 display,
-                active: true,
+                active: is_fg_seat,
                 fifo_read: r_fd,
                 user_mgr_pid,
                 devices: Vec::new(),
@@ -693,8 +936,15 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             let obj_path = sess.obj_path();
             write_session_state(&sess);
             sessions.push(sess);
-            write_seat0_state(Some(&id), sessions);
-            apply_seat_uaccess(Some(uid));
+            if is_fg_seat {
+                write_seat0_state(Some(&id), sessions);
+                apply_seat_uaccess(Some(uid));
+                emit_seat_active_changed(conn, sessions);
+                switch_vt(eff_vtnr);
+            } else {
+                let active_id = sessions.iter().rev().find(|s| s.active).map(|s| s.id.as_str());
+                write_seat0_state(active_id, sessions);
+            }
 
             let mut enc = Encoder::new();
             enc.push_str(&id);
@@ -703,7 +953,7 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             enc.push_u32(0);
             enc.push_u32(uid);
             enc.push_str("seat0");
-            enc.push_u32(if vtnr == 0 { 1 } else { vtnr });
+            enc.push_u32(eff_vtnr);
             enc.push_bool(false);
             reply(conn, &msg, "soshusub", enc.buf, alloc::vec![w_fd]);
             sys::close_quiet(w_fd);
@@ -809,13 +1059,7 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
         (IFACE_MANAGER, "ActivateSession" | "ActivateSessionOnSeat") => {
             let mut d = Decoder::new(&msg.body, true);
             let id = d.str().unwrap_or_default();
-            for s in sessions.iter_mut() {
-                s.active = s.id == id;
-                write_session_state(s);
-            }
-            write_seat0_state(Some(&id), sessions);
-            let active_uid = sessions.iter().rev().find(|s| s.active).map(|s| s.uid);
-            apply_seat_uaccess(active_uid);
+            activate_session_by_id(conn, sessions, &id, true);
             reply(conn, &msg, "", Vec::new(), Vec::new());
         }
         (IFACE_MANAGER, "TerminateSession" | "ReleaseSession") => {
@@ -872,16 +1116,26 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
         (IFACE_SEAT, "SwitchTo") => {
             let mut d = Decoder::new(&msg.body, true);
             let vtnr = d.u32().unwrap_or(1);
-            if let Ok(tty0) = sys::open(b"/dev/tty0", sys::o::RDWR | sys::o::CLOEXEC, 0) {
-                let _ = sys::ioctl_us(tty0, VT_ACTIVATE, vtnr as usize);
-                sys::close_quiet(tty0);
+            sync_active_vt(conn, sessions, vtnr);
+            switch_vt(vtnr);
+            reply(conn, &msg, "", Vec::new(), Vec::new());
+        }
+        (IFACE_SEAT, "ActivateSession") => {
+            let mut d = Decoder::new(&msg.body, true);
+            let id = d.str().unwrap_or_default();
+            activate_session_by_id(conn, sessions, &id, true);
+            reply(conn, &msg, "", Vec::new(), Vec::new());
+        }
+        (IFACE_SEAT, "Terminate" | "SwitchToNext" | "SwitchToPrevious") => {
+            reply(conn, &msg, "", Vec::new(), Vec::new());
+        }
+        (IFACE_SESSION, "Activate") => {
+            if let Some(id) = path.strip_prefix("/org/freedesktop/login1/session/") {
+                activate_session_by_id(conn, sessions, id, true);
             }
             reply(conn, &msg, "", Vec::new(), Vec::new());
         }
-        (IFACE_SEAT, "ActivateSession" | "Terminate" | "SwitchToNext" | "SwitchToPrevious") => {
-            reply(conn, &msg, "", Vec::new(), Vec::new());
-        }
-        (IFACE_SESSION, "TakeControl" | "Activate" | "Lock" | "Unlock" | "SetIdleHint" | "SetLockedHint" | "SetClass" | "SetType" | "SetDisplay" | "SetTTY" | "Kill" | "PauseDeviceComplete") => {
+        (IFACE_SESSION, "TakeControl" | "Lock" | "Unlock" | "SetIdleHint" | "SetLockedHint" | "SetClass" | "SetType" | "SetDisplay" | "SetTTY" | "Kill" | "PauseDeviceComplete") => {
             reply(conn, &msg, "", Vec::new(), Vec::new());
         }
         (IFACE_SESSION, "ReleaseControl") => {
@@ -904,22 +1158,47 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
             let mut d = Decoder::new(&msg.body, true);
             let maj = d.u32().unwrap_or(0);
             let min = d.u32().unwrap_or(0);
-            if let Some(fd) = open_device_by_majmin(maj, min) {
-                let mut sess_uid = None;
-                if let Some(id) = path.strip_prefix("/org/freedesktop/login1/session/") {
-                    if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
-                        sess_uid = Some(s.uid);
-                        s.devices.push(TrackedDev { major: maj, minor: min, fd });
+            let sess_id = path.strip_prefix("/org/freedesktop/login1/session/").unwrap_or("");
+            let (sess_active, sess_uid) = sessions
+                .iter()
+                .find(|s| s.id == sess_id)
+                .map_or((true, None), |s| (s.active, Some(s.uid)));
+            // Ensure no existing tracked fd still holds DRM master before we claim it.
+            if maj == MAJOR_DRM && sess_active {
+                for other in sessions.iter_mut() {
+                    for dev in &other.devices {
+                        if dev.major == maj && dev.minor == min && dev.fd >= 0 {
+                            let _ = sys::ioctl_us(dev.fd, DRM_IOCTL_DROP_MASTER, 0);
+                        }
                     }
                 }
+            }
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == sess_id) {
+                if let Some(pos) = s.devices.iter().position(|dev| dev.major == maj && dev.minor == min) {
+                    let old = s.devices.remove(pos);
+                    if old.fd >= 0 {
+                        sys::close_quiet(old.fd);
+                    }
+                }
+            }
+            if let Some((fd, master_rc)) = open_device_by_majmin(maj, min, sess_active) {
+                if let Some(s) = sessions.iter_mut().find(|s| s.id == sess_id) {
+                    s.devices.push(TrackedDev { major: maj, minor: min, fd });
+                }
                 if maj == MAJOR_DRM {
-                    if let Some(u) = sess_uid {
-                        apply_seat_uaccess(Some(u));
+                    let _ = sys::write_all(
+                        2,
+                        format!("logind: TakeDevice {sess_id} {maj}:{min} active={sess_active} master_rc={master_rc}\n").as_bytes(),
+                    );
+                    if sess_active {
+                        if let Some(u) = sess_uid {
+                            apply_seat_uaccess(Some(u));
+                        }
                     }
                 }
                 let mut enc = Encoder::new();
                 enc.push_u32(0);
-                enc.push_bool(false);
+                enc.push_bool(!sess_active);
                 reply(conn, &msg, "hb", enc.buf, alloc::vec![fd]);
             } else {
                 reply_err(conn, &msg, "org.freedesktop.DBus.Error.AccessDenied", "device unavailable");
@@ -933,9 +1212,11 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
                 if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
                     if let Some(pos) = s.devices.iter().position(|dev| dev.major == maj && dev.minor == min) {
                         let dev = s.devices.remove(pos);
-                        if dev.major == MAJOR_DRM { let _ = sys::ioctl_us(dev.fd, DRM_IOCTL_DROP_MASTER, 0); }
-                        else if dev.major == MAJOR_INPUT { let _ = sys::ioctl_us(dev.fd, EVIOCREVOKE, 0); }
-                        sys::close_quiet(dev.fd);
+                        if dev.fd >= 0 {
+                            if dev.major == MAJOR_DRM { let _ = sys::ioctl_us(dev.fd, DRM_IOCTL_DROP_MASTER, 0); }
+                            else if dev.major == MAJOR_INPUT { let _ = sys::ioctl_us(dev.fd, EVIOCREVOKE, 0); }
+                            sys::close_quiet(dev.fd);
+                        }
                     }
                 }
             }
@@ -1093,6 +1374,16 @@ mod tests {
             Some("c2".to_string())
         );
         assert_eq!(parse_session_from_cgroup("0::/system.slice/sddm.service\n"), None);
+    }
+
+    #[test]
+    fn parses_active_vt_and_groups() {
+        assert_eq!(parse_active_vt("tty2\n"), Some(2));
+        assert_eq!(parse_active_vt("tty12"), Some(12));
+        assert_eq!(parse_active_vt("tty0\n"), None);
+        assert_eq!(parse_active_vt("pts/0\n"), None);
+        let grp = "audio:x:11:egg,pipewire\nvideo:x:12:egg\nwheel:x:30:root,egg\nother:x:99:alice\n";
+        assert_eq!(parse_user_groups(grp, "egg", 1000), alloc::vec![1000, 11, 12, 30]);
     }
 
     #[test]
