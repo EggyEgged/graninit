@@ -494,6 +494,9 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
                 Err(_) => return 1,
             };
             handle_message(&mut conn, ep, &mut sessions, &mut next_id, msg);
+            while let Some(queued) = conn.pop_buffered() {
+                handle_message(&mut conn, ep, &mut sessions, &mut next_id, queued);
+            }
         }
     }
 }
@@ -505,6 +508,9 @@ fn handle_message(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, ne
     let path = msg.path.as_deref().unwrap_or("");
     let iface = msg.interface.as_deref().unwrap_or("");
     let member = msg.member.as_deref().unwrap_or("");
+    if iface != IFACE_PROPS && iface != IFACE_INTROSPECT && iface != IFACE_PEER {
+        let _ = sys::write_all(2, format!("logind: {path} {iface}.{member}\n").as_bytes());
+    }
 
     match (iface, member) {
         (IFACE_PEER, "Ping") => { reply(conn, &msg, "", Vec::new(), Vec::new()); return; }
@@ -838,6 +844,17 @@ fn encode_property(path: &str, iface: &str, prop: &str, sessions: &[Session], en
                 } else {
                     enc.push_variant_struct_so("", "/");
                 }
+            }
+            "Sessions" => {
+                enc.push_sig("a(so)");
+                enc.push_array(8, |e| {
+                    for s in sessions {
+                        e.push_struct(|st| {
+                            st.push_str(&s.id);
+                            st.push_str(&s.obj_path());
+                        });
+                    }
+                });
             }
             _ => return false,
         }

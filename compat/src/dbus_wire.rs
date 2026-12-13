@@ -400,9 +400,14 @@ impl BusConn {
         Ok(())
     }
 
+    pub fn pop_buffered(&mut self) -> Option<Message> {
+        let (msg, consumed) = decode_message(&self.rx, &mut self.rx_fds)?;
+        self.rx.drain(..consumed);
+        Some(msg)
+    }
+
     pub fn recv_one(&mut self) -> Result<Option<Message>, Errno> {
-        if let Some((msg, consumed)) = decode_message(&self.rx, &mut self.rx_fds) {
-            self.rx.drain(..consumed);
+        if let Some(msg) = self.pop_buffered() {
             return Ok(Some(msg));
         }
         let mut tmp = [0u8; 8192];
@@ -411,11 +416,7 @@ impl BusConn {
             return Err(Errno::PIPE);
         }
         self.rx.extend_from_slice(&tmp[..n]);
-        if let Some((msg, consumed)) = decode_message(&self.rx, &mut self.rx_fds) {
-            self.rx.drain(..consumed);
-            return Ok(Some(msg));
-        }
-        Ok(None)
+        Ok(self.pop_buffered())
     }
 
     fn hello(&mut self) -> Result<(), Errno> {
