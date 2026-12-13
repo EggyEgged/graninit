@@ -356,7 +356,7 @@ fn import_system(root: &str, refresh: bool) {
     let getty = find_in_root(root, &["/usr/sbin/agetty", "/sbin/agetty", "/usr/bin/agetty", "/sbin/getty"])
         .unwrap_or_else(|| "/sbin/agetty".into());
     let conf = format!(
-        "{HEADER}[graninit]\nlog_dir = \"/var/log/graninit\"\ndebug = true\n\n[getty]\nttys = {ttys}\nprogram = {}\n",
+        "{HEADER}[graninit]\nlog_dir = \"/var/log/graninit\"\n\n[getty]\nttys = {ttys}\nprogram = {}\n",
         esc_toml(&getty)
     );
     write_if_allowed(&format!("{etc}/graninit.conf"), &conf, refresh);

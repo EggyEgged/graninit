@@ -124,6 +124,10 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
     crate::sd_notify_ready(envp);
 
     let mut log_fd = open_log();
+    let sync_writes = sys::read_file(b"/proc/cmdline", 2048)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map_or(false, |s| s.contains("graninit.debug"));
     let mut written = log_fd.and_then(|f| sys::fstat(f).ok()).map_or(0, |s| s.size);
     let mut events = [EpollEvent { events: 0, data: 0 }; 8];
     let mut buf = [0u8; 16384];
@@ -153,7 +157,7 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
                     }
                 }
             }
-            if wrote_any {
+            if wrote_any && sync_writes {
                 if let Some(f) = log_fd {
                     let _ = sys::fdatasync(f);
                 }
