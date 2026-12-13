@@ -384,7 +384,7 @@ fn import_system(root: &str, refresh: bool) {
         .unwrap_or_else(|| "/usr/bin/udevadm".into());
     let devices = format!(
         "{HEADER}[udevd]\nexec = [{}]\nready = \"notify\"\nafter = [\"fstab-root\"]\noom_score_adj = -1000\nrescue = true\n\n\
-         [udev-trigger]\ntype = \"oneshot\"\nexec = [\"/bin/sh\", \"-c\", \"{} trigger --action=add --type=subsystems && {} trigger --action=add --type=devices && {} settle\"]\n\
+         [udev-trigger]\ntype = \"oneshot\"\nexec = [\"/bin/sh\", \"-c\", \"{} trigger --action=add --type=subsystems && {} trigger --action=add --type=devices && {} settle --timeout=5 || true\"]\n\
          needs = [\"udevd\"]\nrescue = true\n",
         esc_toml(&udevd), udevadm, udevadm, udevadm
     );
