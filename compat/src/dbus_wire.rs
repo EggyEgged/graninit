@@ -219,6 +219,73 @@ impl<'a> Decoder<'a> {
         Some(s)
     }
 
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn set_pos(&mut self, p: usize) {
+        self.pos = p.min(self.buf.len());
+    }
+
+    pub fn u16(&mut self) -> Option<u16> {
+        self.align(2)?;
+        let s: [u8; 2] = self.buf.get(self.pos..self.pos + 2)?.try_into().ok()?;
+        self.pos += 2;
+        Some(if self.le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) })
+    }
+
+    pub fn u64(&mut self) -> Option<u64> {
+        self.align(8)?;
+        let s: [u8; 8] = self.buf.get(self.pos..self.pos + 8)?.try_into().ok()?;
+        self.pos += 8;
+        Some(if self.le { u64::from_le_bytes(s) } else { u64::from_be_bytes(s) })
+    }
+
+    /// Skips a single complete D-Bus value described by `sig`.
+    pub fn skip_value(&mut self, sig: &str) -> Option<()> {
+        let b = sig.as_bytes();
+        let first = *b.first()?;
+        match first {
+            b'y' => { self.u8()?; }
+            b'n' | b'q' => { self.u16()?; }
+            b'b' | b'i' | b'u' | b'h' => { self.u32()?; }
+            b'x' | b't' | b'd' => { self.u64()?; }
+            b's' | b'o' => { self.str()?; }
+            b'g' => { self.sig()?; }
+            b'v' => {
+                let inner = self.sig()?;
+                self.skip_value(&inner)?;
+            }
+            b'a' => {
+                let elem = *b.get(1)?;
+                let elem_align = match elem {
+                    b'(' | b'{' | b'x' | b't' | b'd' => 8,
+                    b'b' | b'i' | b'u' | b'h' | b's' | b'o' | b'a' => 4,
+                    b'n' | b'q' => 2,
+                    _ => 1,
+                };
+                let byte_len = self.u32()? as usize;
+                self.align(elem_align)?;
+                let end = self.pos.checked_add(byte_len)?;
+                if end > self.buf.len() {
+                    return None;
+                }
+                self.pos = end;
+            }
+            b'(' | b'{' => {
+                self.align(8)?;
+                let mut rest = &sig[1..sig.len().saturating_sub(1)];
+                while !rest.is_empty() {
+                    let len = single_type_len(rest)?;
+                    self.skip_value(&rest[..len])?;
+                    rest = &rest[len..];
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     pub fn str_array(&mut self) -> Option<Vec<String>> {
         let byte_len = self.u32()? as usize;
         let end = self.pos.checked_add(byte_len)?;
@@ -230,6 +297,27 @@ impl<'a> Decoder<'a> {
             out.push(self.str()?);
         }
         Some(out)
+    }
+}
+
+fn single_type_len(sig: &str) -> Option<usize> {
+    let b = sig.as_bytes();
+    let first = *b.first()?;
+    match first {
+        b'a' => Some(1 + single_type_len(&sig[1..])?),
+        b'(' | b'{' => {
+            let close = if first == b'(' { b')' } else { b'}' };
+            let mut depth = 0usize;
+            for (i, &c) in b.iter().enumerate() {
+                if c == first { depth += 1; }
+                else if c == close {
+                    depth -= 1;
+                    if depth == 0 { return Some(i + 1); }
+                }
+            }
+            None
+        }
+        _ => Some(1),
     }
 }
 

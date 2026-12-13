@@ -365,11 +365,11 @@ impl Manager {
             "bus-ready" => {
                 let Some(&name) = names.first() else { return refuse(out, EXIT_ERROR, "bus-ready: missing unit name", "", ""); };
                 let Some(idx) = self.find(name) else { return refuse(out, EXIT_ERROR, "bus-ready: unknown unit '", name, "'"); };
-                let u = &mut self.units[idx as usize];
-                if u.state == State::Starting && u.cfg.ready == crate::config::Ready::Dbus {
-                    u.state = State::Active;
-                    u.ready_at = time::now_ns();
-                    self.wake_dependents(idx);
+                if self.units[idx as usize].state == State::Starting
+                    && self.units[idx as usize].cfg.ready == crate::config::Ready::Dbus
+                {
+                    self.set_timer(idx, None);
+                    self.become_ready(idx);
                 }
                 (true, EXIT_OK)
             }

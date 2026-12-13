@@ -11,6 +11,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use graninit::client;
+use graninit::exec::ExecSetup;
 use graninit::sys;
 
 use crate::dbus_wire::{
@@ -155,12 +156,102 @@ fn reply_err(conn: &mut BusConn, req: &Message, err_name: &str, detail: &str) {
     let _ = conn.send(&mut r);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtlRes {
+    Ok,
+    NoSuchUnit,
+    Failed,
+}
+
+fn classify_ctl_reply(res: Result<String, sys::Errno>) -> CtlRes {
+    match res {
+        Ok(ref s) if s.starts_with("ok ") => CtlRes::Ok,
+        Ok(ref s) if s.contains("no such unit") || s.contains("unknown unit") => CtlRes::NoSuchUnit,
+        _ => CtlRes::Failed,
+    }
+}
+
 fn unit_object_path(unit: &str) -> String {
     let mut out = String::from("/org/freedesktop/systemd1/unit/");
     for b in unit.bytes() {
         if b.is_ascii_alphanumeric() { out.push(b as char); } else { out.push_str(&format!("_{b:02x}")); }
     }
     out
+}
+
+/// Parses `StartTransientUnit(name: s, mode: s, properties: a(sv), aux: a(sa(sv)))`,
+/// extracting `(unit_name, exec_argv, extra_env)`.
+fn parse_transient_unit(body: &[u8]) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
+    let mut d = Decoder::new(body, true);
+    let name = d.str()?;
+    let _mode = d.str()?;
+    let props_len = d.u32()? as usize;
+    d.align(8)?;
+    let props_end = d.pos().checked_add(props_len)?;
+    let mut argv: Vec<String> = Vec::new();
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    while d.pos() < props_end {
+        d.align(8)?;
+        if d.pos() >= props_end {
+            break;
+        }
+        let key = d.str()?;
+        let vsig = d.sig()?;
+        match (key.as_str(), vsig.as_str()) {
+            ("ExecStart", "a(sasb)") => {
+                let arr_len = d.u32()? as usize;
+                d.align(8)?;
+                let arr_end = d.pos().checked_add(arr_len)?;
+                if d.pos() < arr_end {
+                    d.align(8)?;
+                    let path = d.str()?;
+                    let args = d.str_array()?;
+                    let _ignore = d.bool()?;
+                    argv = if args.is_empty() { alloc::vec![path] } else { args };
+                }
+                d.set_pos(arr_end);
+            }
+            ("Environment", "as") => {
+                if let Some(vars) = d.str_array() {
+                    for kv in vars {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            extra_env.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+            }
+            _ => {
+                d.skip_value(&vsig)?;
+            }
+        }
+    }
+    Some((name, argv, extra_env))
+}
+
+fn set_env_pair(env: &mut Vec<(String, String)>, k: String, v: String) {
+    if let Some(slot) = env.iter_mut().find(|(ek, _)| ek == &k) {
+        slot.1 = v;
+    } else {
+        env.push((k, v));
+    }
+}
+
+fn spawn_transient(argv: &[String], base_env: &[(String, String)], extra_env: &[(String, String)]) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let mut env = base_env.to_vec();
+    for (k, v) in extra_env {
+        set_env_pair(&mut env, k.clone(), v.clone());
+    }
+    let Ok(setup) = ExecSetup::new(argv, &env) else { return false };
+    let null = sys::open(b"/dev/null", sys::o::RDWR | sys::o::CLOEXEC, 0).unwrap_or(0);
+    let fds = [(null, 0), (null, 1), (null, 2)];
+    let ok = setup.spawn(&fds, None, true).is_ok();
+    if null > 2 {
+        sys::close_quiet(null);
+    }
+    ok
 }
 
 pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
@@ -196,7 +287,9 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
     crate::sd_notify_ready(envp);
 
     let mut next_job = 1u32;
+    let mut live_env: Vec<(String, String)> = envp.to_vec();
     loop {
+        while matches!(sys::wait_any_nohang(), Ok((pid, _)) if pid > 0) {}
         let msg = match conn.recv_one() {
             Ok(Some(m)) => m,
             Ok(None) => continue,
@@ -246,7 +339,13 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                             reply_err(&mut conn, &msg, "org.freedesktop.systemd1.NoSuchUnit", "invalid unit");
                             continue;
                         }
-                        let ok = client::ask(&format!("{verb} {unit}"), &ctl_path).is_ok();
+                        let res = classify_ctl_reply(client::ask(&format!("{verb} {unit}"), &ctl_path));
+                        if res == CtlRes::NoSuchUnit {
+                            let _ = sys::write_all(2, format!("dbus-bridge: {member} {raw_unit} -> NoSuchUnit ({unit})\n").as_bytes());
+                            reply_err(&mut conn, &msg, "org.freedesktop.systemd1.NoSuchUnit", &format!("Unit {raw_unit} not found."));
+                            continue;
+                        }
+                        let ok = res == CtlRes::Ok;
                         let job_id = next_job;
                         let job_path = format!("/org/freedesktop/systemd1/job/{job_id}");
                         next_job = next_job.wrapping_add(1).max(1);
@@ -264,7 +363,20 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                     }
                     "GetUnit" | "LoadUnit" => {
                         let mut d = Decoder::new(&msg.body, true);
-                        let unit = resolve_unit(&d.str().unwrap_or_default(), &aliases);
+                        let raw_unit = d.str().unwrap_or_default();
+                        if member == "LoadUnit" && raw_unit.starts_with("dbus-:") {
+                            let mut enc = Encoder::new();
+                            enc.push_str(&unit_object_path(&raw_unit));
+                            reply_ok(&mut conn, &msg, "o", enc.buf);
+                            continue;
+                        }
+                        let unit = resolve_unit(&raw_unit, &aliases);
+                        if !is_safe_unit(&unit)
+                            || classify_ctl_reply(client::ask(&format!("status {unit}"), &ctl_path)) == CtlRes::NoSuchUnit
+                        {
+                            reply_err(&mut conn, &msg, "org.freedesktop.systemd1.NoSuchUnit", &format!("Unit {raw_unit} not found."));
+                            continue;
+                        }
                         let mut enc = Encoder::new();
                         enc.push_str(&unit_object_path(&unit));
                         reply_ok(&mut conn, &msg, "o", enc.buf);
@@ -283,6 +395,7 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                                 if !kv.bytes().any(|b| b <= 0x20) {
                                     let _ = client::ask(&format!("set-env {kv}"), &ctl_path);
                                     if let Some((k, v)) = kv.split_once('=') {
+                                        set_env_pair(&mut live_env, k.to_string(), v.to_string());
                                         pairs.push((k.to_string(), v.to_string()));
                                     }
                                 }
@@ -296,6 +409,7 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                         if let Some(keys) = d.str_array() {
                             for k in keys {
                                 if !k.bytes().any(|b| b <= 0x20) {
+                                    live_env.retain(|(ek, _)| ek != &k);
                                     let _ = client::ask(&format!("unset-env {k}"), &ctl_path);
                                 }
                             }
@@ -307,6 +421,7 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                         if let Some(unset) = d.str_array() {
                             for k in unset {
                                 if !k.bytes().any(|b| b <= 0x20) {
+                                    live_env.retain(|(ek, _)| ek != &k);
                                     let _ = client::ask(&format!("unset-env {k}"), &ctl_path);
                                 }
                             }
@@ -317,6 +432,7 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                                 if !kv.bytes().any(|b| b <= 0x20) {
                                     let _ = client::ask(&format!("set-env {kv}"), &ctl_path);
                                     if let Some((k, v)) = kv.split_once('=') {
+                                        set_env_pair(&mut live_env, k.to_string(), v.to_string());
                                         pairs.push((k.to_string(), v.to_string()));
                                     }
                                 }
@@ -334,12 +450,26 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                         reply_ok(&mut conn, &msg, "", Vec::new());
                     }
                     "StartTransientUnit" => {
+                        let (raw_unit, ok) = match parse_transient_unit(&msg.body) {
+                            Some((name, argv, extra_env)) => {
+                                let spawned = spawn_transient(&argv, &live_env, &extra_env);
+                                (name, spawned)
+                            }
+                            None => (String::new(), false),
+                        };
                         let job_id = next_job;
                         let job_path = format!("/org/freedesktop/systemd1/job/{job_id}");
                         next_job = next_job.wrapping_add(1).max(1);
                         let mut enc = Encoder::new();
                         enc.push_str(&job_path);
                         reply_ok(&mut conn, &msg, "o", enc.buf);
+
+                        let mut sig = Encoder::new();
+                        sig.push_u32(job_id);
+                        sig.push_str(&job_path);
+                        sig.push_str(&raw_unit);
+                        sig.push_str(if ok { "done" } else { "failed" });
+                        let _ = conn.emit_signal(MANAGER_PATH, IFACE_MANAGER, "JobRemoved", "uoss", sig.buf, Vec::new());
                     }
                     _ => reply_err(&mut conn, &msg, "org.freedesktop.DBus.Error.UnknownMethod", member),
                 }
@@ -383,6 +513,13 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_ctl_replies() {
+        assert_eq!(classify_ctl_reply(Ok("ok 0 123\n".into())), CtlRes::Ok);
+        assert_eq!(classify_ctl_reply(Ok("error 1\nno such unit: dbus-org.freedesktop.home1".into())), CtlRes::NoSuchUnit);
+        assert_eq!(classify_ctl_reply(Err(sys::Errno::NOENT)), CtlRes::Failed);
+    }
 
     #[test]
     fn normalizes_dbus_aliases() {
