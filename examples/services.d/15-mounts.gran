@@ -9,14 +9,14 @@ rescue = true
 
 [sysusers]
 type = "oneshot"
-exec = ["/usr/bin/systemd-sysusers"]
+exec = ["systemd-sysusers"]
 condition_path_exists = ["/usr/bin/systemd-sysusers"]
 after = ["fstab"]
 rescue = true
 
 [tmpfiles]
 type = "oneshot"
-exec = ["/usr/bin/systemd-tmpfiles", "--create", "--remove", "--boot"]
+exec = ["systemd-tmpfiles", "--create", "--remove", "--boot"]
 condition_path_exists = ["/usr/bin/systemd-tmpfiles"]
 after = ["fstab", "sysusers"]
 rescue = true

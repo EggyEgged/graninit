@@ -385,12 +385,14 @@ impl Manager {
                         }
                     }
                 }
+                self.refresh_user_env();
                 (true, EXIT_OK)
             }
             "unset-env" => {
                 for &k in names {
                     self.rt.inherited_env.retain(|(ek, _)| ek != k);
                 }
+                self.refresh_user_env();
                 (true, EXIT_OK)
             }
             "analyze" => {

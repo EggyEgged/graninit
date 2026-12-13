@@ -21,9 +21,20 @@ fn print(fd: RawFd, bytes: &[u8]) {
 /// Validates the configuration exactly as boot would, without PID 1.
 #[cold]
 #[inline(never)]
-pub fn check() -> i32 {
+pub fn check(args: &[&str]) -> i32 {
     let mut errors = Vec::new();
-    let cfg = crate::init::load_config(&mut errors).unwrap_or_default();
+    let mut cfg = if let Some(&dir) = args.first() {
+        let conf = format!("{}/graninit.conf", dir.trim_end_matches('/'));
+        let mut c = crate::init::load_config_at(conf.as_bytes(), &mut errors).unwrap_or_default();
+        c.services_dirs = alloc::vec![format!("{}/services.d", dir.trim_end_matches('/'))];
+        c
+    } else {
+        crate::init::load_config(&mut errors).unwrap_or_default()
+    };
+    if args.first().is_some() {
+        cfg.getty.ttys.clear();
+        cfg.getty.serial.clear();
+    }
     let mut mgr = match Manager::new(cfg, time::now_ns()) {
         Ok(m) => m,
         Err(e) => { print(2, format!("graninit: check: cannot initialise: {e}\n").as_bytes()); return 1; }

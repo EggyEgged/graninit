@@ -100,6 +100,54 @@ impl Encoder {
         self.push_bool(v);
     }
 
+    pub fn push_variant_obj(&mut self, p: &str) {
+        self.push_sig("o");
+        self.push_str(p);
+    }
+
+    pub fn push_variant_struct_so(&mut self, a: &str, b: &str) {
+        self.push_sig("(so)");
+        self.push_struct(|e| {
+            e.push_str(a);
+            e.push_str(b);
+        });
+    }
+
+    pub fn push_variant_struct_uo(&mut self, a: u32, b: &str) {
+        self.push_sig("(uo)");
+        self.push_struct(|e| {
+            e.push_u32(a);
+            e.push_str(b);
+        });
+    }
+
+    pub fn push_variant_str_array(&mut self, items: &[&str]) {
+        self.push_sig("as");
+        self.push_str_array(items);
+    }
+
+    pub fn push_struct(&mut self, f: impl FnOnce(&mut Self)) {
+        self.align(8);
+        f(self);
+    }
+
+    pub fn push_array(&mut self, elem_align: usize, f: impl FnOnce(&mut Self)) {
+        self.align(4);
+        let len_pos = self.buf.len();
+        self.push_u32(0);
+        self.align(elem_align);
+        let start = self.buf.len();
+        f(self);
+        let bytes = (self.buf.len() - start) as u32;
+        self.buf[len_pos..len_pos + 4].copy_from_slice(&bytes.to_le_bytes());
+    }
+
+    pub fn push_dict_entry(&mut self, key: &str, f: impl FnOnce(&mut Self)) {
+        self.align(8);
+        self.push_str(key);
+        f(self);
+    }
+
     pub fn push_str_array(&mut self, items: &[&str]) {
         self.align(4);
         let len_pos = self.buf.len();
@@ -143,6 +191,10 @@ impl<'a> Decoder<'a> {
         let s: [u8; 4] = self.buf.get(self.pos..self.pos + 4)?.try_into().ok()?;
         self.pos += 4;
         Some(if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+    }
+
+    pub fn bool(&mut self) -> Option<bool> {
+        Some(self.u32()? != 0)
     }
 
     pub fn str(&mut self) -> Option<String> {
@@ -405,6 +457,40 @@ impl BusConn {
             member: Some("AddMatch".into()),
             destination: Some("org.freedesktop.DBus".into()),
             signature: "s".into(),
+            body: enc.buf,
+            ..Default::default()
+        };
+        self.send(&mut msg)
+    }
+
+    pub fn emit_signal(&mut self, path: &str, iface: &str, member: &str, sig: &str, body: Vec<u8>, fds: Vec<RawFd>) -> Result<(), Errno> {
+        let mut msg = Message {
+            msg_type: MSG_SIGNAL,
+            path: Some(path.into()),
+            interface: Some(iface.into()),
+            member: Some(member.into()),
+            signature: sig.into(),
+            body,
+            fds,
+            ..Default::default()
+        };
+        self.send(&mut msg)
+    }
+
+    pub fn update_activation_env(&mut self, vars: &[(String, String)]) -> Result<(), Errno> {
+        let mut enc = Encoder::new();
+        enc.push_array(8, |e| {
+            for (k, v) in vars {
+                e.push_dict_entry(k, |e2| e2.push_str(v));
+            }
+        });
+        let mut msg = Message {
+            msg_type: MSG_METHOD_CALL,
+            path: Some("/org/freedesktop/DBus".into()),
+            interface: Some("org.freedesktop.DBus".into()),
+            member: Some("UpdateActivationEnvironment".into()),
+            destination: Some("org.freedesktop.DBus".into()),
+            signature: "a{ss}".into(),
             body: enc.buf,
             ..Default::default()
         };

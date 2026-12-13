@@ -489,7 +489,7 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
     let (scheme, rest) = s.split_once(':').ok_or_else(|| format!("'{s}' is not kind:address"))?;
     let path = |kind| {
-        if !rest.starts_with('/') || rest.len() < 2 || rest.contains('\0') {
+        if !(rest.starts_with('/') || rest.starts_with("%t/")) || rest.len() < 2 || rest.contains('\0') {
             Err(format!("'{s}': the path must be absolute"))
         } else if rest.len() >= 108 && kind != SockKind::Fifo {
             Err(format!("'{s}': the path is too long for a socket"))
@@ -950,7 +950,7 @@ impl UnitCfg {
                 "create_dirs" => {
                     let dirs = want_names(&key, &v, &w)?;
                     for d in &dirs {
-                        if !d.starts_with('/') || d.split('/').any(|c| c == "..") || d.contains('\0') || d == "/" {
+                        if !(d.starts_with('/') || d.starts_with("%t/")) || d.split('/').any(|c| c == "..") || d.contains('\0') || d == "/" {
                             return Err(format!("{w}: 'create_dirs' entries must be absolute paths without '..': {d}"));
                         }
                     }

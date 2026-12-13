@@ -614,7 +614,7 @@ impl Manager {
 
     fn finalize_units(&mut self, units: &mut [Unit], cyclic: &[u32], skip_running: bool) -> usize {
         let edges = link_units(units);
-        if !self.silent {
+        if !self.silent && !self.rt.user {
             for u in units.iter_mut() { u.cfg.shed_boot_only(); }
         }
         for &idx in cyclic {
@@ -654,6 +654,22 @@ impl Manager {
         errors
     }
 
+    /// Rebuilds `ExecSetup` for stopped user units after `set-env` / `unset-env`
+    /// so dynamically activated portals/apps inherit `WAYLAND_DISPLAY`, etc.
+    pub fn refresh_user_env(&mut self) {
+        if !self.rt.user { return; }
+        let shared = Rc::new(EnvBlock::new(&self.rt.inherited_env).unwrap_or_else(|_| EnvBlock::new(&[]).unwrap()));
+        for i in 0..self.units.len() {
+            if self.units[i].pid != 0 || self.units[i].cfg.kind == Kind::Target || self.units[i].cfg.exec.is_empty() {
+                continue;
+            }
+            let cfg = self.units[i].cfg.clone();
+            if let Ok(rebuilt) = self.build_unit(cfg, &shared) {
+                self.units[i].setup = rebuilt.setup;
+            }
+        }
+    }
+
     fn build_unit(&mut self, mut cfg: UnitCfg, shared_env: &Rc<EnvBlock>) -> Result<Unit, String> {
         let name = cfg.name.clone();
         if cfg.masked {
@@ -663,6 +679,23 @@ impl Manager {
             return Ok(u);
         }
         if cfg.kind == Kind::Target { return Ok(Unit::new(cfg)); }
+        // Expand `%t` to `/run` (system) or `$XDG_RUNTIME_DIR` (`--user`).
+        let rt_base = if self.rt.user {
+            self.rt.inherited_env.iter().rev().find(|(k, _)| k == "XDG_RUNTIME_DIR")
+                .map(|(_, v)| v.as_str()).unwrap_or("/run")
+        } else {
+            "/run"
+        };
+        if let Some(ex) = cfg.extra.as_mut() {
+            for d in &mut ex.create_dirs {
+                if let Some(rest) = d.strip_prefix("%t/") { *d = format!("{rt_base}/{rest}"); }
+            }
+            for s in &mut ex.sockets {
+                if let crate::config::SockAddr::Path(p) = &mut s.addr {
+                    if let Some(rest) = p.strip_prefix("%t/") { *p = format!("{rt_base}/{rest}"); }
+                }
+            }
+        }
         if !cfg.create_dirs().is_empty() { cfg.normalize_create_dirs(crate::config::run_alias_holds); }
         let mut u = Unit::new(cfg);
         if let Some(tty) = u.cfg.tty.clone() {
@@ -671,10 +704,13 @@ impl Manager {
 
         let has_sockets = !u.cfg.sockets().is_empty();
         let wd_ms = u.cfg.watchdog_ms();
-        let needs_custom_env = !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify || has_sockets || wd_ms > 0;
+        let needs_custom_env = !self.rt.inherited_env.is_empty() || !u.cfg.env.is_empty() || !u.cfg.env_file.is_empty() || u.cfg.ready == Ready::Notify || has_sockets || wd_ms > 0;
         let mut hook_env: Option<Rc<EnvBlock>> = None;
         let env_block = if needs_custom_env {
-            let mut env = self.cfg.env.clone();
+            let mut env = self.rt.inherited_env.clone();
+            for (k, v) in &self.cfg.env {
+                if let Some(pos) = env.iter().position(|(ek, _)| ek == k) { env[pos].1 = v.clone(); } else { env.push((k.clone(), v.clone())); }
+            }
             if !u.cfg.env_file.is_empty() {
                 crate::builtins::load_env_files(&u.cfg.env_file, &mut env).map_err(|e| format!("{name}: {e}"))?;
             }

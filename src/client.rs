@@ -137,7 +137,7 @@ pub fn run(argv: &[String]) -> i32 {
         match args.first().copied() {
             Some("help" | "--help" | "-h") => { print(1, &USAGE_BYTES); return 0; }
             Some("version" | "--version" | "-V") => { print(1, format!("graninit {VERSION}\n").as_bytes()); return 0; }
-            Some("check") => return crate::tools::check(),
+            Some("check") => return crate::tools::check(&args[1..]),
             Some("logs") => return crate::tools::logs(&args[1..]),
             Some("bench") => return crate::tools::bench(&args[1..]),
             _ => {}

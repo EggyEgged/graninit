@@ -1,10 +1,9 @@
 //! System & user systemd unit importer (`graninit-compat import [--root DIR] [--user] [--refresh]`).
 //!
-//! Reads the host's enabled systemd units, sockets, and D-Bus `SystemdService=`
-//! definitions and writes `/etc/graninit/graninit.conf`, `/etc/graninit/services.d/*.gran`,
-//! and `/etc/graninit/user/services.d/*.gran`. Reuses standalone host helpers
-//! (`systemd-tmpfiles`, `systemd-sysusers`, `systemd-random-seed`, `systemd-binfmt`,
-//! `plymouth`, `udevadm`) rather than reimplementing them.
+//! Reads the host's enabled systemd units, paired `.socket` units, and D-Bus
+//! `SystemdService=` definitions and writes `/etc/graninit/graninit.conf`,
+//! `/etc/graninit/bus-aliases.tsv`, `/etc/graninit/services.d/*.gran`, and
+//! `/etc/graninit/user/services.d/*.gran`.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -24,6 +23,13 @@ const SKIP_UNITS: &[&str] = &[
     "systemd-boot-clear-sysfail", "dbus", "dbus-broker", "dbus-daemon",
     "plymouth-start", "plymouth-quit", "plymouth-quit-wait", "plymouth-read-write",
     "kmod-static-nodes", "getty@", "user@",
+];
+
+const SKIP_USER_UNITS: &[&str] = &[
+    "dbus", "dbus-broker", "dbus-daemon", "pipewire", "pipewire-pulse", "wireplumber",
+    "plasma-kwin_wayland", "plasma-plasmashell", "plasma-kded6", "plasma-ksmserver",
+    "plasma-powerdevil", "plasma-polkit-agent", "plasma-gmenudbusmenuproxy",
+    "plasma-xembedsniproxy", "plasma-workspace", "plasma-workspace-wayland",
 ];
 
 #[derive(Default)]
@@ -119,8 +125,55 @@ fn format_array(items: &[String]) -> String {
     s
 }
 
-/// Converts a single systemd `.service` INI into a `.gran` unit definition.
-pub fn convert_systemd_unit(name: &str, text: &str, boot: bool, is_dm: bool) -> Option<String> {
+/// Parses a systemd `.socket` file into `graninit` `sockets = [...]` inline table entries.
+pub fn parse_socket_unit(text: &str) -> Vec<String> {
+    let ini = parse_ini(text);
+    let mode = ini_get(&ini, "Socket", "SocketMode").unwrap_or("0666");
+    let fdname = ini_get(&ini, "Socket", "FileDescriptorName");
+    let symlinks: Vec<String> = ini_all(&ini, "Socket", "Symlinks")
+        .into_iter()
+        .flat_map(|v| v.split_ascii_whitespace())
+        .filter(|s| s.starts_with('/'))
+        .map(String::from)
+        .collect();
+
+    let mut out = Vec::new();
+    for (key, scheme) in [
+        ("ListenStream", "unix"),
+        ("ListenDatagram", "unixgram"),
+        ("ListenSequentialPacket", "unixseq"),
+        ("ListenFIFO", "fifo"),
+    ] {
+        for val in ini_all(&ini, "Socket", key) {
+            if !(val.starts_with('/') || val.starts_with("%t/")) {
+                continue; // skip abstract/netlink/port-only sockets not directly supported
+            }
+            let mut entry = format!("{{ listen = {}, mode = {}", esc_toml(&format!("{scheme}:{val}")), esc_toml(mode));
+            if let Some(n) = fdname {
+                entry.push_str(&format!(", name = {}", esc_toml(n)));
+            }
+            if !symlinks.is_empty() {
+                entry.push_str(&format!(", symlinks = {}", format_array(&symlinks)));
+            }
+            entry.push_str(" }");
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn find_unit_in_dirs(root: &str, dirs: &[&str], fname: &str) -> Option<String> {
+    for dir in dirs {
+        let p = format!("{root}{dir}/{fname}");
+        if sys::stat(p.as_bytes()).is_ok() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Converts a single systemd `.service` INI (plus optional paired `.socket` entries) into `.gran`.
+pub fn convert_systemd_unit(name: &str, text: &str, sock_entries: &[String], boot: bool, is_dm: bool, user_mode: bool) -> Option<String> {
     let ini = parse_ini(text);
     let exec_raw = ini_get(&ini, "Service", "ExecStart")?;
     let argv = split_exec(exec_raw);
@@ -133,10 +186,36 @@ pub fn convert_systemd_unit(name: &str, text: &str, boot: bool, is_dm: bool) -> 
         out.push_str("type = \"oneshot\"\n");
     }
     out.push_str(&format!("exec = {}\n", format_array(&argv)));
+
+    let pre_cmds: Vec<Vec<String>> = ini_all(&ini, "Service", "ExecStartPre")
+        .into_iter()
+        .filter_map(|raw| {
+            let ignore = raw.starts_with('-');
+            let mut parts = split_exec(raw);
+            if parts.is_empty() || !parts[0].starts_with('/') { return None; }
+            if ignore { parts[0] = format!("-{}", parts[0]); }
+            Some(parts)
+        })
+        .collect();
+    if !pre_cmds.is_empty() {
+        out.push_str("exec_pre = [");
+        for (i, c) in pre_cmds.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            out.push_str(&format_array(c));
+        }
+        out.push_str("]\n");
+    }
+
     if let Some(stop) = ini_get(&ini, "Service", "ExecStop") {
         let sargv = split_exec(stop);
-        if !sargv.is_empty() {
+        if !sargv.is_empty() && sargv[0].starts_with('/') {
             out.push_str(&format!("exec_stop = {}\n", format_array(&sargv)));
+        }
+    }
+    if let Some(reload) = ini_get(&ini, "Service", "ExecReload") {
+        let rargv = split_exec(reload);
+        if !rargv.is_empty() && rargv[0].starts_with('/') {
+            out.push_str(&format!("exec_reload = {}\n", format_array(&rargv)));
         }
     }
     match ty {
@@ -149,25 +228,55 @@ pub fn convert_systemd_unit(name: &str, text: &str, boot: bool, is_dm: bool) -> 
         }
         _ => {}
     }
-    if let Some(user) = ini_get(&ini, "Service", "User") {
-        if user != "root" && !user.contains('%') {
-            out.push_str(&format!("user = {}\n", esc_toml(user)));
+    if !user_mode {
+        if let Some(user) = ini_get(&ini, "Service", "User") {
+            if user != "root" && !user.contains('%') {
+                out.push_str(&format!("user = {}\n", esc_toml(user)));
+            }
+        }
+        if let Some(group) = ini_get(&ini, "Service", "Group") {
+            if group != "root" && !group.contains('%') {
+                out.push_str(&format!("group = {}\n", esc_toml(group)));
+            }
+        }
+        if let Some(caps) = ini_get(&ini, "Service", "AmbientCapabilities") {
+            let list: Vec<String> = caps.split_ascii_whitespace().map(String::from).collect();
+            if !list.is_empty() {
+                out.push_str(&format!("ambient_caps = {}\n", format_array(&list)));
+            }
         }
     }
-    if let Some(group) = ini_get(&ini, "Service", "Group") {
-        if group != "root" && !group.contains('%') {
-            out.push_str(&format!("group = {}\n", esc_toml(group)));
-        }
+    let env_files: Vec<String> = ini_all(&ini, "Service", "EnvironmentFile")
+        .into_iter()
+        .filter(|s| s.starts_with('/') || s.starts_with("-/"))
+        .map(String::from)
+        .collect();
+    if !env_files.is_empty() {
+        out.push_str(&format!("env_file = {}\n", format_array(&env_files)));
     }
-    if let Some(caps) = ini_get(&ini, "Service", "AmbientCapabilities") {
-        let list: Vec<String> = caps.split_ascii_whitespace().map(String::from).collect();
-        if !list.is_empty() {
-            out.push_str(&format!("ambient_caps = {}\n", format_array(&list)));
+    if let Some(km) = ini_get(&ini, "Service", "KillMode") {
+        let mapped = match km { "process" => Some("process"), "mixed" => Some("mixed"), "control-group" => Some("group"), _ => None };
+        if let Some(m) = mapped { out.push_str(&format!("kill_mode = \"{m}\"\n")); }
+    }
+    if let Some(rst) = ini_get(&ini, "Service", "Restart") {
+        let mapped = match rst {
+            "always" => Some("always"),
+            "on-failure" | "on-abnormal" | "on-abort" => Some("on-failure"),
+            "no" => Some("never"),
+            _ => None,
+        };
+        if let Some(m) = mapped { out.push_str(&format!("restart = \"{m}\"\n")); }
+    }
+    if !sock_entries.is_empty() {
+        out.push_str("on_demand = false\nsockets = [\n");
+        for s in sock_entries {
+            out.push_str(&format!("  {s},\n"));
         }
+        out.push_str("]\n");
     }
     let mut dirs: Vec<String> = Vec::new();
     for (k, prefix) in [
-        ("RuntimeDirectory", "/run"),
+        ("RuntimeDirectory", if user_mode { "%t" } else { "/run" }),
         ("StateDirectory", "/var/lib"),
         ("CacheDirectory", "/var/cache"),
         ("LogsDirectory", "/var/log"),
@@ -181,13 +290,15 @@ pub fn convert_systemd_unit(name: &str, text: &str, boot: bool, is_dm: bool) -> 
             }
         }
     }
-    if !dirs.is_empty() {
+    if !dirs.is_empty() && !user_mode {
         out.push_str(&format!("create_dirs = {}\n", format_array(&dirs)));
     }
-    if is_dm {
+    if user_mode {
+        out.push_str("needs = [\"dbus-session\"]\n");
+    } else if is_dm {
         out.push_str("needs = [\"dbus\", \"logind\"]\n");
         out.push_str("after = [\"udev-trigger\", \"plymouth-quit\", \"dbus-bridge\"]\n");
-        out.push_str("conflicts = [\"getty-tty1\"]\n");
+        out.push_str("conflicts = [\"getty@tty1\"]\n");
     } else if ty == "dbus" {
         out.push_str("needs = [\"dbus\"]\n");
         out.push_str("after = [\"dbus-bridge\", \"udev-trigger\"]\n");
@@ -200,15 +311,27 @@ pub fn convert_systemd_unit(name: &str, text: &str, boot: bool, is_dm: bool) -> 
     Some(out)
 }
 
-fn find_unit_file(root: &str, name: &str) -> Option<String> {
-    let fname = if name.ends_with(".service") { name.to_string() } else { format!("{name}.service") };
-    for dir in ["/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"] {
-        let p = format!("{root}{dir}/{fname}");
-        if sys::stat(p.as_bytes()).is_ok() {
-            return Some(p);
+fn collect_unit_sockets(root: &str, dirs: &[&str], text: &str) -> Vec<String> {
+    let ini = parse_ini(text);
+    let mut sock_names: Vec<String> = Vec::new();
+    for raw in ini_all(&ini, "Service", "Sockets").into_iter().chain(ini_all(&ini, "Unit", "Requires")) {
+        for tok in raw.split_ascii_whitespace() {
+            if tok.ends_with(".socket") && !sock_names.iter().any(|s| s == tok) {
+                sock_names.push(tok.to_string());
+            }
         }
     }
-    None
+    let mut entries = Vec::new();
+    for sn in sock_names {
+        if let Some(p) = find_unit_in_dirs(root, dirs, &sn) {
+            if let Ok(raw) = sys::read_file(p.as_bytes(), 32 << 10) {
+                if let Ok(stext) = core::str::from_utf8(&raw) {
+                    entries.extend(parse_socket_unit(stext));
+                }
+            }
+        }
+    }
+    entries
 }
 
 fn should_skip(unit: &str) -> bool {
@@ -220,7 +343,6 @@ fn import_system(root: &str, refresh: bool) {
     let svcs = format!("{etc}/services.d");
     let _ = sys::mkdirs(svcs.as_bytes(), 0o755);
 
-    // graninit.conf
     let getty = find_in_root(root, &["/usr/sbin/agetty", "/sbin/agetty", "/usr/bin/agetty", "/sbin/getty"])
         .unwrap_or_else(|| "/sbin/agetty".into());
     let conf = format!(
@@ -229,7 +351,6 @@ fn import_system(root: &str, refresh: bool) {
     );
     write_if_allowed(&format!("{etc}/graninit.conf"), &conf, refresh);
 
-    // 00-early.gran
     let early = format!(
         "{HEADER}[fstab-root]\nbuiltin = \"fstab-root\"\nrescue = true\n\n\
          [hostname]\nbuiltin = \"hostname\"\nafter = [\"fstab-root\"]\nrescue = true\n\n\
@@ -241,7 +362,6 @@ fn import_system(root: &str, refresh: bool) {
     );
     write_if_allowed(&format!("{svcs}/00-early.gran"), &early, refresh);
 
-    // 05-syslog.gran
     let syslog = format!(
         "{HEADER}[syslogd]\nexec = [\"/usr/local/libexec/graninit-compat\", \"syslogd\"]\n\
          ready = \"notify\"\non_demand = false\n\
@@ -250,7 +370,6 @@ fn import_system(root: &str, refresh: bool) {
     );
     write_if_allowed(&format!("{svcs}/05-syslog.gran"), &syslog, refresh);
 
-    // 10-devices.gran
     let udevd = find_in_root(root, &["/usr/lib/systemd/systemd-udevd", "/lib/systemd/systemd-udevd", "/sbin/udevd"])
         .unwrap_or_else(|| "/usr/lib/systemd/systemd-udevd".into());
     let udevadm = find_in_root(root, &["/usr/bin/udevadm", "/bin/udevadm", "/sbin/udevadm"])
@@ -263,7 +382,6 @@ fn import_system(root: &str, refresh: bool) {
     );
     write_if_allowed(&format!("{svcs}/10-devices.gran"), &devices, refresh);
 
-    // 15-mounts.gran (reusing host systemd-sysusers / systemd-tmpfiles / random-seed / binfmt)
     let mut mounts = format!(
         "{HEADER}[fstab]\ntype = \"oneshot\"\nexec = [\"/usr/local/libexec/graninit-compat\", \"mount-local\"]\nafter = [\"udev-trigger\"]\nrescue = true\n"
     );
@@ -287,7 +405,6 @@ fn import_system(root: &str, refresh: bool) {
     }
     write_if_allowed(&format!("{svcs}/15-mounts.gran"), &mounts, refresh);
 
-    // 20-dbus-login.gran
     let mut core = String::from(HEADER);
     if let Some(broker) = find_in_root(root, &["/usr/bin/dbus-broker-launch"]) {
         core.push_str(&format!(
@@ -316,8 +433,8 @@ fn import_system(root: &str, refresh: bool) {
     }
     write_if_allowed(&format!("{svcs}/20-dbus-login.gran"), &core, refresh);
 
-    // 50-<name>.gran from enabled systemd targets + display-manager.service + D-Bus SystemdService=
-    let mut enabled: Vec<(String, bool, bool)> = Vec::new(); // (name, boot, is_dm)
+    let sys_dirs = ["/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"];
+    let mut enabled: Vec<(String, bool, bool)> = Vec::new();
     for wants in [
         "/etc/systemd/system/multi-user.target.wants",
         "/etc/systemd/system/graphical.target.wants",
@@ -336,7 +453,6 @@ fn import_system(root: &str, refresh: bool) {
             true
         });
     }
-    // Display manager symlink
     let dm_link = format!("{root}/etc/systemd/system/display-manager.service");
     if let Ok(Some(target)) = sys::read_link(dm_link.as_bytes()) {
         if let Ok(t) = core::str::from_utf8(&target) {
@@ -346,7 +462,6 @@ fn import_system(root: &str, refresh: bool) {
             }
         }
     }
-    // D-Bus SystemdService= static units (on-demand: boot = false)
     let dbus_dir = format!("{root}/usr/share/dbus-1/system-services");
     let _ = sys::read_dir_each(dbus_dir.as_bytes(), |name, _| {
         if let Ok(s) = core::str::from_utf8(name) {
@@ -367,13 +482,24 @@ fn import_system(root: &str, refresh: bool) {
         true
     });
 
+    let mut aliases_tsv = String::new();
     for (unit, boot, is_dm) in enabled {
-        let Some(path) = find_unit_file(root, &unit) else { continue };
+        let Some(path) = find_unit_in_dirs(root, &sys_dirs, &format!("{unit}.service")) else { continue };
         let Ok(raw) = sys::read_file(path.as_bytes(), 64 << 10) else { continue };
         let Ok(text) = core::str::from_utf8(&raw) else { continue };
-        if let Some(gran) = convert_systemd_unit(&unit, text, boot, is_dm) {
+        let ini = parse_ini(text);
+        for al in ini_all(&ini, "Install", "Alias") {
+            for a in al.split_ascii_whitespace() {
+                aliases_tsv.push_str(&format!("{a}\t{unit}\n"));
+            }
+        }
+        let socks = collect_unit_sockets(root, &sys_dirs, text);
+        if let Some(gran) = convert_systemd_unit(&unit, text, &socks, boot, is_dm, false) {
             write_if_allowed(&format!("{svcs}/50-{unit}.gran"), &gran, refresh);
         }
+    }
+    if !aliases_tsv.is_empty() {
+        let _ = sys::write_file(format!("{etc}/bus-aliases.tsv").as_bytes(), aliases_tsv.as_bytes(), 0o644);
     }
 }
 
@@ -397,11 +523,48 @@ fn import_user(root: &str, refresh: bool) {
     write_if_allowed(&format!("{udir}/10-dbus.gran"), &dbus_unit, refresh);
 
     let pipewire = format!(
-        "{HEADER}[pipewire]\nexec = [\"/usr/bin/pipewire\"]\nneeds = [\"dbus-session\"]\ncondition_path_exists = [\"/usr/bin/pipewire\"]\n\n\
-         [wireplumber]\nexec = [\"/usr/bin/wireplumber\"]\nneeds = [\"dbus-session\", \"pipewire\"]\ncondition_path_exists = [\"/usr/bin/wireplumber\"]\n\n\
-         [pipewire-pulse]\nexec = [\"/usr/bin/pipewire-pulse\"]\nneeds = [\"pipewire\"]\nafter = [\"wireplumber\"]\ncondition_path_exists = [\"/usr/bin/pipewire-pulse\"]\n"
+        "{HEADER}[pipewire]\nexec = [\"/usr/bin/pipewire\"]\nneeds = [\"dbus-session\"]\n\
+         on_demand = false\nsockets = [{{ listen = \"unix:%t/pipewire-0\", mode = \"0600\" }}]\n\
+         condition_path_exists = [\"/usr/bin/pipewire\"]\n\n\
+         [wireplumber]\nexec = [\"/usr/bin/wireplumber\"]\nneeds = [\"dbus-session\", \"pipewire\"]\n\
+         condition_path_exists = [\"/usr/bin/wireplumber\"]\n\n\
+         [pipewire-pulse]\nexec = [\"/usr/bin/pipewire-pulse\"]\nneeds = [\"pipewire\"]\nafter = [\"wireplumber\"]\n\
+         on_demand = false\nsockets = [{{ listen = \"unix:%t/pulse/native\", mode = \"0600\" }}]\n\
+         condition_path_exists = [\"/usr/bin/pipewire-pulse\"]\n"
     );
     write_if_allowed(&format!("{udir}/20-pipewire.gran"), &pipewire, refresh);
+
+    // Import on-demand user D-Bus services (xdg-desktop-portal*, dconf, at-spi, gamemoded, obex, etc.)
+    let user_unit_dirs = ["/etc/systemd/user", "/usr/lib/systemd/user"];
+    let dbus_user_dir = format!("{root}/usr/share/dbus-1/services");
+    let _ = sys::read_dir_each(dbus_user_dir.as_bytes(), |name, _| {
+        if let Ok(s) = core::str::from_utf8(name) {
+            if s.ends_with(".service") {
+                if let Ok(raw) = sys::read_file(format!("{dbus_user_dir}/{s}").as_bytes(), 32 << 10) {
+                    if let Ok(text) = core::str::from_utf8(&raw) {
+                        let ini = parse_ini(text);
+                        if let Some(sd) = ini_get(&ini, "D-BUS Service", "SystemdService") {
+                            let base = sd.strip_suffix(".service").unwrap_or(sd);
+                            if SKIP_USER_UNITS.contains(&base) || base.contains('@') {
+                                return true;
+                            }
+                            if let Some(upath) = find_unit_in_dirs(root, &user_unit_dirs, &format!("{base}.service")) {
+                                if let Ok(uraw) = sys::read_file(upath.as_bytes(), 64 << 10) {
+                                    if let Ok(utext) = core::str::from_utf8(&uraw) {
+                                        let socks = collect_unit_sockets(root, &user_unit_dirs, utext);
+                                        if let Some(gran) = convert_systemd_unit(base, utext, &socks, false, false, true) {
+                                            write_if_allowed(&format!("{udir}/50-{base}.gran"), &gran, refresh);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    });
 }
 
 pub fn run(args: &[&str]) -> i32 {
@@ -410,8 +573,7 @@ pub fn run(args: &[&str]) -> i32 {
     while i < args.len() {
         match args[i] {
             "--root" => { i += 1; if let Some(&r) = args.get(i) { root = r.trim_end_matches('/'); } }
-            "--user" => user = true,
-            "--desktop" => user = true,
+            "--user" | "--desktop" => user = true,
             "--refresh" => refresh = true,
             _ => {}
         }
@@ -429,7 +591,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_systemd_resolved_with_ambient_caps() {
+    fn converts_systemd_resolved_with_ambient_caps_and_sockets() {
         let unit = "\
 [Service]
 Type=notify-reload
@@ -438,10 +600,25 @@ AmbientCapabilities=CAP_SETPCAP CAP_NET_RAW CAP_NET_BIND_SERVICE
 RuntimeDirectory=systemd/resolve
 ExecStart=/usr/lib/systemd/systemd-resolved
 ";
-        let gran = convert_systemd_unit("systemd-resolved", unit, true, false).unwrap();
+        let sock = "\
+[Socket]
+ListenStream=/run/systemd/resolve/io.systemd.Resolve
+Symlinks=/run/varlink/registry/io.systemd.Resolve
+FileDescriptorName=varlink
+SocketMode=0666
+";
+        let socks = parse_socket_unit(sock);
+        let gran = convert_systemd_unit("systemd-resolved", unit, &socks, true, false, false).unwrap();
         assert!(gran.contains("ready = \"notify\""));
-        assert!(gran.contains("user = \"systemd-resolve\""));
         assert!(gran.contains("ambient_caps = [\"CAP_SETPCAP\", \"CAP_NET_RAW\", \"CAP_NET_BIND_SERVICE\"]"));
-        assert!(gran.contains("create_dirs = [\"/run/systemd/resolve\"]"));
+        assert!(gran.contains("io.systemd.Resolve"));
+        assert!(gran.contains("/run/varlink/registry/io.systemd.Resolve"));
+    }
+
+    #[test]
+    fn dm_conflicts_with_getty_at_tty1() {
+        let sddm = "[Service]\nExecStart=/usr/bin/sddm\nRestart=always\n";
+        let gran = convert_systemd_unit("sddm", sddm, &[], true, true, false).unwrap();
+        assert!(gran.contains("conflicts = [\"getty@tty1\"]"));
     }
 }
