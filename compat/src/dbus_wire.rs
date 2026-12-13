@@ -345,7 +345,7 @@ pub struct BusConn {
 impl BusConn {
     pub fn connect(path: &str) -> Result<Self, Errno> {
         let sock_path = path.strip_prefix("unix:path=").unwrap_or(path);
-        let fd = sys::socket(sys::SOCK_STREAM)?;
+        let fd = sys::socket_raw(sys::AF_UNIX, sys::SOCK_STREAM)?;
         let sa = SockAddrUn::new(sock_path.as_bytes())?;
         if let Err(e) = sys::connect(fd, &sa) {
             sys::close_quiet(fd);

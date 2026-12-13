@@ -453,12 +453,15 @@ fn import_system(root: &str, refresh: bool) {
             true
         });
     }
-    let dm_link = format!("{root}/etc/systemd/system/display-manager.service");
-    if let Ok(Some(target)) = sys::read_link(dm_link.as_bytes()) {
-        if let Ok(t) = core::str::from_utf8(&target) {
-            if let Some(base) = t.rsplit('/').next().and_then(|s| s.strip_suffix(".service")) {
-                enabled.retain(|(u, _, _)| u != base);
-                enabled.push((base.to_string(), true, true));
+    for dm_rel in ["/etc/systemd/system/display-manager.service", "/usr/lib/systemd/system/display-manager.service"] {
+        let dm_link = format!("{root}{dm_rel}");
+        if let Ok(Some(target)) = sys::read_link(dm_link.as_bytes()) {
+            if let Ok(t) = core::str::from_utf8(&target) {
+                if let Some(base) = t.rsplit('/').next().and_then(|s| s.strip_suffix(".service")) {
+                    enabled.retain(|(u, _, _)| u != base);
+                    enabled.push((base.to_string(), true, true));
+                    break;
+                }
             }
         }
     }
