@@ -5,18 +5,8 @@ use crate::config::{CtrlAltDel, KillMode, Kind, Output, Restart};
 use crate::fmt::Out;
 use crate::heap::{MmapBuf, MmapRegion};
 use crate::manager::{
-    dbg,
-    say,
-    ms,
-    Manager,
-    PARTIAL_CAP,
-    FD_CONN,
-    FD_FREE,
-    FD_LISTENER,
-    FD_NOTIFY,
-    FD_SOCKET_ACT,
-    FD_OUTPUT,
-    FD_SIGNAL,
+    dbg, ms, say, Manager, FD_CONN, FD_FREE, FD_LISTENER, FD_NOTIFY, FD_OUTPUT, FD_SIGNAL,
+    FD_SOCKET_ACT, PARTIAL_CAP,
 };
 use crate::sys::{self, RawFd};
 use crate::time;
@@ -47,9 +37,10 @@ impl core::fmt::Display for StatusText {
 impl Manager {
     /// Runs until the machine goes down. Nothing here returns.
     pub fn run(&mut self) -> ! {
+        let mut events = [sys::EpollEvent { events: 0, data: 0 }; 64];
         loop {
             let timeout = self.timer_timeout_ms();
-            let n = match sys::epoll_wait(self.epfd, &mut self.events, timeout) {
+            let n = match sys::epoll_wait(self.epfd, &mut events, timeout) {
                 Ok(n) => n,
                 // Cannot normally happen (signals are blocked); never spin.
                 Err(_) => {
@@ -59,7 +50,7 @@ impl Manager {
             };
             self.stats.wakeups += 1;
             for i in 0..n {
-                let Some(ev) = self.events.get(i).copied() else { break };
+                let Some(ev) = events.get(i).copied() else { break };
                 let fd = ev.data as RawFd;
                 let bits = ev.events;
                 let kind = self.fd_kind(fd);
@@ -90,10 +81,7 @@ impl Manager {
     }
 
     pub(crate) fn handle_event(&mut self, fd: RawFd, kind: crate::manager::FdKind, _bits: u32) {
-        // A descriptor that names a unit that does not exist (any more) has
-        // no owner: retire it rather than index past the end of `units` and
-        // panic PID 1. Level-triggered epoll would report it forever if it
-        // were merely skipped.
+        // Retire fds for removed units so level-triggered epoll doesn't spin.
         if matches!(kind.kind, FD_OUTPUT | FD_NOTIFY) && kind.unit as usize >= self.units.len() {
             self.fd_close(fd);
             return;
@@ -113,28 +101,20 @@ impl Manager {
 
     fn handle_signals(&mut self) {
         let mut buf = [0u8; 512];
-        loop {
-            match sys::read(self.sigfd, &mut buf) {
-                Ok(n) if n >= 128 => {
-                    for rec in buf[..n].chunks_exact(128) {
-                        // signalfd_siginfo starts with ssi_signo.
-                        match i32::from_ne_bytes([rec[0], rec[1], rec[2], rec[3]]) {
-                            sys::SIGCHLD => self.reap(),
-                            // A user session ends on a termination request.
-                            sys::SIGINT | sys::SIGTERM | sys::SIGHUP if self.rt.user => {
-                                say!(self, info, "signal received: ending the session");
-                                let _ = self.begin_shutdown(0);
-                            }
-                            sys::SIGINT => self.ctrl_alt_del(),
-                            sys::SIGPWR => {
-                                say!(self, info, "SIGPWR: powering off");
-                                let _ = self.begin_shutdown(sys::RB_POWER_OFF);
-                            }
-                            _ => {}
-                        }
+        while let Ok(n) = sys::read(self.sigfd, &mut buf) {
+            if n < 128 {
+                break;
+            }
+            for rec in buf[..n].chunks_exact(128) {
+                match i32::from_ne_bytes([rec[0], rec[1], rec[2], rec[3]]) {
+                    sys::SIGCHLD => self.reap(),
+                    sys::SIGINT => self.ctrl_alt_del(),
+                    sys::SIGPWR => {
+                        say!(self, info, "SIGPWR: powering off");
+                        let _ = self.begin_shutdown(sys::RB_POWER_OFF);
                     }
+                    _ => {}
                 }
-                _ => return,
             }
         }
     }
@@ -151,39 +131,31 @@ impl Manager {
     }
 
     pub(crate) fn reap(&mut self) {
-        loop {
-            match sys::wait_any_nohang() {
-                Ok((0, _)) => break,
-                Ok((pid, status)) => {
-                    // A spawn that timed out kept its memory until now.
-                    crate::exec::reaped(pid);
-                    // Low byte 0x7f means stopped and 0xffff means continued;
-                    // neither is an exit.
-                    if status & 0xff == 0x7f || status as u32 == 0xffff {
-                        continue;
-                    }
-                    match self.pids.remove(pid) {
-                        Some(v) if v & crate::manager::HOOK_BIT != 0 => self.on_hook_exit(v & !crate::manager::HOOK_BIT, pid, status),
-                        Some(idx) => self.on_exit(idx, status),
-                        None => {
-                            // An orphan reparented to PID 1, or a shutdown helper.
-                            self.stats.orphans_reaped += 1;
-                            if let Some(s) = self.shutdown.as_mut() {
-                                if s.wait_pid == pid {
-                                    s.wait_pid = 0;
-                                }
-                            }
+        while let Ok((pid, status)) = sys::wait_any_nohang() {
+            if pid == 0 {
+                break;
+            }
+            crate::exec::reaped(pid);
+            if status & 0xff == 0x7f || status as u32 == 0xffff {
+                continue;
+            }
+            match self.pids.remove(pid) {
+                Some(v) if v & crate::manager::HOOK_BIT != 0 => self.on_hook_exit(v & !crate::manager::HOOK_BIT, pid, status),
+                Some(idx) => self.on_exit(idx, status),
+                None => {
+                    self.stats.orphans_reaped += 1;
+                    if let Some(s) = self.shutdown.as_mut() {
+                        if s.wait_pid == pid {
+                            s.wait_pid = 0;
                         }
                     }
                 }
-                Err(_) => break,
             }
         }
         self.check_stopping_groups();
     }
 
     fn on_exit(&mut self, idx: u32, status: i32) {
-        let now = time::now_ns();
         let signal = status & 0x7f;
         let exited = signal == 0;
         let code = status >> 8;
@@ -199,9 +171,7 @@ impl Manager {
         self.set_timer(idx, None);
         self.live = self.live.saturating_sub(1);
         dbg!(self, "exit {}: {} ({status:#x}), live -> {}", self.units[idx as usize].cfg.name, StatusText(status), self.live);
-        // The writer is gone, so this normally drains the pipe to EOF and
-        // closes it (a pipe holds at most 1 MiB); output still flowing from
-        // processes it left behind is read on later ticks.
+        // Drain the pipe (closes on EOF); background writers are read on later ticks.
         if let Some(fd) = self.units[idx as usize].out_fd {
             self.drain_output(idx, fd, 16);
         }
@@ -209,12 +179,10 @@ impl Manager {
 
         match self.units[idx as usize].state {
             State::Stopping => {
-                // The main process is gone, but the stop signal went to its
-                // whole process group: members that ignore it must not just
-                // carry on unsupervised. The stop goes on until they exit or
-                // the kill deadline SIGKILLs them.
+                // Keep stopping until the process group empties or the kill deadline SIGKILLs it.
                 let group = self.units[idx as usize].cfg.kill_mode == KillMode::Group;
                 if group && old_pid > 0 && sys::kill_group(old_pid, 0).is_ok() {
+                    let now = time::now_ns();
                     let deadline = {
                         let u = &mut self.units[idx as usize];
                         u.stop_pgid = old_pid;
@@ -232,7 +200,7 @@ impl Manager {
                 Kind::Oneshot => {
                     self.units[idx as usize].completed = exited && code == 0;
                     if self.units[idx as usize].want && self.units[idx as usize].is_scheduled() {
-                        self.arm_schedule(idx, now);
+                        self.arm_schedule(idx, time::now_ns());
                     } else {
                         if exited && code == 0 {
                             self.become_ready(idx);
@@ -245,7 +213,7 @@ impl Manager {
                         self.wake_dependents(idx);
                     }
                 }
-                Kind::Daemon => self.plan_restart(idx, now, exited, code),
+                Kind::Daemon => self.plan_restart(idx, time::now_ns(), exited, code),
                 // No process: nothing can exit.
                 Kind::Target => {}
             },
@@ -287,12 +255,10 @@ impl Manager {
         }
     }
 
-    /// Applies the unit's restart policy to a daemon that exited on its own.
     fn plan_restart(&mut self, idx: u32, now: u64, exited: bool, code: i32) {
         let clean = exited && code == 0;
         let policy = self.units[idx as usize].cfg.restart;
         if clean && policy != Restart::Always {
-            // A clean exit is the normal end of `on-failure` and `never` services.
             self.units[idx as usize].want = false;
             self.set_state(idx, State::Dead);
             return;
@@ -301,24 +267,15 @@ impl Manager {
             self.set_state(idx, State::Failed);
             return;
         }
-
-        // Crash-loop protection: a process that keeps dying right after it
-        // starts is restarted with growing delays; one that ran for a while
-        // (a genuine crash) is restarted immediately.
         let delay = {
             let u = &mut self.units[idx as usize];
-            let ran = now.saturating_sub(u.started_at);
-            if ran < ms(u.cfg.settle_ms) {
-                u.burst = u.burst.saturating_add(1);
+            u.burst = if now.saturating_sub(u.started_at) < ms(u.cfg.settle_ms) {
+                u.burst.saturating_add(1)
             } else {
-                u.burst = 0;
-            }
-            let over = u.burst.saturating_sub(u.cfg.burst);
-            let backoff = if over == 0 {
                 0
-            } else {
-                (ms(u.cfg.backoff_ms) << (over - 1).min(20)).min(ms(u.cfg.max_backoff_ms))
             };
+            let over = u.burst.saturating_sub(u.cfg.burst);
+            let backoff = if over == 0 { 0 } else { (ms(u.cfg.backoff_ms) << (over - 1).min(20)).min(ms(u.cfg.max_backoff_ms)) };
             u.restarts += 1;
             ms(u.cfg.restart_delay_ms) + backoff
         };
@@ -346,6 +303,9 @@ impl Manager {
         let now = time::now_ns();
         let mut real_cache: Option<u64> = None;
         let mut earliest_ms: Option<u64> = None;
+        let mut consider = |ms_left: u64| {
+            earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+        };
         if self.active_timers > 0 || self.active_hooks > 0 {
             for u in &self.units {
                 match u.timer {
@@ -354,54 +314,41 @@ impl Manager {
                         if at <= real {
                             return 0;
                         }
-                        // Cap sleep at 60 s only while a wall-clock cron timer is
-                        // pending so NTP steps are noticed promptly.
-                        let ms_left = ceil_ms(at - real).min(60_000);
-                        earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+                        // Cap sleep at 60 s so NTP steps are noticed promptly.
+                        consider(ceil_ms(at - real).min(60_000));
                     }
                     Some((_, at)) => {
                         if at <= now {
                             return 0;
                         }
-                        let ms_left = ceil_ms(at - now);
-                        earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+                        consider(ceil_ms(at - now));
                     }
                     None => {}
                 }
                 if u.hook_deadline != 0 {
-                    let ms_left = ceil_ms(u.hook_deadline.saturating_sub(now));
-                    earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+                    consider(ceil_ms(u.hook_deadline.saturating_sub(now)));
                 }
             }
         }
         if has_ctl {
             if let Some(at) = self.ctl_deadline() {
-                let ms_left = ceil_ms(at.saturating_sub(now));
-                earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+                consider(ceil_ms(at.saturating_sub(now)));
             }
         }
         if self.wd_next_ns != 0 {
-            let ms_left = ceil_ms(self.wd_next_ns.saturating_sub(now));
-            earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
+            consider(ceil_ms(self.wd_next_ns.saturating_sub(now)));
         }
         if let Some(s) = &self.shutdown {
-            let mut consider = |at: u64| {
-                let ms_left = ceil_ms(at.saturating_sub(now));
-                earliest_ms = Some(earliest_ms.map_or(ms_left, |e| e.min(ms_left)));
-            };
-            consider(s.kill_at);
-            consider(s.final_at);
+            consider(ceil_ms(s.kill_at.saturating_sub(now)));
+            consider(ceil_ms(s.final_at.saturating_sub(now)));
             if s.wait_pid != 0 {
-                consider(s.wait_deadline);
+                consider(ceil_ms(s.wait_deadline.saturating_sub(now)));
             }
             if s.strays_termed_until != 0 && !s.killed_all {
-                consider(s.strays_termed_until);
+                consider(ceil_ms(s.strays_termed_until.saturating_sub(now)));
             }
         }
-        match earliest_ms {
-            None => -1,
-            Some(ms_left) => ms_left.min(i32::MAX as u64) as i32,
-        }
+        earliest_ms.map_or(-1, |ms_left| ms_left.min(i32::MAX as u64) as i32)
     }
 
     fn fire_timers(&mut self, now: u64) {
@@ -441,9 +388,6 @@ impl Manager {
                     Timer::Watchdog => self.watchdog_expired(idx),
                     Timer::Scheduled | Timer::Cron => {
                         if self.units[idx as usize].pid == 0 && self.units[idx as usize].want {
-                            if kind == Timer::Cron {
-                                self.write_stamp(idx);
-                            }
                             self.set_state(idx, State::Waiting);
                             self.pending.push(idx);
                         } else if self.units[idx as usize].want {
@@ -487,21 +431,12 @@ impl Manager {
     // ------------------------------------------------------------ readiness
 
     fn drain_notify(&mut self, idx: u32, fd: RawFd) {
-        // fd 3 (a pipe): any byte means ready. NOTIFY_SOCKET: only a datagram
-        // with a `READY=1` line does (`STATUS=`, `MAINPID=`, ... do not).
-        let from_pipe = self.units[idx as usize].notify.as_ref().map_or(false, |n| n.pair == fd);
+        let from_pipe = self.units[idx as usize].notify.as_ref().is_some_and(|n| n.pair == fd);
         let mut buf = [0u8; 4096];
-        let mut at_eof = false;
-        let mut ready = false;
-        let (mut pet, mut trigger) = (false, false);
-        // Level-triggered: whatever is left is reported again next tick.
+        let (mut at_eof, mut ready, mut pet, mut trigger) = (false, false, false, false);
         for _ in 0..NOTIFY_READS_PER_TICK {
             match sys::read(fd, &mut buf) {
-                // End-of-file on the pipe. (On the socket, an empty datagram.)
-                Ok(0) if from_pipe => {
-                    at_eof = true;
-                    break;
-                }
+                Ok(0) if from_pipe => { at_eof = true; break; }
                 Ok(n) => {
                     ready |= from_pipe || sd_notify_ready(&buf[..n]);
                     if !from_pipe {
@@ -509,20 +444,12 @@ impl Manager {
                         trigger |= sd_notify_has(&buf[..n], b"WATCHDOG=trigger");
                     }
                 }
-                // EAGAIN: the peer is still there, there is just nothing to
-                // read right now. Everything else means the channel is gone.
                 Err(sys::Errno::AGAIN) => break,
-                Err(_) => {
-                    at_eof = true;
-                    break;
-                }
+                Err(_) => { at_eof = true; break; }
             }
         }
-        let waiting = self.units[idx as usize].state == State::Starting && self.units[idx as usize].cfg.ready == crate::config::Ready::Notify;
-        // Every writer closed fd 3 (the service closed it, or exited): a pipe
-        // left at end-of-file would wake PID 1 forever, so close our end now.
-        // The bound socket only ever receives datagrams, so it never reaches
-        // end-of-file and stays: NOTIFY_SOCKET may still say READY=1.
+        let waiting = self.units[idx as usize].state == State::Starting
+            && self.units[idx as usize].cfg.ready == crate::config::Ready::Notify;
         if at_eof && from_pipe {
             if let Some(n) = self.units[idx as usize].notify.as_mut() {
                 n.pair = -1;
@@ -540,31 +467,29 @@ impl Manager {
         if wd > 0 && self.units[idx as usize].pid != 0 {
             if trigger {
                 self.watchdog_expired(idx);
-            } else if pet {
-                // Only the watchdog's own timer is moved: not a stop's deadline.
-                if matches!(self.units[idx as usize].timer, None | Some((Timer::Watchdog, _))) && self.units[idx as usize].state == State::Active {
-                    self.set_timer(idx, Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000)));
-                }
+            } else if pet
+                && matches!(self.units[idx as usize].timer, None | Some((Timer::Watchdog, _)))
+                && self.units[idx as usize].state == State::Active
+            {
+                self.set_timer(idx, Some((Timer::Watchdog, time::now_ns() + wd * 1_000_000)));
             }
         }
     }
 
-    /// The service did not say `WATCHDOG=1` in time (or said `WATCHDOG=trigger`):
-    /// it is stopped and, unless it must stay down, started again.
     pub(crate) fn watchdog_expired(&mut self, idx: u32) {
         let u = &self.units[idx as usize];
         if u.pid == 0 || !matches!(u.state, State::Active | State::Starting) {
             return;
         }
         let again = u.cfg.restart != Restart::Never;
-        let mut buf = [0u8; 160];
-        let mut out = Out::new(&mut buf);
-        out.push_str(&u.cfg.name);
-        out.push_str(": watchdog timeout (");
-        out.uint(u.cfg.watchdog_ms());
-        out.push_str(" ms); ");
-        out.push_str(if again { "restarting" } else { "stopping" });
-        self.error(out.as_bytes());
+        say!(
+            self,
+            error,
+            "{}: watchdog timeout ({} ms); {}",
+            u.cfg.name,
+            u.cfg.watchdog_ms(),
+            if again { "restarting" } else { "stopping" }
+        );
         let u = &mut self.units[idx as usize];
         u.last = Last::Watchdog;
         u.restarts += 1;
@@ -576,7 +501,7 @@ impl Manager {
     /// Opens `/dev/watchdog` and arms it (boot; a driver that loads later is
     /// waited for a minute).
     pub fn watchdog_start(&mut self) {
-        if self.cfg.watchdog_sec == 0 || self.rt.user || self.silent {
+        if self.cfg.watchdog_sec == 0 || self.silent {
             return;
         }
         let now = time::now_ns();
@@ -643,39 +568,23 @@ impl Manager {
         let _ = sys::write_all(self.console, bytes);
     }
 
-    /// Reads what is in the pipe, at most `reads` chunks of 64 KiB: a
-    /// service writing as fast as it can must not keep PID 1 here (reaping,
-    /// signals and the control socket wait meanwhile). The pipe stays
-    /// readable, so level-triggered epoll brings PID 1 back next tick. At EOF
-    /// the pipe is closed, which is also how a stopped service's last words
-    /// get logged.
     fn drain_output(&mut self, idx: u32, fd: RawFd, reads: u32) {
         let mut buf = core::mem::replace(&mut self.inbuf, MmapRegion::empty());
         let mut eof = false;
         for _ in 0..reads {
             match sys::read(fd, &mut buf) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
+                Ok(0) => { eof = true; break; }
                 Ok(n) => self.write_output(idx, &buf[..n]),
                 Err(sys::Errno::AGAIN) => break,
                 Err(sys::Errno::INTR) => {}
-                Err(_) => {
-                    eof = true;
-                    break;
-                }
+                Err(_) => { eof = true; break; }
             }
         }
         self.inbuf = buf;
         if eof {
-            // What the service wrote without a final newline is its last line:
-            // it must not stay in the slot to be glued to the next run's first.
             if self.units[idx as usize].partial_len > 0 {
                 self.log_output(idx, b"\n");
             }
-            // The last writer is gone. Always retire the descriptor here: a
-            // pipe left registered at end-of-file would wake PID 1 forever.
             if self.units[idx as usize].out_fd == Some(fd) {
                 self.units[idx as usize].out_fd = None;
             }
@@ -706,7 +615,12 @@ impl Manager {
         if self.units[idx as usize].log.is_some() {
             return true;
         }
-        let Some(path) = self.units[idx as usize].log_path.as_deref() else { return false };
+        if self.units[idx as usize].cfg.output != Output::Log {
+            return false;
+        }
+        let mut path_buf = [0u8; 512];
+        let n = self.unit_log_path(idx, &mut path_buf);
+        let path = &path_buf[..n];
         match sys::open(path, sys::o::WRONLY | sys::o::CREAT | sys::o::APPEND, 0o640) {
             Ok(fd) => {
                 let written = sys::fstat(fd).map(|s| s.size).unwrap_or(0);
@@ -715,20 +629,14 @@ impl Manager {
             }
             Err(e) => {
                 if !self.units[idx as usize].log_warned {
-                    let mut buf = [0u8; 640];
-                    let mut out = Out::new(&mut buf);
-                    {
-                        let _ = core::fmt::Write::write_fmt(
-                            &mut out,
-                            format_args!(
-                                "{}: cannot open log file {}: {}; output goes to the console",
-                                self.units[idx as usize].cfg.name,
-                                crate::fmt::Bytes(path),
-                                e
-                            ),
-                        );
-                    }
-                    self.error(out.as_bytes());
+                    say!(
+                        self,
+                        error,
+                        "{}: cannot open log file {}: {}; output goes to the console",
+                        self.units[idx as usize].cfg.name,
+                        crate::fmt::Bytes(path),
+                        e
+                    );
                     self.units[idx as usize].log_warned = true;
                 }
                 false
@@ -838,13 +746,8 @@ impl Manager {
             None => false,
         };
         if rotate {
-            let mut path = [0u8; 1024];
-            let n = {
-                let p = self.units[idx as usize].log_path.as_deref().unwrap_or(b"");
-                let n = p.len().min(path.len());
-                path[..n].copy_from_slice(&p[..n]);
-                n
-            };
+            let mut path = [0u8; 512];
+            let n = self.unit_log_path(idx, &mut path);
             // The file is closed first: every line already written is in it,
             // and the next one reopens a fresh `<name>.log`.
             if let Some(log) = self.units[idx as usize].log.take() {
@@ -871,9 +774,13 @@ impl Manager {
         u.hook = Hook::None;
     }
 
-    /// A helper command that outstayed `hook_timeout_ms`: its process group
-    /// is killed and it counts as failed (or, for `-` commands, as done). Its
-    /// exit, when it is reaped, means nothing.
+    fn finish_hook(&mut self, idx: u32, hook: Hook, failed: Option<Last>) {
+        match failed {
+            Some(last) if !self.hook_ignores(idx, hook) => self.hook_failed(idx, hook, last),
+            _ => self.hook_done(idx, hook),
+        }
+    }
+
     fn hook_expired(&mut self, idx: u32) {
         self.set_hook_deadline(idx, 0);
         let u = &mut self.units[idx as usize];
@@ -884,20 +791,15 @@ impl Manager {
         let _ = sys::kill_group(u.hook_pid, sys::SIGKILL);
         u.hook_pid = 0;
         u.hook = Hook::None;
-        let mut buf = [0u8; 256];
-        let mut out = Out::new(&mut buf);
-        out.push_str(&self.units[idx as usize].cfg.name);
-        out.push_str(": ");
-        out.push_str(hook_name(hook));
-        out.push_str(" timed out after ");
-        out.uint(self.units[idx as usize].cfg.hook_timeout_ms as u64);
-        out.push_str(" ms; killed");
-        self.error(out.as_bytes());
-        if self.hook_ignores(idx, hook) {
-            self.hook_done(idx, hook);
-        } else {
-            self.hook_failed(idx, hook, Last::Signal(sys::SIGKILL));
-        }
+        say!(
+            self,
+            error,
+            "{}: {} timed out after {} ms; killed",
+            self.units[idx as usize].cfg.name,
+            hook_name(hook),
+            self.units[idx as usize].cfg.hook_timeout_ms
+        );
+        self.finish_hook(idx, hook, Some(Last::Signal(sys::SIGKILL)));
     }
 
     fn hook_count(&self, idx: u32, kind: Hook) -> usize {
@@ -917,25 +819,12 @@ impl Manager {
         })
     }
 
-    /// Starts helper command `hook` of unit `idx`. A command that cannot be
-    /// started is handled like one that failed. Returns whether a process runs.
     pub(crate) fn run_hook(&mut self, idx: u32, hook: Hook) -> bool {
         match self.spawn_unit_hook(idx, hook) {
             Ok(()) => true,
             Err(e) => {
-                let mut buf = [0u8; 256];
-                let mut out = Out::new(&mut buf);
-                out.push_str(&self.units[idx as usize].cfg.name);
-                out.push_str(": cannot start ");
-                out.push_str(hook_name(hook));
-                out.push_str(": ");
-                out.push_str(e.errno.name());
-                self.error(out.as_bytes());
-                if self.hook_ignores(idx, hook) {
-                    self.hook_done(idx, hook);
-                } else {
-                    self.hook_failed(idx, hook, Last::Spawn(e));
-                }
+                say!(self, error, "{}: cannot start {}: {}", self.units[idx as usize].cfg.name, hook_name(hook), e.errno.name());
+                self.finish_hook(idx, hook, Some(Last::Spawn(e)));
                 false
             }
         }
@@ -997,13 +886,14 @@ impl Manager {
         };
         self.set_hook_deadline(idx, 0);
         let signal = status & 0x7f;
-        let ok = signal == 0 && (status >> 8) == 0;
-        if ok || self.hook_ignores(idx, hook) {
-            self.hook_done(idx, hook);
+        let failed = if signal == 0 && (status >> 8) == 0 {
+            None
+        } else if signal == 0 {
+            Some(Last::Code(status >> 8))
         } else {
-            let last = if signal == 0 { Last::Code(status >> 8) } else { Last::Signal(signal) };
-            self.hook_failed(idx, hook, last);
-        }
+            Some(Last::Signal(signal))
+        };
+        self.finish_hook(idx, hook, failed);
         self.flush_pending();
     }
 
@@ -1152,16 +1042,7 @@ pub(crate) fn rotate_files(base: &[u8], keep: u8) {
 /// Whether an sd_notify(3) datagram has `line` as one of its
 /// newline-separated assignments, exactly.
 pub(crate) fn sd_notify_has(msg: &[u8], line: &[u8]) -> bool {
-    let mut start = 0;
-    for i in 0..=msg.len() {
-        if i == msg.len() || msg[i] == b'\n' {
-            if &msg[start..i] == line {
-                return true;
-            }
-            start = i + 1;
-        }
-    }
-    false
+    msg.split(|&b| b == b'\n').any(|l| l == line)
 }
 
 /// Whether the datagram says the service is ready (`READY=1`).
@@ -1173,56 +1054,82 @@ pub(crate) fn sd_notify_ready(msg: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    struct TestMgr {
+        m: Manager,
+        fds: alloc::vec::Vec<RawFd>,
+    }
+
+    impl TestMgr {
+        fn new() -> Self {
+            let mut cfg = crate::config::GlobalCfg::default();
+            cfg.quiet = true;
+            let mut m = Manager::new(cfg, 0).unwrap();
+            m.silent = true;
+            Self { m, fds: alloc::vec::Vec::new() }
+        }
+        fn push_unit(&mut self, cfg: crate::config::UnitCfg) {
+            self.m.units.push(crate::unit::Unit::new(cfg));
+        }
+        fn track(&mut self, fds: &[RawFd]) {
+            self.fds.extend_from_slice(fds);
+        }
+    }
+
+    impl core::ops::Deref for TestMgr {
+        type Target = Manager;
+        fn deref(&self) -> &Manager { &self.m }
+    }
+    impl core::ops::DerefMut for TestMgr {
+        fn deref_mut(&mut self) -> &mut Manager { &mut self.m }
+    }
+    impl Drop for TestMgr {
+        fn drop(&mut self) {
+            if !self.m.units.is_empty() {
+                self.m.units[0].pid = 0;
+                self.m.close_notify(0);
+            }
+            for &fd in self.fds.iter().chain(&[self.m.sigfd, self.m.epfd, self.m.devnull]) {
+                if fd >= 0 {
+                    sys::close_quiet(fd);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_running_scheduled_job_is_signalled_on_stop_even_after_its_timer_fired() {
-        // Today a schedule is re-armed only when its job exits, so its timer
-        // cannot fire mid-run; if it ever does, the job must stay a running
-        // job: `stop` used to mark it stopped without signalling it.
-        let mut cfg = crate::config::GlobalCfg::default();
-        cfg.quiet = true;
-        let mut m = Manager::new(cfg, 0).unwrap();
-        m.silent = true;
+        let mut m = TestMgr::new();
         let mut ucfg = crate::config::UnitCfg::new("job", "t");
         ucfg.kind = Kind::Oneshot;
         ucfg.every_ns = Some(200_000_000);
         ucfg.kill_mode = crate::config::KillMode::Process;
-        let mut u = crate::unit::Unit::new(ucfg);
         let mut child = std::process::Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let mut u = crate::unit::Unit::new(ucfg);
         u.pid = child.id() as i32;
         u.want = true;
         m.units.push(u);
         m.set_state(0, State::Starting);
         m.set_timer(0, Some((Timer::Scheduled, 0)));
         m.fire_timers(1);
-        assert_eq!(m.units[0].state, State::Starting, "a running job's state was overwritten by its timer");
-        assert!(matches!(m.units[0].timer, Some((Timer::Scheduled, _))), "next trigger not armed");
+        assert_eq!(m.units[0].state, State::Starting);
+        assert!(matches!(m.units[0].timer, Some((Timer::Scheduled, _))));
         m.request_stop(0, false);
         assert_eq!(m.units[0].state, State::Stopping);
-        let status = child.wait().unwrap();
         use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(sys::SIGTERM), "the running job was not signalled");
-        for fd in [m.sigfd, m.epfd, m.devnull] {
-            sys::close_quiet(fd);
-        }
+        assert_eq!(child.wait().unwrap().signal(), Some(sys::SIGTERM));
     }
 
-    /// An on-demand unit holding `held`, as the manager has it once its
-    /// sockets are bound: a manager, the unit's index (0) and the socket.
-    fn socket_unit() -> (Manager, RawFd, RawFd) {
-        let mut cfg = crate::config::GlobalCfg::default();
-        cfg.quiet = true;
-        let mut m = Manager::new(cfg, 0).unwrap();
-        m.silent = true;
+    fn socket_unit() -> (TestMgr, RawFd) {
+        let mut m = TestMgr::new();
         let mut u = crate::unit::Unit::new(crate::config::UnitCfg::new("act", "t"));
         let [held, peer] = sys::socketpair(sys::SOCK_DGRAM).unwrap();
+        m.track(&[held, peer]);
         u.socks = alloc::vec![held];
         m.units.push(u);
         m.set_state(0, State::Listening);
-        (m, held, peer)
+        (m, held)
     }
 
-    /// One activation: it starts, and ends again `ran_ms` later without
-    /// having read what woke it.
     fn activation(m: &mut Manager, ran_ms: u64) {
         assert_eq!(m.units[0].state, State::Listening);
         m.set_state(0, State::Active);
@@ -1232,88 +1139,61 @@ mod tests {
 
     #[test]
     fn a_socket_unit_that_ends_at_once_is_listened_for_again_only_after_a_growing_delay() {
-        let (mut m, held, peer) = socket_unit();
+        let (mut m, held) = socket_unit();
         let watched = |m: &Manager| m.fd_kind(held).kind == FD_SOCKET_ACT;
         assert!(watched(&m));
-        // `burst` (2) ends are free: the sockets are watched again at once.
         for n in 1..=2 {
             activation(&mut m, 5);
             assert_eq!(m.units[0].state, State::Listening, "end {n}");
-            assert!(watched(&m) && m.units[0].timer.is_none(), "end {n}: the first ones are not delayed");
+            assert!(watched(&m) && m.units[0].timer.is_none(), "end {n}");
         }
-        // Then not: the data that woke it is still there, and would wake it
-        // again and again. The delay doubles up to `max_backoff_ms`.
         let mut last = 0;
         for (n, expect_ms) in [(3, 50u64), (4, 100), (5, 200), (6, 400), (7, 800), (8, 1000), (9, 1000)] {
             activation(&mut m, 5);
             assert_eq!(m.units[0].state, State::Listening, "end {n}");
-            assert!(!watched(&m), "end {n}: its sockets are watched at once, so the same data starts it again");
-            let Some((Timer::Relisten, at)) = m.units[0].timer else { panic!("end {n}: no timer: {:?}", m.units[0].timer) };
+            assert!(!watched(&m), "end {n}");
+            let Some((Timer::Relisten, at)) = m.units[0].timer else { panic!("end {n}: {:?}", m.units[0].timer) };
             let delay_ms = at.saturating_sub(time::now_ns()) / 1_000_000;
-            assert!(delay_ms <= expect_ms && delay_ms + 100 >= expect_ms, "end {n}: waits {delay_ms} ms, not {expect_ms}");
+            assert!(delay_ms <= expect_ms && delay_ms + 100 >= expect_ms, "end {n}: {delay_ms} != {expect_ms}");
             last = at;
         }
-        // The timer ends the wait.
         m.fire_timers(last + 1);
-        assert!(watched(&m), "still unwatched after the delay");
-        assert!(m.units[0].timer.is_none());
-        // A unit that runs for a while starts over from nothing...
+        assert!(watched(&m) && m.units[0].timer.is_none());
         activation(&mut m, 5_000);
-        assert!(watched(&m) && m.units[0].burst == 0 && m.units[0].timer.is_none(), "a long run is no burst");
-        // ... and one that is stopped on purpose meanwhile is not woken by a late timer.
+        assert!(watched(&m) && m.units[0].burst == 0 && m.units[0].timer.is_none());
         for _ in 0..4 {
             activation(&mut m, 5);
         }
         assert!(!watched(&m));
         m.set_state(0, State::Active);
         m.fire_timers(u64::MAX / 2);
-        assert!(!watched(&m), "a timer that was left behind listens for a unit that runs");
-        for fd in [held, peer, m.sigfd, m.epfd, m.devnull] {
-            sys::close_quiet(fd);
-        }
+        assert!(!watched(&m));
     }
 
     #[test]
     fn a_timer_less_than_a_millisecond_away_is_waited_for_not_polled() {
         assert_eq!([0, 1, 999_999, 1_000_000, 1_000_001, 2_500_000].map(ceil_ms), [0, 1, 1, 1, 2, 3]);
-        let mut cfg = crate::config::GlobalCfg::default();
-        cfg.quiet = true;
-        let mut m = Manager::new(cfg, 0).unwrap();
-        m.silent = true;
-        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("t", "t")));
-        // Nothing pending (and nothing else that wakes it): blocks for ever.
+        let mut m = TestMgr::new();
+        m.push_unit(crate::config::UnitCfg::new("t", "t"));
         assert_eq!(m.timer_timeout_ms(), -1);
-        // 300 us ahead: 1 ms, not 0 (which would spin until it is due).
         m.set_timer(0, Some((Timer::Restart, time::now_ns() + 300_000)));
         assert_eq!(m.timer_timeout_ms(), 1);
-        // 5.5 ms ahead: waited for 5 or 6 ms (the clock moves between the two
-        // readings), never fewer than the truncated 5 followed by a spin.
         m.set_timer(0, Some((Timer::Restart, time::now_ns() + 5_500_000)));
         assert!((5..=6).contains(&m.timer_timeout_ms()));
-        // Due already: 0.
         m.set_timer(0, Some((Timer::Restart, 1)));
         assert_eq!(m.timer_timeout_ms(), 0);
-        // A hook deadline obeys the same rule.
         m.set_timer(0, None);
         m.set_hook_deadline(0, time::now_ns() + 200_000);
         assert_eq!(m.timer_timeout_ms(), 1);
-        for fd in [m.sigfd, m.epfd, m.devnull] {
-            sys::close_quiet(fd);
-        }
     }
 
     #[test]
     fn events_for_units_that_no_longer_exist_are_retired_not_a_panic() {
-        // What a `daemon-reload` that shrank the unit list used to leave
-        // behind: a live output pipe (and notify socket) still mapped to the
-        // old, now out-of-range, unit index.
-        let mut cfg = crate::config::GlobalCfg::default();
-        cfg.quiet = true;
-        let mut m = Manager::new(cfg, 0).unwrap();
-        m.silent = true;
-        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("only", "t")));
+        let mut m = TestMgr::new();
+        m.push_unit(crate::config::UnitCfg::new("only", "t"));
         let [r, w] = sys::pipe_for_output().unwrap();
         let [n1, n2] = sys::socketpair(sys::SOCK_DGRAM).unwrap();
+        m.track(&[w, n2]);
         m.fd_register(r, FD_OUTPUT, 7, sys::EPOLIN).unwrap();
         m.fd_register(n1, FD_NOTIFY, 7, sys::EPOLIN).unwrap();
         sys::write_all(w, b"output of a background process\n").unwrap();
@@ -1323,27 +1203,17 @@ mod tests {
             assert_eq!(kind.unit, 7);
             let was = sys::fstat(fd).unwrap();
             m.handle_event(fd, kind, sys::EPOLIN);
-            assert_eq!(m.fd_kind(fd).kind, FD_FREE, "fd {fd} still registered");
-            assert!(!sys::still_open(fd, &was), "fd {fd} still open");
-        }
-        for fd in [w, n2, m.sigfd, m.epfd, m.devnull] {
-            sys::close_quiet(fd);
+            assert_eq!(m.fd_kind(fd).kind, FD_FREE);
+            assert!(!sys::still_open(fd, &was));
         }
     }
 
-    /// `svc` (ready = "notify", starting) and `dep`, which `needs` it and is
-    /// waiting. `svc` gets the read end of an fd-3 pipe; with `socket`, also
-    /// a NOTIFY_SOCKET stand-in. Returns the manager, the pipe's write end
-    /// and the socket's sending end (-1 without one).
-    fn notify_fixture(socket: bool) -> (Manager, RawFd, RawFd) {
-        let mut cfg = crate::config::GlobalCfg::default();
-        cfg.quiet = true;
-        let mut m = Manager::new(cfg, 0).unwrap();
-        m.silent = true;
+    fn notify_fixture(socket: bool) -> (TestMgr, RawFd, RawFd) {
+        let mut m = TestMgr::new();
         let mut svc = crate::config::UnitCfg::new("svc", "t");
         svc.ready = crate::config::Ready::Notify;
-        m.units.push(crate::unit::Unit::new(svc));
-        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("dep", "t")));
+        m.push_unit(svc);
+        m.push_unit(crate::config::UnitCfg::new("dep", "t"));
         m.units[0].dependents = alloc::vec![1];
         m.units[1].needs = alloc::vec![0];
         let [r, w] = sys::pipe_for_output().unwrap();
@@ -1357,7 +1227,7 @@ mod tests {
             (-1, -1)
         };
         m.units[0].notify = Some(crate::unit::Notify { pair: r, bound });
-        m.units[0].pid = 1 << 22; // never a real child: nothing here signals it
+        m.units[0].pid = 1 << 22;
         m.units[0].want = true;
         m.set_state(0, State::Starting);
         m.set_timer(0, Some((Timer::Ready, u64::MAX)));
@@ -1368,18 +1238,8 @@ mod tests {
 
     fn deliver(m: &mut Manager, fd: RawFd) {
         let kind = m.fd_kind(fd);
-        assert_eq!(kind.kind, FD_NOTIFY, "fd {fd} is not a notify fd");
+        assert_eq!(kind.kind, FD_NOTIFY);
         m.handle_event(fd, kind, sys::EPOLIN);
-    }
-
-    fn teardown(mut m: Manager, fds: &[RawFd]) {
-        m.units[0].pid = 0;
-        m.close_notify(0);
-        for &fd in fds.iter().chain([m.sigfd, m.epfd, m.devnull].iter()) {
-            if fd >= 0 {
-                sys::close_quiet(fd);
-            }
-        }
     }
 
     #[test]
@@ -1387,124 +1247,99 @@ mod tests {
         assert!(sd_notify_has(b"WATCHDOG=1", b"WATCHDOG=1"));
         assert!(sd_notify_has(b"STATUS=ok\nWATCHDOG=1\n", b"WATCHDOG=1"));
         assert!(sd_notify_has(b"WATCHDOG=trigger", b"WATCHDOG=trigger"));
-        for no in [&b""[..], b"WATCHDOG=10", b"XWATCHDOG=1", b"WATCHDOG_USEC=1", b"WATCHDOG=0", b" WATCHDOG=1", b"STATUS=WATCHDOG=1"] {
+        for no in [&b""[..], b"WATCHDOG=10", b"XWATCHDOG=1", b"WATCHDOG_USEC=1", b"WATCHDOG=0", b" WATCHDOG=1", b"STATUS=WATCHDOG=1", b"WATCHDOG=trigger"] {
             assert!(!sd_notify_has(no, b"WATCHDOG=1"), "{:?}", core::str::from_utf8(no));
         }
-        assert!(!sd_notify_has(b"WATCHDOG=trigger", b"WATCHDOG=1"));
     }
 
     #[test]
     fn sd_notify_ready_needs_an_exact_ready_line() {
-        assert!(sd_notify_ready(b"READY=1"));
-        assert!(sd_notify_ready(b"READY=1\n"));
-        assert!(sd_notify_ready(b"STATUS=up\nREADY=1"));
-        assert!(sd_notify_ready(b"READY=1\nSTATUS=serving\nMAINPID=42\n"));
+        for yes in [&b"READY=1"[..], b"READY=1\n", b"STATUS=up\nREADY=1", b"READY=1\nSTATUS=serving\nMAINPID=42\n"] {
+            assert!(sd_notify_ready(yes), "{:?}", core::str::from_utf8(yes));
+        }
         for no in [&b""[..], b"\n", b"STATUS=starting", b"MAINPID=42", b"WATCHDOG=1", b"RELOADING=1", b"READY=0", b"READY=10", b"XREADY=1", b"STATUS=READY=1", b" READY=1"] {
-            assert!(!sd_notify_ready(no), "{:?} counted as READY=1", core::str::from_utf8(no));
+            assert!(!sd_notify_ready(no), "{:?}", core::str::from_utf8(no));
         }
     }
 
     #[test]
     fn notify_socket_status_is_not_readiness_but_ready_1_is() {
         let (mut m, w, s) = notify_fixture(true);
+        m.track(&[w, s]);
         let bound = m.units[0].notify.as_ref().unwrap().bound;
         for msg in [&b"STATUS=starting"[..], b"MAINPID=4242\nSTATUS=loading", b"", b"WATCHDOG=1"] {
             sys::send(s, msg).unwrap();
             deliver(&mut m, bound);
-            assert_eq!(m.units[0].state, State::Starting, "{:?} made the unit ready", core::str::from_utf8(msg));
-            assert!(m.pending.is_empty(), "a dependent was woken by {:?}", core::str::from_utf8(msg));
+            assert_eq!(m.units[0].state, State::Starting);
+            assert!(m.pending.is_empty());
         }
-        assert_eq!(m.fd_kind(bound).kind, FD_NOTIFY, "a status message closed NOTIFY_SOCKET");
-        assert_eq!(m.fd_kind(m.units[0].notify.as_ref().unwrap().pair).kind, FD_NOTIFY, "a status message closed fd 3");
+        assert_eq!(m.fd_kind(bound).kind, FD_NOTIFY);
+        assert_eq!(m.fd_kind(m.units[0].notify.as_ref().unwrap().pair).kind, FD_NOTIFY);
         sys::send(s, b"STATUS=up\nREADY=1").unwrap();
         deliver(&mut m, bound);
         assert_eq!(m.units[0].state, State::Active);
-        assert!(m.units[0].timer.is_none(), "ready timeout still armed");
-        assert_eq!(m.pending, alloc::vec![1], "the dependent was not woken");
-        teardown(m, &[w, s]);
+        assert!(m.units[0].timer.is_none());
+        assert_eq!(m.pending, alloc::vec![1]);
     }
 
     #[test]
     fn fd3_closed_without_a_byte_is_not_readiness() {
         let (mut m, w, s) = notify_fixture(true);
+        m.track(&[s]);
         let pair = m.units[0].notify.as_ref().unwrap().pair;
-        // What a daemon that closes every inherited descriptor does.
         sys::close_quiet(w);
         deliver(&mut m, pair);
-        assert_eq!(m.units[0].state, State::Starting, "fd 3 closed empty made the unit ready");
-        assert!(m.pending.is_empty(), "the dependent was woken");
-        assert_eq!(m.units[0].notify.as_ref().unwrap().pair, -1, "fd 3 left open at end-of-file");
-        assert_eq!(m.fd_kind(pair).kind, FD_FREE, "fd 3 still registered at end-of-file");
-        // NOTIFY_SOCKET stays usable, and the ready timeout stays armed.
-        assert!(matches!(m.units[0].timer, Some((Timer::Ready, _))), "ready timeout disarmed");
+        assert_eq!(m.units[0].state, State::Starting);
+        assert!(m.pending.is_empty());
+        assert_eq!(m.units[0].notify.as_ref().unwrap().pair, -1);
+        assert_eq!(m.fd_kind(pair).kind, FD_FREE);
+        assert!(matches!(m.units[0].timer, Some((Timer::Ready, _))));
         let bound = m.units[0].notify.as_ref().unwrap().bound;
         sys::send(s, b"READY=1\n").unwrap();
         deliver(&mut m, bound);
         assert_eq!(m.units[0].state, State::Active);
         assert_eq!(m.pending, alloc::vec![1]);
-        teardown(m, &[s]);
     }
 
     #[test]
     fn fd3_address_line_is_readiness_and_wakes_dependents() {
-        // `dbus-daemon --print-address=3`.
         let (mut m, w, _) = notify_fixture(false);
         let pair = m.units[0].notify.as_ref().unwrap().pair;
         assert_eq!(m.units[0].state, State::Starting);
         assert!(m.pending.is_empty());
         sys::write_all(w, b"unix:path=/run/dbus/system_bus_socket,guid=0123456789abcdef\n").unwrap();
         deliver(&mut m, pair);
-        assert_eq!(m.units[0].state, State::Active, "an address on fd 3 did not make the unit ready");
-        assert_eq!(m.pending, alloc::vec![1], "the dependent was not woken");
-        // Still open: the daemon may write more and must not get SIGPIPE.
-        assert_eq!(m.fd_kind(pair).kind, FD_NOTIFY, "fd 3 closed while the daemon still has it");
+        assert_eq!(m.units[0].state, State::Active);
+        assert_eq!(m.pending, alloc::vec![1]);
+        assert_eq!(m.fd_kind(pair).kind, FD_NOTIFY);
         sys::write_all(w, b"more\n").unwrap();
         deliver(&mut m, pair);
         sys::close_quiet(w);
         deliver(&mut m, pair);
-        assert_eq!(m.units[0].notify.as_ref().unwrap().pair, -1, "fd 3 left open at end-of-file");
+        assert_eq!(m.units[0].notify.as_ref().unwrap().pair, -1);
         assert_eq!(m.units[0].state, State::Active);
-        assert_eq!(m.pending, alloc::vec![1], "woken twice");
-        teardown(m, &[]);
+        assert_eq!(m.pending, alloc::vec![1]);
     }
 
     #[test]
     fn active_timer_and_hook_counts_stay_exact() {
-        let mut cfg = crate::config::GlobalCfg::default();
-        cfg.quiet = true;
-        let mut m = Manager::new(cfg, 0).unwrap();
-        m.silent = true;
-        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("a", "t")));
-        m.units.push(crate::unit::Unit::new(crate::config::UnitCfg::new("b", "t")));
-        assert_eq!(m.active_timers, 0);
-        assert_eq!(m.active_hooks, 0);
-        assert_eq!(m.timer_timeout_ms(), -1);
-
-        // Overwriting an armed timer must not double-count.
+        let mut m = TestMgr::new();
+        m.push_unit(crate::config::UnitCfg::new("a", "t"));
+        m.push_unit(crate::config::UnitCfg::new("b", "t"));
+        assert_eq!((m.active_timers, m.active_hooks, m.timer_timeout_ms()), (0, 0, -1));
         m.set_timer(0, Some((Timer::Restart, u64::MAX)));
         m.set_timer(0, Some((Timer::Restart, u64::MAX - 1)));
         assert_eq!(m.active_timers, 1);
         m.set_timer(1, Some((Timer::Ready, 1)));
-        assert_eq!(m.active_timers, 2);
-        assert_eq!(m.timer_timeout_ms(), 0);
-
-        // Firing unit 1's due timer decrements active_timers to 1.
+        assert_eq!((m.active_timers, m.timer_timeout_ms()), (2, 0));
         m.fire_timers(10);
         assert_eq!(m.active_timers, 1);
-
-        // Hook deadlines track independently and clear cleanly.
         m.set_hook_deadline(0, u64::MAX);
         m.set_hook_deadline(0, u64::MAX - 1);
         assert_eq!(m.active_hooks, 1);
         m.cancel_hook(0);
         assert_eq!(m.active_hooks, 0);
-
         assert_eq!(m.take_timer(0).map(|(k, _)| k), Some(Timer::Restart));
-        assert_eq!(m.active_timers, 0);
-        assert_eq!(m.timer_timeout_ms(), -1);
-
-        for fd in [m.sigfd, m.epfd, m.devnull] {
-            sys::close_quiet(fd);
-        }
+        assert_eq!((m.active_timers, m.timer_timeout_ms()), (0, -1));
     }
 }

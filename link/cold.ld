@@ -22,27 +22,11 @@ SECTIONS
 {
     .text.cold : {
         *(.graninit.cold)
-        *(.text*_RNvNtCs*_8graninit6import* .text*_RNCNvNtCs*_8graninit6import* .text*_RNCNCNvNtCs*_8graninit6import*)
-        *(.text*_RNvMNtCs*_8graninit6import* .text*_RNvXs?_NtCs*_8graninit6import* .text*_RNCNvMNtCs*_8graninit6import* .text*_RNCNvMs?_NtCs*_8graninit6import*)
         *(.text*_RNvNtCs*_8graninit5tools5check* .text*_RNCNvNtCs*_8graninit5tools5check* .text*_RNCNCNvNtCs*_8graninit5tools5check*)
-        *(.text*_RNvNtCs*_8graninit5tools8selftest* .text*_RNCNvNtCs*_8graninit5tools8selftest* .text*_RNCNCNvNtCs*_8graninit5tools8selftest*)
-        *(.text*_RNvNtCs*_8graninit5tools15convert_systemd* .text*_RNCNvNtCs*_8graninit5tools15convert_systemd* .text*_RNCNCNvNtCs*_8graninit5tools15convert_systemd*)
-        *(.text*_RNvNtCs*_8graninit5tools19render_systemd_gran* .text*_RNCNvNtCs*_8graninit5tools19render_systemd_gran* .text*_RNCNCNvNtCs*_8graninit5tools19render_systemd_gran*)
         *(.text*_RNvNtCs*_8graninit5tools4logs* .text*_RNCNvNtCs*_8graninit5tools4logs* .text*_RNCNCNvNtCs*_8graninit5tools4logs*)
         *(.text*_RNvNtCs*_8graninit5tools14bench_sdnotify* .text*_RNCNvNtCs*_8graninit5tools14bench_sdnotify*)
-        *(.text*_RNvNtCs*_8graninit6online* .text*_RNCNvNtCs*_8graninit6online* .text*_RNCNCNvNtCs*_8graninit6online*)
-        *(.text*_RNvNtCs*_8graninit6loader11unit_layers* .text*_RNCNvNtCs*_8graninit6loader11unit_layers*)
-        *(.text*_RNvNtCs*_8graninit5admin* .text*_RNCNvNtCs*_8graninit5admin* .text*_RNCNCNvNtCs*_8graninit5admin*)
-        *(.text*_RNvMNtCs*_8graninit5admin* .text*_RNvMs*_NtCs*_8graninit5admin* .text*_RNCNvMNtCs*_8graninit5admin* .text*_RNCNvMs*_NtCs*_8graninit5admin*)
-        *(.text*_RNvNtCs*_8graninit4user* .text*_RNCNvNtCs*_8graninit4user* .text*_RNCNCNvNtCs*_8graninit4user*)
-        *(.text*_RNvMNtCs*_8graninit4user* .text*_RNvMs*_NtCs*_8graninit4user* .text*_RNCNvMNtCs*_8graninit4user* .text*_RNCNvMs*_NtCs*_8graninit4user*)
         *(.text*_RNvNtCs*_8graninit5tools10follow_log* .text*_RNCNvNtCs*_8graninit5tools10follow_log* .text*_RNvNtCs*_8graninit5tools8drain_fd* .text*_RNCNvNtCs*_8graninit5tools8drain_fd*)
         *(.text*_RNvNtCs*_8graninit5tools7logs_in* .text*_RNCNvNtCs*_8graninit5tools7logs_in* .text*_RNCNCNvNtCs*_8graninit5tools7logs_in*)
-        *(.text*_RNvNtCs*_8graninit8tmpfiles* .text*_RNCNvNtCs*_8graninit8tmpfiles* .text*_RNCNCNvNtCs*_8graninit8tmpfiles*)
-        *(.text*_RNvMNtCs*_8graninit8tmpfiles* .text*_RNvMs?_NtCs*_8graninit8tmpfiles* .text*_RNvXs?_NtCs*_8graninit8tmpfiles* .text*_RNCNvMNtCs*_8graninit8tmpfiles* .text*_RNCNvMs?_NtCs*_8graninit8tmpfiles*)
-        *(.text*_RNvNtCs*_8graninit10mountlocal* .text*_RNCNvNtCs*_8graninit10mountlocal* .text*_RNCNCNvNtCs*_8graninit10mountlocal*)
-        *(.text*_RNvNtCs*_8graninit5blkid* .text*_RNCNvNtCs*_8graninit5blkid* .text*_RNCNCNvNtCs*_8graninit5blkid*)
-        *(.text*_RNvNtCs*_8graninit5tools2ok* .text*_RNCNvNtCs*_8graninit5tools2ok* .text*_RNCNCNvNtCs*_8graninit5tools2ok*)
         *(.text*_RNvNtCs*_8graninit6client6run_in* .text*_RNCNvNtCs*_8graninit6client6run_in* .text*_RNCNCNvNtCs*_8graninit6client6run_in*)
         *(.text*_RNvNtCs*_8graninit6client3run .text*_RNvNtCs*_8graninit6client3ask* .text*_RNvNtCs*_8graninit6client8duration*)
         *(.text*_RNvNtCs*_8graninit6client10power_verb* .text*_RNvNtCs*_8graninit6client8complain* .text*_RNvNtCs*_8graninit6client8basename* .text*_RNvNtCs*_8graninit6client5print*)
@@ -53,22 +37,27 @@ SECTIONS
         *(.text*_RNvNtCs*_8graninit6client21fallback_power_program* .text*_RNCNvNtCs*_8graninit6client21fallback_power_program* .text*_RNCNCNvNtCs*_8graninit6client21fallback_power_program*)
         *(.text*_RNvNtCs*_8graninit6client14fallback_power* .text*_RNCNvNtCs*_8graninit6client14fallback_power* .text*_RNCNCNvNtCs*_8graninit6client14fallback_power*)
         *(.text*_RINvNtNtNtNtCs*_4core5slice4sort*8graninit6client13analyze_table*)
-        *(.text*_RNvNtCs*_8graninit5paths8list_dir* .text*_RNCNvNtCs*_8graninit5paths8list_dir*)
-        *(.text*_RNvNtCs*_8graninit5paths5under* .text*_RNCNvNtCs*_8graninit5paths5under*)
-        *(.text*_RNvNtCs*_8graninit5paths13is_usr_merged* .text*_RNCNvNtCs*_8graninit5paths13is_usr_merged*)
-        *(.text*_RNvNtCs*_8graninit5paths19find_device_manager* .text*_RNCNvNtCs*_8graninit5paths19find_device_manager*)
-        *(.text*_RNvNtCs*_8graninit5paths9find_dbus* .text*_RNCNvNtCs*_8graninit5paths9find_dbus*)
-        *(.text*_RNvNtCs*_8graninit5paths10find_seatd* .text*_RNCNvNtCs*_8graninit5paths10find_seatd*)
-        *(.text*_RNvNtCs*_8graninit5paths13find_turnstile* .text*_RNCNvNtCs*_8graninit5paths13find_turnstile*)
-        *(.text*_RNvNtCs*_8graninit5paths10find_greetd* .text*_RNCNvNtCs*_8graninit5paths10find_greetd*)
-        *(.text*_RNvNtCs*_8graninit5paths12find_elogind* .text*_RNCNvNtCs*_8graninit5paths12find_elogind*)
-        /* This module's own generic functions (instantiations of them). */
-        *(.text*_RINvNtCs*_8graninit6import4join* .text*_RINvNtCs*_8graninit5tools2ok*)
         /* Jump tables / per-function rodata for cold-only modules. */
-        *(.rodata._RNv*8graninit6import* .rodata..Lswitch.table.*8graninit6import*)
-        *(.rodata._RNv*8graninit8tmpfiles* .rodata._RNv*8graninit5admin* .rodata._RNv*8graninit4user*)
-        *(.rodata._RNv*8graninit5tools* .rodata._RNv*8graninit6online* .rodata._RNv*8graninit10mountlocal* .rodata._RNv*8graninit5blkid*)
-        /* .rodata then starts on a page of its own. */
+        *(.rodata._RNv*8graninit5tools*)
+        /* .rodata.rare then starts on a page of its own. */
+        . = ALIGN(4096);
+    }
+    /* Read-only barrier between .text.cold and .text.rare so each gets its
+       own PT_LOAD segment (check_layout.py requires .text.cold to be alone). */
+    .rodata.rare : {
+        *(.graninit.rare.ro)
+        . = ALIGN(4096);
+    }
+    /* Rarely-executed PID 1 paths (shutdown, builtins, daemon-reload, panic,
+       .text.unlikely*): placed before .rodata so they match before .text's
+       catch-all wildcards and sit in their own PT_LOAD segment. */
+    .text.rare : {
+        *(.text*_RNv*8graninit8shutdown* .text*_RNCNv*8graninit8shutdown*)
+        *(.text*_RNv*8graninit8builtins* .text*_RNCNv*8graninit8builtins*)
+        *(.text*_RNv*8graninit7manager*reload_config* .text*_RNCNv*8graninit7manager*reload_config*)
+        *(.text*_RNv*8graninit12report_panic* .text*_RNv*8graninit4limp*)
+        *(.text*_RNv*8graninit4init15emergency_shell*)
+        *(.text.unlikely*)
         . = ALIGN(4096);
     }
 }
@@ -102,8 +91,8 @@ SECTIONS
         *(.text._RNv*8graninit5paths* .text._RNCNv*8graninit5paths*)
         *(.text._R*4core* .text._R*5alloc* .text._R*17compiler_builtins*)
         *(.text._R*)
-        *(.text.unlikely*)
         *(.text .text.*)
+        . = ALIGN(4096);
     }
 }
 INSERT AFTER .rodata;

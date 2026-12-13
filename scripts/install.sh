@@ -1,14 +1,11 @@
 #!/bin/sh
 # Installer for graninit, safe on every distribution.
 #
-# Default: installs the binary to /usr/local/sbin/graninit (PREFIX), runs the
-# kernel selftest and prints a boot menu entry that boots it once with
+# Default: installs the binary to /usr/local/sbin/graninit (PREFIX), checks
+# `--version` and prints a boot menu entry that boots it once with
 # init=/usr/local/sbin/graninit. Nothing your package manager owns is touched
 # (/sbin/init stays as it is), so apt/pacman/dnf/xbps/apk never conflict.
 #
-#   --import          write units for this system with `graninit import`
-#                     (early boot, devices, D-Bus and your enabled services);
-#                     existing files are never overwritten
 #   --add-boot-entry  also write the secondary boot entry (GRUB or a Boot
 #                     Loader Specification entry for systemd-boot / GRUB-BLS)
 #   --replace-init    make graninit /sbin/init and the power commands
@@ -34,7 +31,6 @@ OS_RELEASE="${OS_RELEASE:-$ROOT/etc/os-release}"
 KERNEL_RELEASE="${KERNEL_RELEASE:-$(uname -r)}"
 # What the kernel command line names: the path as seen on the target system.
 INIT_PATH="${PREFIX#"$ROOT"}/sbin/graninit"
-DO_IMPORT=0
 ADD_BOOT_ENTRY=0
 REPLACE_INIT=0
 ANY_DISTRO=0
@@ -44,9 +40,7 @@ KNOWN_IDS="void arch artix debian ubuntu devuan fedora rhel centos alpine gentoo
 
 usage() {
     cat <<EOF
-usage: $0 [--import] [--add-boot-entry] [--replace-init [--any-distro]]
-  --import          write units for this system (graninit import; never overwrites)
-  --examples        same as --import (older name)
+usage: $0 [--add-boot-entry] [--replace-init [--any-distro]]
   --add-boot-entry  write a secondary boot entry with init=$INIT_PATH
   --replace-init    point $SBIN/init and $SBIN/{$(echo $POWER_CMDS | tr ' ' ,)} at graninit,
                     keeping the old ones as <name>.pre-graninit
@@ -56,7 +50,6 @@ EOF
 
 for arg in "$@"; do
     case "$arg" in
-        --import|--examples) DO_IMPORT=1 ;;
         --add-boot-entry) ADD_BOOT_ENTRY=1 ;;
         --replace-init) REPLACE_INIT=1 ;;
         --any-distro) ANY_DISTRO=1 ;;
@@ -102,16 +95,8 @@ install -Dm755 "$BIN" "$PREFIX/sbin/graninit"
 ln -sf graninit "$PREFIX/sbin/graninitctl"
 echo "installed $PREFIX/sbin/graninit"
 
-echo "running kernel selftest..."
-"$PREFIX/sbin/graninit" selftest
-
-if [ "$DO_IMPORT" -eq 1 ]; then
-    if [ -n "$ROOT" ]; then
-        "$PREFIX/sbin/graninit" import --root "$ROOT"
-    else
-        "$PREFIX/sbin/graninit" import
-    fi
-fi
+echo "checking installed binary..."
+"$PREFIX/sbin/graninit" --version
 
 # `graninit check` reads the live /etc/graninit only.
 if [ -z "$ROOT" ] && [ -d /etc/graninit ]; then

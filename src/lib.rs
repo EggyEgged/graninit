@@ -16,45 +16,35 @@ extern crate alloc;
 #[global_allocator]
 static ALLOC: heap::Alloc = heap::Alloc;
 
-pub mod admin;
-pub mod blkid;
 pub mod boot;
 pub mod builtins;
-pub mod cgroups;
 pub mod client;
 pub mod config;
 pub mod ctl;
 pub mod exec;
 pub mod fmt;
 pub mod heap;
-pub mod import;
 pub mod init;
 pub mod loader;
-pub mod mountlocal;
 pub mod manager;
-pub mod online;
 pub mod paths;
-pub mod sandbox;
 pub mod shutdown;
 pub mod supervise;
 pub mod sys;
 pub mod time;
-pub mod tzif;
-pub mod tmpfiles;
 pub mod tools;
 pub mod unit;
-pub mod user;
 
 pub use manager::VERSION;
 
 /// Called from `_start` with a pointer to `argc` on the initial stack.
 pub fn entry(stack: *const usize) -> ! {
     // Initial stack: argc, argv[0..argc], NULL, envp..., NULL, auxv.
-    let t0 = time::now_ns();
     let argc = unsafe { *stack };
     // PID 1 is the init system; skip allocating argv Strings on the boot path
     // and only scan raw argv[1..] for rescue/quiet kernel flags.
     let code = if sys::getpid() == 1 {
+        let t0 = time::now_ns();
         let mut cli = boot::Cmdline::default();
         for i in 1..argc.min(64) {
             let p = unsafe { *stack.add(1 + i) } as *const u8;
@@ -64,12 +54,36 @@ pub fn entry(stack: *const usize) -> ! {
         }
         init::run(t0, cli)
     } else {
+        // Fast zero-allocation dispatch for `graninit bench ...` (used by
+        // benchmark daemons and test workloads): avoids touching the 64 KiB
+        // heap or calling clock_gettime unnecessarily.
+        if argc >= 2 && argc <= 16 {
+            let a1 = unsafe { c_bytes(*stack.add(2) as *const u8) };
+            if a1 == b"bench" {
+                let mut args = [""; 16];
+                let mut ok = true;
+                let n = argc - 2;
+                for i in 0..n {
+                    let p = unsafe { *stack.add(3 + i) } as *const u8;
+                    match core::str::from_utf8(unsafe { c_bytes(p) }) {
+                        Ok(s) => args[i] = s,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    sys::exit_group(tools::bench(&args[..n]));
+                }
+            }
+        }
         let mut argv: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::with_capacity(argc.min(64));
         for i in 0..argc.min(4096) {
             let p = unsafe { *stack.add(1 + i) } as *const u8;
             argv.push(alloc::string::String::from_utf8_lossy(unsafe { c_bytes(p) }).into_owned());
         }
-        client::run_entry(stack, t0, &argv)
+        client::run_entry(&argv)
     };
     sys::exit_group(code)
 }

@@ -196,25 +196,6 @@ setup split alpine /bin/busybox
 check "no boot loader: still installs" run_install --add-boot-entry
 check "no boot loader: says so" grep -q "not recognised" "$WORK/log"
 
-echo "--- --import"
-setup merged void
-mkdir -p "$R/usr/lib/systemd" "$R/etc/sv/sshd" "$R/var/service"
-printf '#!/bin/sh\n' > "$R/usr/bin/sh"; chmod 755 "$R/usr/bin/sh"
-printf '#!/bin/sh\n' > "$R/usr/bin/udevd"; chmod 755 "$R/usr/bin/udevd"
-printf '#!/bin/sh\nexec sshd -D\n' > "$R/etc/sv/sshd/run"; chmod 755 "$R/etc/sv/sshd/run"
-ln -s /etc/sv/sshd "$R/var/service/sshd"
-check "--import" run_install --import
-check "--import: early boot units" grep -q 'builtin = "fstab-root"' "$R/etc/graninit/services.d/00-early.gran"
-check "--import: mounts and tmpfiles units" grep -q '"mount-local"' "$R/etc/graninit/services.d/15-mounts.gran"
-# /sbin is searched before /usr/bin; on this usr-merged tree both lead to it.
-check "--import: device manager" grep -Eq '"/(sbin|usr/bin)/udevd"' "$R/etc/graninit/services.d/10-devices.gran"
-check "--import: runit service" grep -q '"/etc/sv/sshd/run"' "$R/etc/graninit/services.d/50-sshd.gran"
-check "--import: graninit.conf" test -f "$R/etc/graninit/graninit.conf"
-echo "# mine" >> "$R/etc/graninit/services.d/50-sshd.gran"
-check "--import again" run_install --import
-check "--import never overwrites" grep -q "# mine" "$R/etc/graninit/services.d/50-sshd.gran"
-check "--import leaves /sbin alone" test "$(readlink "$R/sbin/init")" = runit-init
-
 if [ "$FAILS" -ne 0 ]; then
     echo "$FAILS check(s) failed" >&2
     exit 1

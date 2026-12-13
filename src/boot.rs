@@ -15,29 +15,22 @@ pub const CONF_PATH: &[u8] = b"/etc/graninit/graninit.conf";
 pub fn ensure_stdio() -> sys::Res<()> {
     let mut filler: Option<RawFd> = None;
     let mut extra_close: Option<RawFd> = None;
-    // Bitmask of descriptors 0..3 that need FD_CLOEXEC cleared: either an
-    // existing fd that had FD_CLOEXEC set, or one filled directly by open/pipe2
-    // (dup3 clears O_CLOEXEC automatically when src != fd).
-    let mut clear_cloexec: u8 = 0;
     for fd in 0..3 {
         if let Ok(flags) = sys::fcntl(fd, sys::F_GETFD) {
             if (flags & sys::FD_CLOEXEC) != 0 {
-                clear_cloexec |= 1 << fd;
+                let _ = sys::fcntl_arg(fd, sys::F_SETFD, 0);
             }
             continue;
         }
         let src = match filler {
             Some(n) if n != fd => n,
             _ => {
-                let n = match sys::open(b"/dev/null", sys::o::RDWR, 0) {
-                    Ok(n) => n,
+                let n = sys::open(b"/dev/null", sys::o::RDWR, 0).or_else(|_| {
                     // No /dev yet: any descriptor keeps the slot occupied.
-                    Err(_) => {
-                        let [r, w] = sys::pipe2()?;
-                        extra_close = Some(w);
-                        r
-                    }
-                };
+                    let [r, w] = sys::pipe2()?;
+                    extra_close = Some(w);
+                    Ok(r)
+                })?;
                 filler = Some(n);
                 n
             }
@@ -45,25 +38,13 @@ pub fn ensure_stdio() -> sys::Res<()> {
         if src != fd {
             sys::dup3(src, fd)?;
         } else {
-            clear_cloexec |= 1 << fd;
-        }
-    }
-    if let Some(n) = filler {
-        if n > 2 {
-            sys::close_quiet(n);
-        }
-    }
-    if let Some(w) = extra_close {
-        if w > 2 {
-            sys::close_quiet(w);
-        }
-    }
-    // A slot filled by open() or pipe2() above landed there directly, with
-    // the O_CLOEXEC every graninit descriptor gets: services that inherit it
-    // (`output = "inherit"`) would then start with it closed.
-    for fd in 0..3 {
-        if (clear_cloexec & (1 << fd)) != 0 {
+            // Landed directly with O_CLOEXEC; services inheriting it need it open.
             let _ = sys::fcntl_arg(fd, sys::F_SETFD, 0);
+        }
+    }
+    for extra in [filler, extra_close].into_iter().flatten() {
+        if extra > 2 {
+            sys::close_quiet(extra);
         }
     }
     Ok(())
@@ -95,6 +76,16 @@ pub fn protect_pid1() -> sys::Res<()> {
     let res = crate::exec::set_own_oom_score_adj(PID1_OOM_SCORE_ADJ);
     OOM_PROTECTED.store(res.is_ok(), Ordering::Relaxed);
     res
+}
+
+/// Whether this process is in the root PID namespace, so that as PID 1 it is
+/// the global init, whose exit the kernel answers with a panic. If that cannot
+/// be determined (no `/proc`), assume it is: never exiting is the safe side.
+pub fn in_root_pid_ns() -> bool {
+    match sys::stat(b"/proc/self/ns/pid") {
+        Ok(st) => st.ino == sys::PROC_PID_INIT_INO,
+        Err(_) => true,
+    }
 }
 
 /// Whether [`protect_pid1`] succeeded, i.e. whether a child that fails to
@@ -130,9 +121,35 @@ pub const CMDLINE_NAME: usize = 48;
 /// Most `graninit.mask=` units one command line can name.
 pub const CMDLINE_MASKS: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InlineStr<const N: usize> {
+    buf: [u8; N],
+    len: u8,
+}
+
+impl<const N: usize> Default for InlineStr<N> {
+    fn default() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+}
+
+impl<const N: usize> InlineStr<N> {
+    fn as_str(&self) -> &str {
+        let len = (self.len as usize).min(N);
+        self.buf.get(..len).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
+    }
+
+    fn set(&mut self, s: &str) {
+        if s.len() <= N {
+            self.buf[..s.len()].copy_from_slice(s.as_bytes());
+            self.len = s.len() as u8;
+        }
+    }
+}
+
 /// What the kernel command line asks of graninit. Fixed-size and `Copy`: it
 /// is read before the heap is in use and never allocates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cmdline {
     /// `single` / `graninit.rescue` / `graninit.unit=rescue`: only the units
     /// marked `rescue` plus a shell.
@@ -141,33 +158,15 @@ pub struct Cmdline {
     pub quiet: bool,
     /// `graninit.debug[=1]`: log every spawn, exit, timer and shutdown step.
     pub debug: bool,
-    unit: [u8; CMDLINE_NAME],
-    unit_len: u8,
-    masks: [[u8; CMDLINE_NAME]; CMDLINE_MASKS],
-    mask_len: [u8; CMDLINE_MASKS],
+    unit: InlineStr<CMDLINE_NAME>,
+    masks: [InlineStr<CMDLINE_NAME>; CMDLINE_MASKS],
     nmasks: u8,
-}
-
-impl Default for Cmdline {
-    fn default() -> Self {
-        Cmdline {
-            rescue: false,
-            quiet: false,
-            debug: false,
-            unit: [0; CMDLINE_NAME],
-            unit_len: 0,
-            masks: [[0; CMDLINE_NAME]; CMDLINE_MASKS],
-            mask_len: [0; CMDLINE_MASKS],
-            nmasks: 0,
-        }
-    }
 }
 
 impl Cmdline {
     /// `graninit.unit=NAME`, or `""`.
     pub fn unit(&self) -> &str {
-        let len = (self.unit_len as usize).min(CMDLINE_NAME);
-        self.unit.get(..len).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
+        self.unit.as_str()
     }
 
     pub fn mask_count(&self) -> usize {
@@ -176,28 +175,18 @@ impl Cmdline {
 
     /// The `i`th `graninit.mask=` unit.
     pub fn mask(&self, i: usize) -> &str {
-        let Some(m) = self.masks.get(i) else { return "" };
-        let len = self.mask_len.get(i).copied().unwrap_or(0) as usize;
-        m.get(..len.min(CMDLINE_NAME)).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
-    }
-
-    fn set_unit(&mut self, name: &str) {
-        if name.len() <= CMDLINE_NAME {
-            self.unit[..name.len()].copy_from_slice(name.as_bytes());
-            self.unit_len = name.len() as u8;
-        }
+        self.masks.get(i).map_or("", InlineStr::as_str)
     }
 
     fn push_mask(&mut self, name: &str) {
-        if name.is_empty() || name.len() > CMDLINE_NAME || (0..self.mask_count()).any(|i| self.mask(i) == name) {
+        let i = self.nmasks as usize;
+        if name.is_empty() || name.len() > CMDLINE_NAME || i >= CMDLINE_MASKS
+            || (0..self.mask_count()).any(|j| self.mask(j) == name)
+        {
             return;
         }
-        let i = self.nmasks as usize;
-        if i < CMDLINE_MASKS {
-            self.masks[i][..name.len()].copy_from_slice(name.as_bytes());
-            self.mask_len[i] = name.len() as u8;
-            self.nmasks += 1;
-        }
+        self.masks[i].set(name);
+        self.nmasks += 1;
     }
 
     /// Adds what `other` asked for (the command line comes from two places:
@@ -206,9 +195,8 @@ impl Cmdline {
         self.rescue |= other.rescue;
         self.quiet |= other.quiet;
         self.debug |= other.debug;
-        if self.unit_len == 0 && other.unit_len != 0 {
+        if self.unit.len == 0 && other.unit.len != 0 {
             self.unit = other.unit;
-            self.unit_len = other.unit_len;
         }
         for i in 0..other.mask_count() {
             self.push_mask(other.mask(i));
@@ -219,27 +207,16 @@ impl Cmdline {
 pub fn parse_cmdline(s: &str) -> Cmdline {
     let mut c = Cmdline::default();
     for token in s.split_ascii_whitespace() {
-        let (key, val) = match token.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (token, None),
-        };
+        let (key, val) = token.split_once('=').map_or((token, None), |(k, v)| (k, Some(v)));
         match key {
             "single" | "rescue" | "graninit.rescue" | "graninit-rescue" => c.rescue = true,
             "quiet" | "graninit.quiet" | "graninit-quiet" => c.quiet = true,
             "graninit.debug" | "graninit-debug" => c.debug = !matches!(val, Some("0" | "false" | "no" | "off")),
-            "graninit.unit" | "graninit-unit" => {
-                if let Some(v) = val {
-                    if matches!(v, "rescue" | "rescue.target" | "single") {
-                        c.rescue = true;
-                    }
-                    c.set_unit(v);
-                }
-            }
-            "graninit.mask" | "graninit-mask" => {
-                for name in val.unwrap_or("").split(',') {
-                    c.push_mask(name);
-                }
-            }
+            "graninit.unit" | "graninit-unit" => if let Some(v) = val {
+                c.rescue |= matches!(v, "rescue" | "rescue.target" | "single");
+                c.unit.set(v);
+            },
+            "graninit.mask" | "graninit-mask" => for name in val.unwrap_or("").split(',') { c.push_mask(name); },
             _ => {}
         }
     }
@@ -258,6 +235,16 @@ pub struct MountReport {
     pub suppressed: Vec<String>,
 }
 
+struct MountSpec {
+    what: &'static str,
+    src: &'static [u8],
+    target: &'static [u8],
+    fstype: &'static [u8],
+    flags: usize,
+    data: Option<&'static [u8]>,
+    magics: &'static [u64],
+}
+
 /// Mounts the kernel filesystems PID 1 and every service rely on. Anything
 /// that is already mounted is left alone.
 pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
@@ -265,43 +252,30 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
     if !mounts {
         return report;
     }
-    let nosuid_nodev_noexec = sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
-
+    const BASE: usize = sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
     let present = |target: &[u8], magics: &[u64]| matches!(sys::fs_type(target), Ok(t) if magics.contains(&t));
-    let mut mount_if_needed = |what: &str, src: &[u8], target: &[u8], fstype: &[u8], flags: usize, data: Option<&[u8]>, magics: &[u64]| -> bool {
-        if present(target, magics) {
-            return true;
-        }
-        if !matches!(sys::stat(target), Ok(s) if s.is_dir()) {
-            let _ = sys::mkdirs(target, 0o755);
-        }
-        if let Err(e) = sys::mount(Some(src), target, Some(fstype), flags, data) {
-            // Fine if it showed up anyway. Without permission (containers) that
-            // is expected and only worth a debug line; anything else is a warning.
-            if !present(target, magics) {
-                let detail = format!("cannot mount {what} on {}: {}", String::from_utf8_lossy(target), e);
-                if e == sys::Errno::PERM {
-                    report.suppressed.push(detail);
-                } else {
-                    report.warnings.push(detail);
-                }
+    let mut ensure = |m: &MountSpec| -> bool {
+        if present(m.target, m.magics) { return true; }
+        if !matches!(sys::stat(m.target), Ok(s) if s.is_dir()) { let _ = sys::mkdirs(m.target, 0o755); }
+        if let Err(e) = sys::mount(Some(m.src), m.target, Some(m.fstype), m.flags, m.data) {
+            if !present(m.target, m.magics) {
+                let detail = format!("cannot mount {} on {}: {e}", m.what, String::from_utf8_lossy(m.target));
+                if e == sys::Errno::PERM { report.suppressed.push(detail); } else { report.warnings.push(detail); }
                 return false;
             }
         }
         true
     };
 
-    mount_if_needed("proc", b"proc", b"/proc", b"proc", nosuid_nodev_noexec, None, &[sys::PROC_SUPER_MAGIC]);
-    let sys_ok = mount_if_needed("sysfs", b"sysfs", b"/sys", b"sysfs", nosuid_nodev_noexec, None, &[sys::SYSFS_MAGIC]);
-    // devtmpfs reports TMPFS_MAGIC through statfs().
-    let devtmpfs = [sys::DEVTMPFS_MAGIC, sys::TMPFS_MAGIC];
-    let dev_ok = mount_if_needed("devtmpfs", b"devtmpfs", b"/dev", b"devtmpfs", sys::MS_NOSUID, Some(b"mode=0755"), &devtmpfs);
-
-    // pts and shm only live on a tmpfs-style /dev.
-    if dev_ok {
-        // devtmpfs has no /dev/fd and std* links; systemd and most initramfs
-        // tools add them and shells rely on them (`<(...)`, `/dev/stdin`).
-        // One lstat when they are already there.
+    const CORE: [MountSpec; 3] = [
+        MountSpec { what: "proc", src: b"proc", target: b"/proc", fstype: b"proc", flags: BASE, data: None, magics: &[sys::PROC_SUPER_MAGIC] },
+        MountSpec { what: "sysfs", src: b"sysfs", target: b"/sys", fstype: b"sysfs", flags: BASE, data: None, magics: &[sys::SYSFS_MAGIC] },
+        // devtmpfs reports TMPFS_MAGIC through statfs().
+        MountSpec { what: "devtmpfs", src: b"devtmpfs", target: b"/dev", fstype: b"devtmpfs", flags: sys::MS_NOSUID, data: Some(b"mode=0755"), magics: &[sys::DEVTMPFS_MAGIC, sys::TMPFS_MAGIC] },
+    ];
+    let _ = ensure(&CORE[0]);
+    let sys_ok = ensure(&CORE[1]);
+    if ensure(&CORE[2]) {
         if sys::lstat(b"/dev/fd").is_err() {
             for (target, link) in [
                 (&b"/proc/self/fd"[..], &b"/dev/fd"[..]),
@@ -312,28 +286,24 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
                 let _ = sys::symlink(target, link);
             }
         }
-        mount_if_needed("devpts", b"devpts", b"/dev/pts", b"devpts", sys::MS_NOSUID | sys::MS_NOEXEC, Some(b"mode=0620,gid=5,newinstance,ptmxmode=000"), &[sys::DEVPTS_SUPER_MAGIC]);
-        mount_if_needed("shm", b"shm", b"/dev/shm", b"tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(b"mode=1777"), &[sys::TMPFS_MAGIC]);
+        const DEV_SUBS: [MountSpec; 2] = [
+            MountSpec { what: "devpts", src: b"devpts", target: b"/dev/pts", fstype: b"devpts", flags: sys::MS_NOSUID | sys::MS_NOEXEC, data: Some(b"mode=0620,gid=5,newinstance,ptmxmode=000"), magics: &[sys::DEVPTS_SUPER_MAGIC] },
+            MountSpec { what: "shm", src: b"shm", target: b"/dev/shm", fstype: b"tmpfs", flags: sys::MS_NOSUID | sys::MS_NODEV, data: Some(b"mode=1777"), magics: &[sys::TMPFS_MAGIC] },
+        ];
+        for m in &DEV_SUBS { ensure(m); }
     }
 
     // /run: only if it is not already its own mount (tmpfs or a bind).
-    let run_is_mount = match (dev_of(b"/"), dev_of(b"/run")) {
-        (Some(a), Some(b)) => a != b,
-        _ => true,
-    };
-    if !run_is_mount {
-        mount_if_needed("tmpfs", b"run", b"/run", b"tmpfs", sys::MS_NOSUID | sys::MS_NODEV, Some(b"mode=0755"), &[sys::TMPFS_MAGIC]);
+    if matches!((dev_of(b"/"), dev_of(b"/run")), (Some(a), Some(b)) if a == b) {
+        ensure(&MountSpec { what: "tmpfs", src: b"run", target: b"/run", fstype: b"tmpfs", flags: sys::MS_NOSUID | sys::MS_NODEV, data: Some(b"mode=0755"), magics: &[sys::TMPFS_MAGIC] });
     }
 
-    if cgroup2
-        && sys_ok
-        && !matches!(sys::fs_type(b"/sys/fs/cgroup"), Ok(sys::CGROUP2_SUPER_MAGIC) | Ok(sys::TMPFS_MAGIC) | Ok(sys::CGROUP_SUPER_MAGIC))
+    if cgroup2 && sys_ok
+        && !present(b"/sys/fs/cgroup", &[sys::CGROUP2_SUPER_MAGIC, sys::TMPFS_MAGIC, sys::CGROUP_SUPER_MAGIC])
     {
-        // Already unified, or a v1 hierarchy is managed elsewhere.
         let _ = sys::mkdirs(b"/sys/fs/cgroup", 0o755);
-        let flags = sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
-        if sys::mount(Some(b"cgroup2"), b"/sys/fs/cgroup", Some(b"cgroup2"), flags, Some(b"nsdelegate")).is_err()
-            && sys::mount(Some(b"cgroup2"), b"/sys/fs/cgroup", Some(b"cgroup2"), flags, None).is_err()
+        if sys::mount(Some(b"cgroup2"), b"/sys/fs/cgroup", Some(b"cgroup2"), BASE, Some(b"nsdelegate")).is_err()
+            && sys::mount(Some(b"cgroup2"), b"/sys/fs/cgroup", Some(b"cgroup2"), BASE, None).is_err()
         {
             report.suppressed.push(format!("cannot mount cgroup2 on /sys/fs/cgroup: {}", sys::Errno::PERM));
         }

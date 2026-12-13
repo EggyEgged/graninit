@@ -18,26 +18,19 @@ pub fn load_config(errors: &mut Vec<String>) -> Option<GlobalCfg> {
 /// [`load_config`] for a configuration file elsewhere (`graninit --user`).
 pub fn load_config_at(path: &[u8], errors: &mut Vec<String>) -> Option<GlobalCfg> {
     let file = String::from_utf8_lossy(path).into_owned();
-    match sys::read_file(path, 1 << 20) {
-        Ok(bytes) => match crate::config::parse(&bytes) {
-            Ok(table) => match GlobalCfg::from_table(table, &file) {
-                Ok(cfg) => Some(cfg),
-                Err(e) => {
-                    errors.push(e);
-                    None
-                }
-            },
-            Err(e) => {
-                errors.push(format!("{file}:{e}"));
-                None
-            }
-        },
-        Err(sys::Errno::NOENT) => None,
-        Err(e) => {
-            errors.push(format!("cannot read {file}: {e}"));
-            None
-        }
-    }
+    let bytes = match sys::read_file(path, 1 << 20) {
+        Ok(b) => b,
+        Err(sys::Errno::NOENT) => return None,
+        Err(e) => { errors.push(format!("cannot read {file}: {e}")); return None; }
+    };
+    let table = crate::config::parse(&bytes).map_err(|e| errors.push(format!("{file}:{e}"))).ok()?;
+    GlobalCfg::from_table(table, &file).map_err(|e| errors.push(e)).ok()
+}
+
+fn protect_pid1_error(e: sys::Errno) -> (bool, String) {
+    // Refused without CAP_SYS_RESOURCE: normal inside containers.
+    let suppressed = matches!(e, sys::Errno::ACCES | sys::Errno::PERM);
+    (suppressed, format!("cannot set PID 1's oom_score_adj to {}: {e}", boot::PID1_OOM_SCORE_ADJ))
 }
 
 /// Boots the system. `t0` is the boot clock read when the process started.
@@ -55,14 +48,14 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
     let _ = boot::ensure_stdio();
     boot::name_pid1();
     let mut warnings = boot::mount_pseudo(cfg.mounts, cfg.cgroup2);
-    // After mount_pseudo: without an initramfs /proc is not mounted before.
-    if let Err(e) = boot::protect_pid1() {
-        let detail = format!("cannot set PID 1's oom_score_adj to {}: {e}", boot::PID1_OOM_SCORE_ADJ);
-        // Refused without CAP_SYS_RESOURCE: normal inside containers.
-        if matches!(e, sys::Errno::ACCES | sys::Errno::PERM) {
-            warnings.suppressed.push(detail);
-        } else {
-            warnings.warnings.push(detail);
+    // Defer setting PID 1's oom_score_adj to -1000 until right after the
+    // parallel boot pool drains when PID 1 starts at 0: default boot services
+    // then inherit 0 directly without 50-way kernel oom_adj_mutex contention.
+    let defer_protect = crate::exec::own_oom_score_adj() == Some(crate::exec::DEFAULT_OOM_SCORE_ADJ);
+    if !defer_protect {
+        if let Err(e) = boot::protect_pid1() {
+            let (suppressed, detail) = protect_pid1_error(e);
+            if suppressed { warnings.suppressed.push(detail); } else { warnings.warnings.push(detail); }
         }
     }
 
@@ -77,21 +70,19 @@ pub fn run(t0: u64, cli: boot::Cmdline) -> ! {
         mgr.open_selflog();
         say!(mgr, info, "version {VERSION}");
     }
-    for w in warnings.warnings {
-        mgr.error(w.as_bytes());
-    }
-    for w in warnings.suppressed {
-        say!(mgr, debug, "{}", w);
-    }
-    for e in errors {
-        mgr.error(e.as_bytes());
-    }
+    for w in warnings.warnings { mgr.error(w.as_bytes()); }
+    for w in warnings.suppressed { say!(mgr, debug, "{w}"); }
+    for e in errors { mgr.error(e.as_bytes()); }
     mgr.load(opts.rescue);
-    if let Err(e) = mgr.ctl_open() {
-        say!(mgr, error, "cannot create the control socket: {e}");
-    }
+    if let Err(e) = mgr.ctl_open() { say!(mgr, error, "cannot create the control socket: {e}"); }
     mgr.watchdog_start();
-    mgr.start_boot_set();
+    mgr.start_boot_set_with(defer_protect);
+    if defer_protect {
+        if let Err(e) = boot::protect_pid1() {
+            let (suppressed, detail) = protect_pid1_error(e);
+            if suppressed { say!(mgr, debug, "{detail}"); } else { mgr.error(detail.as_bytes()); }
+        }
+    }
     if !mgr.cfg.quiet {
         if let Some(done) = mgr.boot_done {
             say!(mgr, info, "started {} units in {} us", mgr.units.iter().filter(|u| u.want).count(), (done - t0) / 1000);

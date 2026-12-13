@@ -1,8 +1,4 @@
-//! Fixed-capacity text buffer.
-//!
-//! After boot PID 1 does not touch its heap (see `heap::seal`), so every
-//! message it composes at runtime is built in a preallocated `Out`. Writes
-//! past the end set a `truncated` flag instead of failing or allocating.
+//! Fixed-capacity text buffer for zero-allocation runtime formatting.
 
 use core::fmt;
 
@@ -13,39 +9,17 @@ pub struct Out<'a> {
 }
 
 impl<'a> Out<'a> {
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        Out { buf, len: 0, truncated: false }
-    }
-
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.truncated = false;
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn truncated(&self) -> bool {
-        self.truncated
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
+    pub fn new(buf: &'a mut [u8]) -> Self { Out { buf, len: 0, truncated: false } }
+    pub fn clear(&mut self) { self.len = 0; self.truncated = false; }
+    pub fn len(&self) -> usize { self.len }
+    pub fn capacity(&self) -> usize { self.buf.len() }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn truncated(&self) -> bool { self.truncated }
+    pub fn as_bytes(&self) -> &[u8] { &self.buf[..self.len] }
 
     /// Everything pushed through `str`/number/char methods is valid UTF-8.
     pub fn as_str(&self) -> &str {
-        // SAFETY: only `push_bytes` accepts arbitrary bytes and it is used
-        // solely for building log lines, which are written as bytes.
+        // SAFETY: only `push_bytes` accepts arbitrary bytes (used only for log bytes).
         unsafe { core::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
@@ -59,13 +33,8 @@ impl<'a> Out<'a> {
         self.len += n;
     }
 
-    pub fn byte(&mut self, b: u8) {
-        self.push_bytes(&[b]);
-    }
-
-    pub fn push_str(&mut self, s: &str) {
-        self.push_bytes(s.as_bytes());
-    }
+    pub fn byte(&mut self, b: u8) { self.push_bytes(&[b]); }
+    pub fn push_str(&mut self, s: &str) { self.push_bytes(s.as_bytes()); }
 
     pub fn push_char(&mut self, c: char) {
         let mut tmp = [0u8; 4];
@@ -73,24 +42,13 @@ impl<'a> Out<'a> {
     }
 
     pub fn int(&mut self, v: i64) {
-        if v < 0 {
-            self.byte(b'-');
-        }
-        self.uint(v.unsigned_abs());
+        let mut tmp = [0u8; 20];
+        self.push_bytes(int_bytes(&mut tmp, v));
     }
 
-    pub fn uint(&mut self, mut v: u64) {
+    pub fn uint(&mut self, v: u64) {
         let mut tmp = [0u8; 20];
-        let mut i = tmp.len();
-        loop {
-            i -= 1;
-            tmp[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        self.push_bytes(&tmp[i..]);
+        self.push_bytes(uint_bytes(&mut tmp, v));
     }
 
     /// Left-pads with spaces up to `width` bytes.
@@ -102,7 +60,6 @@ impl<'a> Out<'a> {
     }
 }
 
-/// Writes `v` in decimal into `buf` (no heap, usable in a forked child).
 /// A string constant as a byte array, for statics placed in a chosen section.
 pub const fn const_bytes<const N: usize>(s: &str) -> [u8; N] {
     let b = s.as_bytes();
@@ -115,23 +72,27 @@ pub const fn const_bytes<const N: usize>(s: &str) -> [u8; N] {
     out
 }
 
-pub fn int_bytes(buf: &mut [u8; 20], v: i64) -> &[u8] {
+pub fn uint_bytes(buf: &mut [u8; 20], mut v: u64) -> &[u8] {
     let mut i = buf.len();
-    let neg = v < 0;
-    let mut m = v.unsigned_abs();
     loop {
         i -= 1;
-        buf[i] = b'0' + (m % 10) as u8;
-        m /= 10;
-        if m == 0 {
-            break;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            return &buf[i..];
         }
     }
-    if neg {
-        i -= 1;
-        buf[i] = b'-';
+}
+
+/// Writes `v` in decimal into `buf` (no heap, usable in a forked child).
+pub fn int_bytes(buf: &mut [u8; 20], v: i64) -> &[u8] {
+    let start = buf.len() - uint_bytes(buf, v.unsigned_abs()).len();
+    if v < 0 {
+        buf[start - 1] = b'-';
+        &buf[start - 1..]
+    } else {
+        &buf[start..]
     }
-    &buf[i..]
 }
 
 /// Displays raw bytes lossily (for file paths in messages).
@@ -150,10 +111,7 @@ impl fmt::Display for Bytes<'_> {
 }
 
 impl fmt::Write for Out<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.push_str(s);
-        Ok(())
-    }
+    fn write_str(&mut self, s: &str) -> fmt::Result { self.push_str(s); Ok(()) }
 }
 
 #[cfg(test)]

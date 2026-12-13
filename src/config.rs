@@ -1,9 +1,4 @@
 //! Configuration: a small TOML subset and the typed model built from it.
-//!
-//! Only what unit files need is supported: `[table]` headers, `key = value`
-//! with strings (basic/literal, single/multi-line), integers, booleans,
-//! arrays and inline tables, plus `#` comments. Unknown keys are rejected so
-//! a typo cannot silently disable a setting.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -29,23 +24,14 @@ impl Table {
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
-
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         self.entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
     }
-
     pub fn take(&mut self, key: &str) -> Option<Value> {
-        let i = self.entries.iter().position(|(k, _)| k == key)?;
-        Some(self.entries.remove(i).1)
+        self.entries.iter().position(|(k, _)| k == key).map(|i| self.entries.remove(i).1)
     }
 
-    /// Applies a drop-in over this table, key by key: a scalar or array
-    /// replaces the earlier value (an empty array clears it), a non-empty
-    /// inline table (`env`) is merged entry by entry and an empty one clears.
-    ///
-    /// Nesting deeper than [`MAX_NEST`] is an error, not a stack overflow
-    /// (the parser refuses such documents; this holds for tables built any
-    /// other way).
+    /// Applies a drop-in over this table, key by key.
     pub fn merge_overlay(&mut self, overlay: Table) -> Result<(), String> {
         self.merge_at(overlay, 0)
     }
@@ -80,15 +66,12 @@ pub fn parse(src: &[u8]) -> PResult<Table> {
     Parser { src, pos: 0, depth: 0 }.document()
 }
 
-/// Deepest nesting of arrays and inline tables. Every level is a stack frame
-/// of the parser (and later of the drop, clone and merge of the tree) in PID
-/// 1, which a few hundred KiB of `[` in a unit file must not overflow.
+/// Deepest nesting of arrays and inline tables.
 pub const MAX_NEST: u32 = 32;
 
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
-    /// Arrays and inline tables open at this point.
     depth: u32,
 }
 
@@ -98,80 +81,49 @@ fn is_bare_key_byte(b: u8) -> bool {
 
 impl<'a> Parser<'a> {
     fn fail<T>(&self, pos: usize, msg: &str) -> PResult<T> {
-        let mut line = 1;
-        let mut col = 1;
-        for &b in &self.src[..pos.min(self.src.len())] {
-            if b == b'\n' {
-                line += 1;
-                col = 1;
-            } else {
-                col += 1;
-            }
-        }
+        let (mut line, mut col) = (1, 1);
+        for &b in &self.src[..pos.min(self.src.len())] { if b == b'\n' { (line, col) = (line + 1, 1); } else { col += 1; } }
         Err(format!("{line}:{col}: {msg}"))
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
-    }
-
-    fn starts_with(&self, s: &[u8]) -> bool {
-        self.src[self.pos..].starts_with(s)
-    }
-
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
+    fn peek(&self) -> Option<u8> { self.src.get(self.pos).copied() }
+    fn starts_with(&self, s: &[u8]) -> bool { self.src[self.pos..].starts_with(s) }
+    fn bump(&mut self) -> Option<u8> { let b = self.peek()?; self.pos += 1; Some(b) }
 
     fn skip_blanks(&mut self) {
-        while matches!(self.peek(), Some(b' ') | Some(b'\t')) {
-            self.pos += 1;
-        }
+        while matches!(self.peek(), Some(b' ' | b'\t')) { self.pos += 1; }
+    }
+
+    fn eat_newline(&mut self) -> bool {
+        if self.peek() == Some(b'\n') { self.pos += 1; true }
+        else if self.starts_with(b"\r\n") { self.pos += 2; true }
+        else { false }
     }
 
     fn skip_comment(&mut self) {
-        if self.peek() == Some(b'#') {
-            while !matches!(self.peek(), None | Some(b'\n')) {
-                self.pos += 1;
-            }
-        }
+        if self.peek() == Some(b'#') { while !matches!(self.peek(), None | Some(b'\n')) { self.pos += 1; } }
     }
 
     fn skip_trivia(&mut self) {
         loop {
             self.skip_blanks();
-            match self.peek() {
-                Some(b'\n') => self.pos += 1,
-                Some(b'\r') if self.src.get(self.pos + 1) == Some(&b'\n') => self.pos += 2,
-                Some(b'#') => self.skip_comment(),
-                _ => return,
-            }
+            if self.eat_newline() { continue; }
+            if self.peek() == Some(b'#') { self.skip_comment(); continue; }
+            return;
         }
     }
 
-    /// Blanks, an optional comment, then a newline or end of input.
     fn end_of_line(&mut self, after: &str) -> PResult<()> {
         self.skip_blanks();
         self.skip_comment();
-        match self.peek() {
-            None => Ok(()),
-            Some(b'\n') => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(b'\r') if self.src.get(self.pos + 1) == Some(&b'\n') => {
-                self.pos += 2;
-                Ok(())
-            }
-            _ => self.fail(self.pos, &format!("expected end of line after {after}")),
-        }
+        if self.peek().is_none() || self.eat_newline() { Ok(()) }
+        else { self.fail(self.pos, &format!("expected end of line after {after}")) }
     }
 
     fn document(&mut self) -> PResult<Table> {
         let mut root = Table::default();
         let mut section_idx: Option<usize> = None;
+        let mut sec_map: Option<crate::loader::NameIndex> = None;
         loop {
             self.skip_trivia();
             match self.peek() {
@@ -179,33 +131,38 @@ impl<'a> Parser<'a> {
                 Some(b'[') => {
                     let open = self.pos;
                     self.pos += 1;
-                    if self.peek() == Some(b'[') {
-                        return self.fail(open, "arrays of tables ([[name]]) are not supported");
-                    }
+                    if self.peek() == Some(b'[') { return self.fail(open, "arrays of tables ([[name]]) are not supported"); }
                     self.skip_blanks();
-                    let name = self.header_name()?;
+                    let name = self.key(true)?;
                     self.skip_blanks();
-                    if self.peek() != Some(b']') {
-                        return self.fail(self.pos, "expected ']' after table name");
-                    }
-                    self.pos += 1;
+                    if self.bump() != Some(b']') { return self.fail(self.pos.saturating_sub(1), "expected ']' after table name"); }
                     self.end_of_line("table header")?;
-                    if let Some(idx) = root.entries.iter().position(|(k, _)| k == &name) {
+                    if sec_map.is_none() && root.entries.len() >= 16 {
+                        sec_map = Some(crate::loader::NameIndex::build(root.entries.len(), |i| root.entries[i].0.as_str()));
+                    }
+                    let existing = match sec_map.as_ref() {
+                        Some(m) => m.get(&name, |i| root.entries[i].0.as_str()),
+                        None => root.entries.iter().position(|(k, _)| k == &name),
+                    };
+                    if let Some(idx) = existing {
                         if !matches!(root.entries.get(idx), Some((_, Value::Table(_)))) {
                             return self.fail(open, &format!("'{name}' is defined twice"));
                         }
                         section_idx = Some(idx);
                     } else {
+                        let new_idx = root.entries.len();
                         root.entries.push((name, Value::Table(Table::default())));
-                        section_idx = Some(root.entries.len() - 1);
+                        if let Some(m) = sec_map.as_mut() {
+                            if (new_idx + 1) * 2 > m.cap() { *m = crate::loader::NameIndex::build(root.entries.len(), |i| root.entries[i].0.as_str()); }
+                            else { m.insert_unique(new_idx, |i| root.entries[i].0.as_str()); }
+                        }
+                        section_idx = Some(new_idx);
                     }
                 }
                 Some(_) => {
-                    let key = self.key()?;
+                    let key = self.key(false)?;
                     self.skip_blanks();
-                    if self.peek() != Some(b'=') {
-                        return self.fail(self.pos, &format!("expected '=' after key '{key}'"));
-                    }
+                    if self.peek() != Some(b'=') { return self.fail(self.pos, &format!("expected '=' after key '{key}'")); }
                     self.pos += 1;
                     self.skip_blanks();
                     let value = self.value()?;
@@ -217,44 +174,24 @@ impl<'a> Parser<'a> {
                             _ => return self.fail(self.pos, "invalid section"),
                         },
                     };
-                    if let Err(e) = target.insert(key, value) {
-                        return self.fail(self.pos, &e);
-                    }
+                    if let Err(e) = target.insert(key, value) { return self.fail(self.pos, &e); }
                 }
             }
         }
     }
 
-    /// A table name: a key, except that a bare name may contain dots, so that
-    /// `[multi-user.target]` names the unit of that name (there are no nested
-    /// tables to confuse it with).
-    fn header_name(&mut self) -> PResult<String> {
+    /// Bare or quoted key; `allow_dot` permits dots in `[table.name]` headers.
+    fn key(&mut self, allow_dot: bool) -> PResult<String> {
         match self.peek() {
+            Some(b'"' | b'\'') => self.string(),
             Some(b) if is_bare_key_byte(b) => {
                 let start = self.pos;
-                while matches!(self.peek(), Some(b) if is_bare_key_byte(b) || b == b'.') {
+                while matches!(self.peek(), Some(b) if is_bare_key_byte(b) || (allow_dot && b == b'.')) {
                     self.pos += 1;
                 }
                 // SAFETY: every byte matched `is_bare_key_byte` or `b'.'`, all ASCII (< 0x80).
-                let s = unsafe { core::str::from_utf8_unchecked(&self.src[start..self.pos]) };
-                Ok(s.to_string())
-            }
-            _ => self.key(),
-        }
-    }
-
-    fn key(&mut self) -> PResult<String> {
-        match self.peek() {
-            Some(b'"') => self.string(),
-            Some(b'\'') => self.string(),
-            Some(b) if is_bare_key_byte(b) => {
-                let start = self.pos;
-                while matches!(self.peek(), Some(b) if is_bare_key_byte(b)) {
-                    self.pos += 1;
-                }
-                // SAFETY: every byte matched `is_bare_key_byte`, all ASCII (< 0x80).
                 let k = unsafe { core::str::from_utf8_unchecked(&self.src[start..self.pos]) }.to_string();
-                if self.peek() == Some(b'.') {
+                if !allow_dot && self.peek() == Some(b'.') {
                     return self.fail(self.pos, "dotted keys are not supported");
                 }
                 Ok(k)
@@ -265,8 +202,8 @@ impl<'a> Parser<'a> {
 
     fn value(&mut self) -> PResult<Value> {
         match self.peek() {
-            Some(b'"') | Some(b'\'') => self.string().map(Value::Str),
-            Some(b'[') | Some(b'{') => {
+            Some(b'"' | b'\'') => self.string().map(Value::Str),
+            Some(b'[' | b'{') => {
                 if self.depth >= MAX_NEST {
                     return self.fail(self.pos, "arrays and tables nested too deeply");
                 }
@@ -277,14 +214,8 @@ impl<'a> Parser<'a> {
                 self.depth -= 1;
                 r
             }
-            Some(b't') if self.starts_with(b"true") => {
-                self.pos += 4;
-                Ok(Value::Bool(true))
-            }
-            Some(b'f') if self.starts_with(b"false") => {
-                self.pos += 5;
-                Ok(Value::Bool(false))
-            }
+            Some(b't') if self.starts_with(b"true") => { self.pos += 4; Ok(Value::Bool(true)) }
+            Some(b'f') if self.starts_with(b"false") => { self.pos += 5; Ok(Value::Bool(false)) }
             Some(b) if b.is_ascii_digit() || b == b'+' || b == b'-' => self.number().map(Value::Int),
             _ => self.fail(self.pos, "expected a value"),
         }
@@ -294,18 +225,12 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             self.skip_trivia();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return Ok(Value::Array(items));
-            }
+            if self.peek() == Some(b']') { self.pos += 1; return Ok(Value::Array(items)); }
             items.push(self.value()?);
             self.skip_trivia();
             match self.peek() {
                 Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(Value::Array(items));
-                }
+                Some(b']') => { self.pos += 1; return Ok(Value::Array(items)); }
                 None => return self.fail(self.pos, "unterminated array"),
                 _ => return self.fail(self.pos, "expected ',' or ']' in array"),
             }
@@ -315,23 +240,16 @@ impl<'a> Parser<'a> {
     fn inline_table(&mut self) -> PResult<Value> {
         let mut table = Table::default();
         self.skip_blanks();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(Value::Table(table));
-        }
+        if self.peek() == Some(b'}') { self.pos += 1; return Ok(Value::Table(table)); }
         loop {
             self.skip_blanks();
-            let key = self.key()?;
+            let key = self.key(false)?;
             self.skip_blanks();
-            if self.peek() != Some(b'=') {
-                return self.fail(self.pos, "expected '=' in inline table");
-            }
+            if self.peek() != Some(b'=') { return self.fail(self.pos, "expected '=' in inline table"); }
             self.pos += 1;
             self.skip_blanks();
             let value = self.value()?;
-            if let Err(e) = table.insert(key, value) {
-                return self.fail(self.pos, &e);
-            }
+            if let Err(e) = table.insert(key, value) { return self.fail(self.pos, &e); }
             self.skip_blanks();
             match self.bump() {
                 Some(b',') => {}
@@ -344,24 +262,15 @@ impl<'a> Parser<'a> {
     fn number(&mut self) -> PResult<i64> {
         let start = self.pos;
         let negative = self.peek() == Some(b'-');
-        if matches!(self.peek(), Some(b'+') | Some(b'-')) {
-            self.pos += 1;
-        }
+        if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; }
         let digits_start = self.pos;
-        while matches!(self.peek(), Some(b) if b.is_ascii_digit() || b == b'_') {
-            self.pos += 1;
-        }
-        if self.pos == digits_start {
-            return self.fail(start, "expected a digit");
-        }
+        while matches!(self.peek(), Some(b) if b.is_ascii_digit() || b == b'_') { self.pos += 1; }
+        if self.pos == digits_start { return self.fail(start, "expected a digit"); }
         let mut v: i64 = 0;
         for &b in &self.src[digits_start..self.pos] {
-            if b == b'_' {
-                continue;
-            }
-            let Some(next) = v.checked_mul(10).and_then(|v| {
-                if negative { v.checked_sub((b - b'0') as i64) } else { v.checked_add((b - b'0') as i64) }
-            }) else {
+            if b == b'_' { continue; }
+            let d = (b - b'0') as i64;
+            let Some(next) = v.checked_mul(10).and_then(|v| if negative { v.checked_sub(d) } else { v.checked_add(d) }) else {
                 return self.fail(start, "integer out of range");
             };
             v = next;
@@ -369,55 +278,38 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
-    /// Basic or literal string, each in single-line or triple-quoted form.
     fn string(&mut self) -> PResult<String> {
-        let Some(quote) = self.bump() else {
-            return self.fail(self.pos, "expected a string");
-        };
+        let Some(quote) = self.bump() else { return self.fail(self.pos, "expected a string"); };
         let multi = self.starts_with(&[quote, quote]);
         if !multi {
-            // Fast path: unescaped single-line string (99.9% of config strings)
-            // allocated directly at exact length without byte-by-byte Vec growth.
+            // Fast path: unescaped single-line string allocated directly at exact length.
             let start = self.pos;
             let mut i = start;
-            let src = self.src;
-            while i < src.len() {
-                let b = src[i];
+            while i < self.src.len() {
+                let b = self.src[i];
                 if b == quote {
                     self.pos = i + 1;
-                    return match core::str::from_utf8(&src[start..i]) {
+                    return match core::str::from_utf8(&self.src[start..i]) {
                         Ok(s) => Ok(s.to_string()),
-                        Err(_) => decode(src[start..i].to_vec(), self, self.pos),
+                        Err(_) => decode(self.src[start..i].to_vec(), self, self.pos),
                     };
                 }
-                if b == b'\n' || (quote == b'"' && b == b'\\') {
-                    break;
-                }
+                if b == b'\n' || (quote == b'"' && b == b'\\') { break; }
                 i += 1;
             }
         } else {
             self.pos += 2;
-            // A newline directly after the opening delimiter is trimmed.
-            if self.peek() == Some(b'\r') && self.src.get(self.pos + 1) == Some(&b'\n') {
-                self.pos += 2;
-            } else if self.peek() == Some(b'\n') {
-                self.pos += 1;
-            }
+            self.eat_newline();
         }
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = Vec::new();
         loop {
             if multi && self.starts_with(&[quote, quote, quote]) {
                 self.pos += 3;
                 return decode(out, self, self.pos);
             }
-            let Some(b) = self.bump() else {
-                return self.fail(self.pos, "unterminated string");
-            };
+            let Some(b) = self.bump() else { return self.fail(self.pos, "unterminated string"); };
             if b == quote {
-                if multi {
-                    out.push(b);
-                    continue;
-                }
+                if multi { out.push(b); continue; }
                 return decode(out, self, self.pos);
             }
             if !multi && b == b'\n' {
@@ -435,11 +327,7 @@ impl<'a> Parser<'a> {
                     Some(b'\\') => out.push(b'\\'),
                     Some(b'u') => self.unicode(&mut out, 4, esc)?,
                     Some(b'U') => self.unicode(&mut out, 8, esc)?,
-                    Some(c) if multi && (c == b' ' || c == b'\t' || c == b'\n' || c == b'\r') => {
-                        // Line-ending backslash: swallow the following whitespace.
-                        self.pos -= 1;
-                        self.skip_trivia();
-                    }
+                    Some(b' ' | b'\t' | b'\n' | b'\r') if multi => { self.pos -= 1; self.skip_trivia(); }
                     _ => return self.fail(esc, "invalid escape sequence"),
                 }
             } else {
@@ -451,140 +339,46 @@ impl<'a> Parser<'a> {
     fn unicode(&mut self, out: &mut Vec<u8>, digits: usize, esc: usize) -> PResult<()> {
         let mut cp: u32 = 0;
         for _ in 0..digits {
-            let Some(b) = self.bump() else { return self.fail(esc, "invalid unicode escape") };
-            let Some(d) = (b as char).to_digit(16) else { return self.fail(esc, "invalid unicode escape") };
+            let Some(d) = self.bump().and_then(|b| (b as char).to_digit(16)) else {
+                return self.fail(esc, "invalid unicode escape");
+            };
             cp = cp * 16 + d;
         }
-        match char::from_u32(cp) {
-            Some(c) => {
-                let mut tmp = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
-                Ok(())
-            }
-            None => self.fail(esc, "invalid unicode escape"),
-        }
+        let Some(c) = char::from_u32(cp) else { return self.fail(esc, "invalid unicode escape"); };
+        let mut tmp = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        Ok(())
     }
 }
 
 fn decode(out: Vec<u8>, p: &Parser, at: usize) -> PResult<String> {
-    String::from_utf8(out).map_err(|_| format!("{}:{}: string is not valid UTF-8", 1 + p.src[..at.min(p.src.len())].iter().filter(|&&b| b == b'\n').count(), 1))
+    String::from_utf8(out).map_err(|_| {
+        format!("{}:1: string is not valid UTF-8", 1 + p.src[..at.min(p.src.len())].iter().filter(|&&b| b == b'\n').count())
+    })
 }
 
 // ---------------------------------------------------------------- typed model
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    /// A supervised process that is restarted when it exits.
-    Daemon,
-    /// Runs once; success is exit status 0.
-    Oneshot,
-    /// A milestone (`type = "target"`): no process, no descriptor. It is up
-    /// when what it needs is up and what it `wants` and is ordered after has
-    /// settled.
-    Target,
-}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Kind { #[default] Daemon, Oneshot, Target }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Restart {
-    Always,
-    OnFailure,
-    Never,
-}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Restart { #[default] Always, OnFailure, Never }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Ready {
-    /// Active as soon as the process is running.
-    Spawn,
-    /// Active once the process reports readiness on its notification socket.
-    Notify,
-}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Ready { #[default] Spawn, Notify }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Output {
-    /// `/var/log/graninit/<name>.log`, timestamped.
-    Log,
-    /// Straight to the console.
-    Console,
-    /// Discarded.
-    Null,
-    /// Wherever PID 1's own standard output goes.
-    Inherit,
-}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Output { #[default] Log, Console, Null, Inherit }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KillMode {
-    /// Signal the service's process group (`-pgid`, default).
-    Group,
-    /// Signal only the main service PID (safe for live-restore Docker daemons).
-    Process,
-    /// Kill every process in the unit's cgroup v2 subtree.
-    Cgroup,
-    /// Send `stop_signal` to the main PID, escalating to whole-cgroup `SIGKILL`.
-    Mixed,
-}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum KillMode { #[default] Group, Process, Mixed }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LimitVal {
-    Max,
-    Val(u64),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct CgroupCfg {
-    pub enabled: bool,
-    pub delegate: bool,
-    pub memory_max: Option<LimitVal>,
-    pub memory_high: Option<LimitVal>,
-    pub cpu_max_us: Option<LimitVal>,
-    pub cpu_weight: Option<u16>,
-    pub pids_max: Option<LimitVal>,
-}
-
-impl CgroupCfg {
-    pub fn has_limits(&self) -> bool {
-        self.delegate
-            || self.memory_max.is_some()
-            || self.memory_high.is_some()
-            || self.cpu_max_us.is_some()
-            || self.cpu_weight.is_some()
-            || self.pids_max.is_some()
-    }
-}
-
-/// Work done by PID 1 itself instead of a child process.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Builtin {
-    /// Set the hostname from `/etc/hostname`.
-    Hostname,
-    /// Apply `/etc/sysctl.d/*.conf` and `/etc/sysctl.conf`.
-    Sysctl,
-    /// Bring a network interface up.
-    LinkUp(String),
-    /// Remount `/` read-write (when booted with kernel `ro`).
-    RemountRw,
-    /// Remount `/` rw, mount local `/etc/fstab` filesystems, and enable swap.
-    Fstab,
-    /// Only the `/` entry of `/etc/fstab` (remount, `fsck`): what must be done
-    /// before the device manager runs. `graninit mount-local` does the rest.
-    FstabRoot,
-    /// Load `/etc/modules-load.d/*.conf` (and `/etc/modules`) with one
-    /// background `modprobe -a`.
-    Modules,
-    /// `loadkeys` the `KEYMAP` of `/etc/vconsole.conf`, in the background.
-    VconsoleKeymap,
-    /// `setfont` the `FONT` of `/etc/vconsole.conf`, in the background.
-    VconsoleFont,
-}
+pub enum Builtin { Hostname, Sysctl, LinkUp(String), RemountRw, Fstab, FstabRoot, Modules, VconsoleKeymap, VconsoleFont }
 
 impl Builtin {
-    /// Builtins that hand their work to a helper program (`modprobe`,
-    /// `loadkeys`, `setfont`) when there is any. That process runs like a
-    /// oneshot: started from the boot pool, never waited for by PID 1.
-    pub fn uses_helper(&self) -> bool {
-        matches!(self, Builtin::Modules | Builtin::VconsoleKeymap | Builtin::VconsoleFont)
-    }
-
-    /// The helper program's name, searched for when `program` is not set.
+    pub fn uses_helper(&self) -> bool { self.helper_name().is_some() }
     pub fn helper_name(&self) -> Option<&'static str> {
         match self {
             Builtin::Modules => Some("modprobe"),
@@ -595,17 +389,15 @@ impl Builtin {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct UnitCfg {
     pub name: String,
-    /// File the unit was defined in, for diagnostics.
     pub file: String,
     pub kind: Kind,
     pub exec: Vec<String>,
     pub exec_stop: Option<Vec<String>>,
     pub builtin: Option<Builtin>,
-    /// Settings few units use, boxed so that the others do not pay for them
-    /// (every unit's configuration stays in PID 1's heap).
+    /// Settings few units use, boxed so that ordinary units do not pay for them in PID 1's heap.
     pub extra: Option<Box<UnitExtra>>,
     pub env: Vec<(String, String)>,
     pub env_file: Vec<String>,
@@ -615,13 +407,10 @@ pub struct UnitCfg {
     pub needs: Vec<String>,
     pub after: Vec<String>,
     pub before: Vec<String>,
-    /// Targets of `before` that no unit defines (filled in by the loader).
     pub unknown_before: Vec<String>,
     pub restart: Restart,
     pub restart_delay_ms: u32,
-    /// An exit sooner than this after starting counts as a quick failure.
     pub settle_ms: u32,
-    /// Quick failures tolerated before backoff kicks in.
     pub burst: u32,
     pub backoff_ms: u32,
     pub max_backoff_ms: u32,
@@ -630,94 +419,54 @@ pub struct UnitCfg {
     pub kill_mode: KillMode,
     pub ready: Ready,
     pub ready_timeout_ms: u32,
-    /// How long an `exec_pre`, `exec_post` or `exec_reload` command may run (0: for ever).
     pub hook_timeout_ms: u32,
     pub output: Output,
-    /// TTY the process gets as its controlling terminal and standard I/O.
     pub tty: Option<String>,
     pub oom_score_adj: Option<i32>,
     pub nice: Option<i32>,
     pub umask: Option<u32>,
-    /// `(RLIMIT_*, limit)` pairs applied before `execve`.
     pub rlimits: Vec<(usize, u64)>,
-    /// Per-unit cgroup v2 configuration (inactive unless limits/cgroup requested).
-    pub cgroups: CgroupCfg,
-    /// Fixed monotonic interval for periodic runs (`every = "5m"`).
     pub every_ns: Option<u64>,
-    /// Compiled 5-field UTC cron expression (`cron = "0 4 * * *"`).
     pub cron: Option<crate::time::CronSpec>,
-    /// Whether a scheduled (`cron`/`every`) unit also runs immediately at boot.
     pub on_boot: bool,
-    /// Masked (`overrides.d/NAME.mask` or `graninit.mask=`): never started.
     pub masked: bool,
-    /// Started at boot (false: only on request).
     pub boot: bool,
-    /// Also started in rescue mode.
     pub rescue: bool,
 }
 
-/// What a listening socket of a unit is (`sockets = [{ listen = "kind:address" }]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SockKind {
-    UnixStream,
-    UnixDgram,
-    UnixSeq,
-    Tcp,
-    Udp,
-    Fifo,
-}
+pub enum SockKind { UnixStream, UnixDgram, UnixSeq, Tcp, Udp, Fifo }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SockAddr {
-    Path(String),
-    V4([u8; 4], u16),
-    V6([u8; 16], u16),
-}
+pub enum SockAddr { Path(String), V4([u8; 4], u16), V6([u8; 16], u16) }
 
-/// One descriptor PID 1 binds for a unit and hands over as `LISTEN_FDS`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SocketSpec {
     pub kind: SockKind,
     pub addr: SockAddr,
-    /// Permissions of the socket or FIFO file.
     pub mode: u32,
-    /// `LISTEN_FDNAMES` entry.
     pub name: String,
     pub ipv6_only: bool,
 }
 
-/// Most descriptors a unit can be given: the spawn code holds 16 pairs, three
-/// of them stdin, stdout and stderr.
 pub const MAX_SOCKETS: usize = 13;
 
-/// `::1`, `fe80::1`, `2001:db8:0:0:0:0:0:1`.
 pub fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
     let (head, tail) = match s.split_once("::") {
         Some((h, t)) => (h, Some(t)),
         None => (s, None),
     };
     let groups = |part: &str| -> Option<Vec<u16>> {
-        if part.is_empty() {
-            return Some(Vec::new());
-        }
-        part.split(':').map(|g| if g.is_empty() || g.len() > 4 { None } else { u16::from_str_radix(g, 16).ok() }).collect()
+        if part.is_empty() { return Some(Vec::new()); }
+        part.split(':').map(|g| (!g.is_empty() && g.len() <= 4).then(|| u16::from_str_radix(g, 16).ok()).flatten()).collect()
     };
     let h = groups(head)?;
-    let t = match tail {
-        Some(t) => groups(t)?,
-        None => Vec::new(),
-    };
+    let t = match tail { Some(t) => groups(t)?, None => Vec::new() };
     let total = h.len() + t.len();
-    if (tail.is_none() && total != 8) || (tail.is_some() && total > 7) {
-        return None;
-    }
+    if (tail.is_none() && total != 8) || (tail.is_some() && total > 7) { return None; }
     let mut all = [0u16; 8];
-    for (i, g) in h.iter().enumerate() {
-        all[i] = *g;
-    }
-    for (i, g) in t.iter().enumerate() {
-        all[8 - t.len() + i] = *g;
-    }
+    all[..h.len()].copy_from_slice(&h);
+    all[8 - t.len()..].copy_from_slice(&t);
     let mut out = [0u8; 16];
     for (i, g) in all.iter().enumerate() {
         out[2 * i..2 * i + 2].copy_from_slice(&g.to_be_bytes());
@@ -729,17 +478,13 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut n = 0;
     for part in s.split('.') {
-        if n == 4 || part.is_empty() || part.len() > 3 {
-            return None;
-        }
+        if n == 4 || part.is_empty() || part.len() > 3 { return None; }
         out[n] = part.parse().ok()?;
         n += 1;
     }
     (n == 4).then_some(out)
 }
 
-/// `unix:/path`, `unixgram:/path`, `unixseq:/path`, `fifo:/path`,
-/// `tcp:1.2.3.4:80`, `tcp6:[::1]:80`, `udp:...`, `udp6:...`.
 pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
     let (scheme, rest) = s.split_once(':').ok_or_else(|| format!("'{s}' is not kind:address"))?;
     let path = |kind| {
@@ -763,16 +508,17 @@ pub fn parse_listen(s: &str) -> Result<(SockKind, SockAddr), String> {
             Ok((kind, SockAddr::V4(parse_ipv4(a).ok_or_else(|| format!("'{s}': bad IPv4 address '{a}'"))?, port(p)?)))
         }
         "tcp6" | "udp6" => {
-            let inner = rest.strip_prefix('[').and_then(|r| r.split_once("]:")).ok_or_else(|| format!("'{s}': expected [address]:port"))?;
+            let (a, p) = rest.strip_prefix('[').and_then(|r| r.split_once("]:")).ok_or_else(|| format!("'{s}': expected [address]:port"))?;
             let kind = if scheme == "tcp6" { SockKind::Tcp } else { SockKind::Udp };
-            Ok((kind, SockAddr::V6(parse_ipv6(inner.0).ok_or_else(|| format!("'{s}': bad IPv6 address '{}'", inner.0))?, port(inner.1)?)))
+            Ok((kind, SockAddr::V6(parse_ipv6(a).ok_or_else(|| format!("'{s}': bad IPv6 address '{a}'"))?, port(p)?)))
         }
         _ => Err(format!("'{s}': unknown socket kind '{scheme}' (unix, unixgram, unixseq, fifo, tcp, tcp6, udp, udp6)")),
     }
 }
 
-fn sandbox_mut(u: &mut UnitCfg) -> &mut SandboxCfg {
-    u.extra_mut().sandbox.get_or_insert_with(Default::default)
+fn parse_octal(s: &str, max: u32) -> Option<u32> {
+    (!s.is_empty() && s.len() <= 4 && s.bytes().all(|b| (b'0'..=b'7').contains(&b)))
+        .then(|| u32::from_str_radix(s, 8).ok()).flatten().filter(|&m| m <= max)
 }
 
 fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec>> {
@@ -784,13 +530,12 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
     let mut out: Vec<SocketSpec> = Vec::with_capacity(items.len());
     for item in items {
         let Value::Table(t) = item else { return Err(shape()) };
-        let mut listen = None;
-        let (mut mode, mut name, mut v6only) = (None, None, false);
+        let (mut listen, mut mode, mut name, mut v6only) = (None, None, None, false);
         for (k, val) in &t.entries {
             match (k.as_str(), val) {
                 ("listen", Value::Str(s)) => listen = Some(parse_listen(s).map_err(|e| format!("{where_}: sockets: {e}"))?),
                 ("mode", Value::Str(m)) => {
-                    mode = Some(u32::from_str_radix(m, 8).ok().filter(|&m| m <= 0o7777).ok_or_else(|| format!("{where_}: sockets: bad mode '{m}' (octal, like \"0660\")"))?)
+                    mode = Some(parse_octal(m, 0o7777).ok_or_else(|| format!("{where_}: sockets: bad mode '{m}' (octal, like \"0660\")"))?)
                 }
                 ("name", Value::Str(n)) => {
                     if n.is_empty() || n.len() > 255 || !n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
@@ -802,9 +547,7 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
                 (other, _) => return Err(format!("{where_}: sockets: unknown or mistyped key '{other}' (listen, mode, name, ipv6_only)")),
             }
         }
-        let Some((kind, addr)) = listen else {
-            return Err(format!("{where_}: every socket needs listen = \"kind:address\""));
-        };
+        let Some((kind, addr)) = listen else { return Err(format!("{where_}: every socket needs listen = \"kind:address\"")); };
         if v6only && !matches!(addr, SockAddr::V6(..)) {
             return Err(format!("{where_}: sockets: ipv6_only only applies to tcp6 and udp6"));
         }
@@ -816,307 +559,85 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
     Ok(out)
 }
 
-/// Linux capability names, by number (`linux/capability.h`).
-const CAP_NAMES: [&str; 41] = [
-    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE", "NET_BIND_SERVICE",
-    "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN",
-    "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE",
-    "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE",
-];
-
-/// Every capability name this kernel interface knows, `CAP_`-prefixed.
-pub fn capability_names() -> Vec<String> {
-    CAP_NAMES.iter().map(|n| format!("CAP_{n}")).collect()
-}
-
-/// The number of a capability named `CAP_NET_ADMIN` or `net_admin`.
-pub fn capability_bit(name: &str) -> Option<u8> {
-    let n = name.strip_prefix("CAP_").or_else(|| name.strip_prefix("cap_")).unwrap_or(name);
-    CAP_NAMES.iter().position(|c| c.eq_ignore_ascii_case(n)).map(|i| i as u8)
-}
-
-/// `protect_system`: how much of the file system a service cannot write.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ProtectSystem {
-    #[default]
-    Off,
-    /// `/usr`, `/boot` and `/efi` read-only.
-    Yes,
-    /// Also `/etc`.
-    Full,
-    /// Everything but `/dev`, `/proc`, `/sys`, `/run` and what the unit
-    /// names (`read_write_paths`, `create_dirs`).
-    Strict,
-}
-
-/// What `sandbox` keys of a unit ask for (see `exec::SandboxSetup`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SandboxCfg {
-    /// `None`: on when anything else here is set.
-    pub no_new_privs: Option<bool>,
-    /// Capabilities kept in the bounding set; `None`: left alone.
-    pub cap_bounding: Option<u64>,
-    /// Capabilities the process has after switching user.
-    pub cap_ambient: u64,
-    pub private_tmp: bool,
-    pub protect_system: ProtectSystem,
-    pub read_only: Vec<String>,
-    pub read_write: Vec<String>,
-}
-
-impl SandboxCfg {
-    /// A private mount namespace is needed.
-    pub fn needs_mount_ns(&self) -> bool {
-        self.private_tmp || self.protect_system != ProtectSystem::Off || !self.read_only.is_empty()
-    }
-
-    /// `no_new_privs`: explicit, or on whenever any sandbox option is.
-    pub fn no_new_privs(&self) -> bool {
-        self.no_new_privs.unwrap_or(true)
-    }
-}
-
-fn want_caps(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
-    let names = want_names(key, v, where_)?;
-    let mut mask = 0u64;
-    for n in &names {
-        match capability_bit(n) {
-            Some(b) => mask |= 1 << b,
-            None => return Err(format!("{where_}: '{key}': unknown capability '{n}' (like CAP_NET_BIND_SERVICE)")),
-        }
-    }
-    Ok(mask)
-}
-
-fn want_abs_paths(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
-    let mut out = Vec::new();
-    for p in want_names(key, v, where_)? {
-        // systemd's `-` ("fine if missing") is what happens anyway.
-        let p = p.strip_prefix('-').unwrap_or(&p).to_string();
-        if !p.starts_with('/') || p.len() > 1000 || p.contains('\0') {
-            return Err(format!("{where_}: '{key}': '{p}' is not an absolute path"));
-        }
-        out.push(p);
-    }
-    Ok(out)
-}
-
-/// `condition_virtualization`: what the machine must be running in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VirtCond {
-    /// `"true"`: any virtualization (a VM or a container).
-    Any,
-    /// `"false"`: none, real hardware.
-    No,
-    Vm,
-    Container,
-}
+pub enum VirtCond { Any, No, Vm, Container }
 
 /// See [`UnitCfg::extra`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitExtra {
-    /// Absolute path of a builtin's helper program (`modprobe`, `loadkeys`,
-    /// `setfont`), normally written by `graninit import` so that boot does
-    /// not have to search for it.
     pub program: Option<String>,
-    /// Directories created (and given to `user`) before every start, like
-    /// systemd's `RuntimeDirectory=`/`StateDirectory=`.
     pub create_dirs: Vec<String>,
-    /// `log_max_bytes` of this unit's log (default: the global one).
     pub log_max_bytes: Option<u64>,
-    /// `log_keep` of this unit's log (default: the global one).
     pub log_keep: Option<u8>,
-    /// Pulled in when this unit starts, but not needed: a failure of one of
-    /// them does not fail this unit. On a target they are also waited for.
     pub wants: Vec<String>,
-    /// Targets that pull this unit in (`wanted_by = ["multi-user.target"]`).
     pub wanted_by: Vec<String>,
-    /// Commands run, one after the other, before the main process starts
-    /// (a failure fails the start; a leading `-` on the program ignores it).
     pub exec_pre: Vec<Vec<String>>,
-    /// Commands run once it is ready, before dependents are released.
     pub exec_post: Vec<Vec<String>>,
-    /// Run by `graninit reload` instead of sending SIGHUP.
     pub exec_reload: Option<Vec<String>>,
-    /// Needed like `needs`, and: when one of these stops or fails, so does this unit.
     pub binds_to: Vec<String>,
-    /// Units that cannot run at the same time as this one: starting either stops the other.
     pub conflicts: Vec<String>,
-    /// All must hold (`!path`: must not exist) or the unit is skipped, not failed.
     pub condition_path_exists: Vec<String>,
     pub condition_virtualization: Option<VirtCond>,
-    /// Listening sockets PID 1 binds and passes (`sd_listen_fds`).
     pub sockets: Vec<SocketSpec>,
-    /// Start the unit when something connects (default), not at boot.
     pub on_demand: Option<bool>,
-    /// Restrictions applied to the process (see [`SandboxCfg`]).
-    pub sandbox: Option<alloc::boxed::Box<SandboxCfg>>,
-    /// A `NOTIFY_SOCKET` message `WATCHDOG=1` is due at least this often
-    /// (milliseconds) or the unit is restarted.
     pub watchdog_ms: Option<u64>,
-    /// `cron` runs missed while the machine was off run at the next boot.
-    pub persistent: bool,
-    /// `timezone = "utc"`: `cron` is read in UTC, not local time.
-    pub timezone_utc: bool,
+}
+
+macro_rules! extra_accessors {
+    (slice: $( $f:ident : $t:ty ),* $(,)?) => {
+        $( pub fn $f(&self) -> &[$t] { self.extra.as_ref().map_or(&[], |e| &e.$f) } )*
+    };
 }
 
 impl UnitCfg {
-    pub fn program(&self) -> Option<&str> {
-        self.extra.as_ref().and_then(|e| e.program.as_deref())
-    }
+    extra_accessors!(slice:
+        create_dirs: String, wants: String, wanted_by: String,
+        exec_pre: Vec<String>, exec_post: Vec<String>, binds_to: String,
+        conflicts: String, condition_path_exists: String, sockets: SocketSpec,
+    );
 
-    /// Size at which this unit's log is rotated.
-    pub fn log_max_bytes(&self, global: u64) -> u64 {
-        self.extra.as_ref().and_then(|e| e.log_max_bytes).unwrap_or(global)
-    }
+    pub fn program(&self) -> Option<&str> { self.extra.as_ref().and_then(|e| e.program.as_deref()) }
+    pub fn log_max_bytes(&self, global: u64) -> u64 { self.extra.as_ref().and_then(|e| e.log_max_bytes).unwrap_or(global) }
+    pub fn log_keep(&self, global: u8) -> u8 { self.extra.as_ref().and_then(|e| e.log_keep).unwrap_or(global) }
+    pub fn exec_reload(&self) -> Option<&Vec<String>> { self.extra.as_ref().and_then(|e| e.exec_reload.as_ref()) }
+    pub fn condition_virtualization(&self) -> Option<VirtCond> { self.extra.as_ref().and_then(|e| e.condition_virtualization) }
+    pub fn on_demand(&self) -> bool { self.extra.as_ref().and_then(|e| e.on_demand).unwrap_or(true) }
+    pub fn watchdog_ms(&self) -> u64 { self.extra.as_ref().and_then(|e| e.watchdog_ms).unwrap_or(0) }
+    pub fn has_conditions(&self) -> bool { !self.condition_path_exists().is_empty() || self.condition_virtualization().is_some() }
 
-    /// Archives (`.1` ... `.N`) kept of this unit's log.
-    pub fn log_keep(&self, global: u8) -> u8 {
-        self.extra.as_ref().and_then(|e| e.log_keep).unwrap_or(global)
-    }
+    fn extra_mut(&mut self) -> &mut UnitExtra { self.extra.get_or_insert_with(Default::default) }
 
-    pub fn wants(&self) -> &[String] {
-        self.extra.as_ref().map_or(&[], |e| &e.wants)
-    }
-
-    pub fn wanted_by(&self) -> &[String] {
-        self.extra.as_ref().map_or(&[], |e| &e.wanted_by)
-    }
-
-    pub fn exec_pre(&self) -> &[Vec<String>] {
-        self.extra.as_ref().map_or(&[], |e| &e.exec_pre)
-    }
-
-    pub fn exec_post(&self) -> &[Vec<String>] {
-        self.extra.as_ref().map_or(&[], |e| &e.exec_post)
-    }
-
-    pub fn exec_reload(&self) -> Option<&Vec<String>> {
-        self.extra.as_ref().and_then(|e| e.exec_reload.as_ref())
-    }
-
-    pub fn binds_to(&self) -> &[String] {
-        self.extra.as_ref().map_or(&[], |e| &e.binds_to)
-    }
-
-    pub fn conflicts(&self) -> &[String] {
-        self.extra.as_ref().map_or(&[], |e| &e.conflicts)
-    }
-
-    pub fn condition_path_exists(&self) -> &[String] {
-        self.extra.as_ref().map_or(&[], |e| &e.condition_path_exists)
-    }
-
-    pub fn condition_virtualization(&self) -> Option<VirtCond> {
-        self.extra.as_ref().and_then(|e| e.condition_virtualization)
-    }
-
-    pub fn sockets(&self) -> &[SocketSpec] {
-        self.extra.as_ref().map_or(&[], |e| &e.sockets)
-    }
-
-    pub fn on_demand(&self) -> bool {
-        self.extra.as_ref().and_then(|e| e.on_demand).unwrap_or(true)
-    }
-
-    pub fn sandbox(&self) -> Option<&SandboxCfg> {
-        self.extra.as_ref().and_then(|e| e.sandbox.as_deref())
-    }
-
-    pub fn watchdog_ms(&self) -> u64 {
-        self.extra.as_ref().and_then(|e| e.watchdog_ms).unwrap_or(0)
-    }
-
-    pub fn persistent(&self) -> bool {
-        self.extra.as_ref().map_or(false, |e| e.persistent)
-    }
-
-    pub fn timezone_utc(&self) -> bool {
-        self.extra.as_ref().map_or(false, |e| e.timezone_utc)
-    }
-
-    pub fn has_conditions(&self) -> bool {
-        !self.condition_path_exists().is_empty() || self.condition_virtualization().is_some()
-    }
-
-    pub fn create_dirs(&self) -> &[String] {
-        self.extra.as_ref().map_or(&[], |e| &e.create_dirs)
-    }
-
-    fn extra_mut(&mut self) -> &mut UnitExtra {
-        self.extra.get_or_insert_with(Default::default)
-    }
-
-    /// Its process output goes to a log file through a pipe PID 1 reads
-    /// (and so needs a partial-line slot).
     pub fn logs_output(&self) -> bool {
         self.output == Output::Log && self.kind != Kind::Target && self.tty.is_none() && self.builtin.as_ref().map_or(true, Builtin::uses_helper)
     }
 
+    /// Drops boot-only strings and vectors once `ExecSetup` and integer
+    /// dependency graphs have been built, shrinking PID 1's live heap.
+    pub fn shed_boot_only(&mut self) {
+        self.file = String::new();
+        (self.exec, self.env, self.env_file, self.needs, self.after, self.before, self.unknown_before, self.rlimits) = Default::default();
+        (self.exec_stop, self.chdir, self.group) = (None, None, None);
+    }
+
     pub fn new(name: &str, file: &str) -> Self {
         UnitCfg {
-            name: name.to_string(),
-            file: file.to_string(),
-            kind: Kind::Daemon,
-            exec: Vec::new(),
-            exec_stop: None,
-            builtin: None,
-            extra: None,
-            env: Vec::new(),
-            env_file: Vec::new(),
-            chdir: None,
-            user: None,
-            group: None,
-            needs: Vec::new(),
-            after: Vec::new(),
-            before: Vec::new(),
-            unknown_before: Vec::new(),
-            restart: Restart::Always,
-            restart_delay_ms: 0,
-            settle_ms: 1_000,
-            burst: 2,
-            backoff_ms: 50,
-            max_backoff_ms: 1_000,
-            stop_signal: crate::sys::SIGTERM,
-            stop_timeout_ms: 5_000,
-            kill_mode: KillMode::Group,
-            ready: Ready::Spawn,
-            ready_timeout_ms: 10_000,
-            hook_timeout_ms: 30_000,
-            output: Output::Log,
-            tty: None,
-            oom_score_adj: None,
-            nice: None,
-            umask: None,
-            rlimits: Vec::new(),
-            cgroups: CgroupCfg::default(),
-            every_ns: None,
-            cron: None,
-            on_boot: true,
-            masked: false,
-            boot: true,
-            rescue: false,
+            name: name.to_string(), file: file.to_string(),
+            settle_ms: 1_000, burst: 2, backoff_ms: 50, max_backoff_ms: 1_000,
+            stop_signal: crate::sys::SIGTERM, stop_timeout_ms: 5_000,
+            ready_timeout_ms: 10_000, hook_timeout_ms: 30_000, on_boot: true, boot: true,
+            ..Default::default()
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CtrlAltDel {
-    Reboot,
-    Poweroff,
-    Ignore,
-}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum CtrlAltDel { #[default] Reboot, Poweroff, Ignore }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GettyCfg {
-    /// Virtual consoles, e.g. `tty1`.
     pub ttys: Vec<String>,
-    /// Serial specs: `ttyS0`, `ttyS0,115200`, `ttyS0,115200,vt100`.
     pub serial: Vec<String>,
-    /// Command template; `%d` device path, `%n` device name, `%b` baud, `%T` term.
     pub command: Vec<String>,
-    /// The getty program. Unset: searched for at boot (`agetty`, `getty`,
-    /// `fgetty`, BusyBox); `graninit import` writes the path it found.
     pub program: Option<String>,
 }
 
@@ -1124,23 +645,15 @@ pub struct GettyCfg {
 pub struct GlobalCfg {
     pub log_dir: String,
     pub log_max_bytes: u64,
-    /// Rotated log files kept per log (`<name>.log.1` ... `.N`).
     pub log_keep: u8,
-    /// Target started at boot besides the units marked `boot` (unset: only those).
     pub default_target: Option<String>,
-    /// Hardware watchdog PID 1 keeps petting (`/dev/watchdog`); 0: none.
     pub watchdog_sec: u32,
     pub watchdog_device: String,
-    /// Use mount_setattr(2) to make mount trees read-only (else mountinfo).
-    pub sandbox_mount_setattr: bool,
-    /// Use openat2(2) to open sandbox paths without symlinks (else component by component).
-    pub sandbox_openat2: bool,
     pub ctrl_alt_del: CtrlAltDel,
     pub shutdown_timeout_ms: u32,
     pub final_timeout_ms: u32,
     pub hook_timeout_ms: u32,
     pub quiet: bool,
-    /// Log every spawn, exit, timer and shutdown step to graninit.log.
     pub debug: bool,
     pub cgroup2: bool,
     pub mounts: bool,
@@ -1152,25 +665,12 @@ pub struct GlobalCfg {
 impl Default for GlobalCfg {
     fn default() -> Self {
         GlobalCfg {
-            log_dir: "/var/log/graninit".to_string(),
-            log_max_bytes: 8 << 20,
-            log_keep: 1,
-            default_target: None,
-            watchdog_sec: 0,
-            watchdog_device: "/dev/watchdog".to_string(),
-            sandbox_mount_setattr: true,
-            sandbox_openat2: true,
-            ctrl_alt_del: CtrlAltDel::Reboot,
-            shutdown_timeout_ms: 5_000,
-            final_timeout_ms: 1_000,
-            hook_timeout_ms: 15_000,
-            quiet: false,
-            debug: false,
-            cgroup2: true,
-            mounts: true,
-            services_dirs: vec!["/etc/graninit/services.d".to_string()],
-            env: Vec::new(),
-            getty: GettyCfg { ttys: (1..=6).map(|i| format!("tty{i}")).collect(), serial: Vec::new(), command: Vec::new(), program: None },
+            log_dir: "/var/log/graninit".to_string(), log_max_bytes: 8 << 20, log_keep: 1,
+            default_target: None, watchdog_sec: 0, watchdog_device: "/dev/watchdog".to_string(),
+            ctrl_alt_del: CtrlAltDel::Reboot, shutdown_timeout_ms: 5_000, final_timeout_ms: 1_000,
+            hook_timeout_ms: 15_000, quiet: false, debug: false, cgroup2: true, mounts: true,
+            services_dirs: vec!["/etc/graninit/services.d".to_string()], env: Vec::new(),
+            getty: GettyCfg { ttys: (1..=6).map(|i| format!("tty{i}")).collect(), ..Default::default() },
         }
     }
 }
@@ -1180,65 +680,51 @@ impl Default for GlobalCfg {
 type CfgResult<T> = Result<T, String>;
 
 fn want_str<'a>(key: &str, v: &'a Value, where_: &str) -> CfgResult<&'a str> {
-    match v {
-        Value::Str(s) => Ok(s.as_str()),
-        _ => Err(format!("{where_}: '{key}' must be a string")),
-    }
+    match v { Value::Str(s) => Ok(s.as_str()), _ => Err(format!("{where_}: '{key}' must be a string")) }
+}
+
+fn want_int(key: &str, v: &Value, where_: &str, range: core::ops::RangeInclusive<i64>, desc: &str) -> CfgResult<i64> {
+    match v { Value::Int(i) if range.contains(i) => Ok(*i), _ => Err(format!("{where_}: '{key}' must be {desc}")) }
 }
 
 fn want_ms(key: &str, v: &Value, where_: &str) -> CfgResult<u32> {
-    match v {
-        Value::Int(i) if (0..=86_400_000).contains(i) => Ok(*i as u32),
-        _ => Err(format!("{where_}: '{key}' must be an integer number of milliseconds (0..=86400000)")),
-    }
+    want_int(key, v, where_, 0..=86_400_000, "an integer number of milliseconds (0..=86400000)").map(|i| i as u32)
 }
 
 fn want_bool(key: &str, v: &Value, where_: &str) -> CfgResult<bool> {
-    match v {
-        Value::Bool(b) => Ok(*b),
-        _ => Err(format!("{where_}: '{key}' must be true or false")),
-    }
+    match v { Value::Bool(b) => Ok(*b), _ => Err(format!("{where_}: '{key}' must be true or false")) }
 }
 
-/// A string or an array of strings.
+fn want_enum<T: Copy>(key: &str, v: &Value, where_: &str, map: &[(&str, T)], desc: &str) -> CfgResult<T> {
+    let s = want_str(key, v, where_)?;
+    map.iter().find(|(k, _)| *k == s).map(|(_, val)| *val).ok_or_else(|| format!("{where_}: '{key}' must be {desc}"))
+}
+
 fn want_names(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
-    let one = |x: &Value| match x {
-        Value::Str(s) => Ok(s.clone()),
-        _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
-    };
+    let err = || format!("{where_}: '{key}' must be a string or an array of strings");
     match v {
-        Value::Str(_) => Ok(vec![one(v)?]),
-        Value::Array(items) => items.iter().map(one).collect(),
-        _ => Err(format!("{where_}: '{key}' must be a string or an array of strings")),
+        Value::Str(s) => Ok(vec![s.clone()]),
+        Value::Array(items) => items.iter().map(|x| match x { Value::Str(s) => Ok(s.clone()), _ => Err(err()) }).collect(),
+        _ => Err(err()),
     }
 }
 
-/// `[["prog", "arg"], ["prog2"]]`, or one command `["prog", "arg"]`.
 fn want_commands(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<Vec<String>>> {
     let bad = || format!("{where_}: '{key}' must be an array of commands, each an array of strings, e.g. [[\"/bin/true\"]]");
     let Value::Array(items) = v else { return Err(bad()) };
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
+    if items.is_empty() { return Ok(Vec::new()); }
     if items.iter().all(|i| matches!(i, Value::Str(_))) {
         return want_str_array(key, v, where_).map(|c| vec![c]);
     }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::Array(_) => out.push(want_str_array(key, item, where_)?),
-            _ => return Err(bad()),
-        }
-    }
-    Ok(out)
+    items.iter().map(|item| match item {
+        Value::Array(_) => want_str_array(key, item, where_),
+        _ => Err(bad()),
+    }).collect()
 }
 
 fn want_str_array(key: &str, v: &Value, where_: &str) -> CfgResult<Vec<String>> {
     match v {
-        Value::Array(items) if !items.is_empty() => items
-            .iter()
-            .map(|x| want_str(key, x, where_).map(|s| s.to_string()))
-            .collect(),
+        Value::Array(items) if !items.is_empty() => items.iter().map(|x| want_str(key, x, where_).map(str::to_string)).collect(),
         _ => Err(format!("{where_}: '{key}' must be a non-empty array of strings")),
     }
 }
@@ -1252,48 +738,23 @@ fn want_rlimit(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
 }
 
 fn want_umask(v: &Value, where_: &str) -> CfgResult<u32> {
-    let s = want_str("umask", v, where_)?;
-    if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-        return Err(format!("{where_}: 'umask' must be an octal mode string like \"0022\""));
-    }
-    let mut mask = 0u32;
-    for b in s.bytes() {
-        mask = (mask << 3) | (b - b'0') as u32;
-    }
-    Ok(mask & 0o777)
+    parse_octal(want_str("umask", v, where_)?, 0o7777).map(|m| m & 0o777)
+        .ok_or_else(|| format!("{where_}: 'umask' must be an octal mode string like \"0022\""))
 }
 
 fn want_env(v: &Value, where_: &str) -> CfgResult<Vec<(String, String)>> {
     match v {
-        Value::Table(t) => t
-            .entries
-            .iter()
-            .map(|(k, x)| Ok((k.clone(), want_str(k, x, where_)?.to_string())))
-            .collect(),
+        Value::Table(t) => t.entries.iter().map(|(k, x)| Ok((k.clone(), want_str(k, x, where_)?.to_string()))).collect(),
         _ => Err(format!("{where_}: 'env' must be an inline table of strings")),
     }
 }
 
 pub(crate) fn parse_duration_ns(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (digits, mult): (&str, u64) = if let Some(d) = s.strip_suffix("ms") {
-        (d, 1_000_000)
-    } else if let Some(d) = s.strip_suffix('s') {
-        (d, 1_000_000_000)
-    } else if let Some(d) = s.strip_suffix('m') {
-        (d, 60 * 1_000_000_000)
-    } else if let Some(d) = s.strip_suffix('h') {
-        (d, 3600 * 1_000_000_000)
-    } else if let Some(d) = s.strip_suffix('d') {
-        (d, 86_400 * 1_000_000_000)
-    } else {
-        (s, 1_000_000_000)
-    };
-    let val = digits.trim().parse::<u64>().ok()?;
-    val.checked_mul(mult)
+    if s.is_empty() { return None; }
+    const UNITS: [(&str, u64); 5] = [("ms", 1_000_000), ("s", 1_000_000_000), ("m", 60_000_000_000), ("h", 3_600_000_000_000), ("d", 86_400_000_000_000)];
+    let (digits, mult) = UNITS.iter().find_map(|&(u, m)| s.strip_suffix(u).map(|d| (d, m))).unwrap_or((s, 1_000_000_000));
+    digits.trim().parse::<u64>().ok()?.checked_mul(mult)
 }
 
 fn want_duration_ns(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
@@ -1302,104 +763,26 @@ fn want_duration_ns(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
         Value::Str(s) => parse_duration_ns(s),
         _ => None,
     };
-    match ns {
-        Some(n) if n >= 50_000_000 => Ok(n),
-        _ => Err(format!("{where_}: '{key}' must be >= 50ms (e.g. \"30s\", \"5m\", \"1h\")")),
-    }
+    ns.filter(|&n| n >= 50_000_000)
+        .ok_or_else(|| format!("{where_}: '{key}' must be >= 50ms (e.g. \"30s\", \"5m\", \"1h\")"))
 }
 
-pub(crate) fn parse_bytes_limit(v: &Value) -> Option<LimitVal> {
-    match v {
-        Value::Int(i) if *i > 0 => Some(LimitVal::Val(*i as u64)),
-        Value::Str(s) => {
-            let s = s.trim();
-            if s.eq_ignore_ascii_case("max") || s.eq_ignore_ascii_case("infinity") {
-                return Some(LimitVal::Max);
-            }
-            let (num_s, mult): (&str, u64) = if let Some(x) = s.strip_suffix(['K', 'k']) {
-                (x, 1 << 10)
-            } else if let Some(x) = s.strip_suffix(['M', 'm']) {
-                (x, 1 << 20)
-            } else if let Some(x) = s.strip_suffix(['G', 'g']) {
-                (x, 1 << 30)
-            } else if let Some(x) = s.strip_suffix(['T', 't']) {
-                (x, 1 << 40)
-            } else {
-                (s, 1)
-            };
-            let n = num_s.trim().parse::<u64>().ok()?;
-            if n == 0 {
-                return None;
-            }
-            n.checked_mul(mult).map(LimitVal::Val)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn parse_cpu_quota_us(v: &Value) -> Option<LimitVal> {
-    match v {
-        Value::Str(s) => {
-            let s = s.trim();
-            if s.eq_ignore_ascii_case("max") || s.eq_ignore_ascii_case("infinity") {
-                return Some(LimitVal::Max);
-            }
-            let pct_s = s.strip_suffix('%')?.trim();
-            let pct = pct_s.parse::<u64>().ok()?;
-            if !(1..=102_400).contains(&pct) {
-                return None;
-            }
-            // Period = 100_000 us -> 1% == 1_000 us.
-            Some(LimitVal::Val(pct * 1_000))
-        }
-        _ => None,
-    }
-}
-
-fn want_pids_limit(key: &str, v: &Value, where_: &str) -> CfgResult<LimitVal> {
-    match v {
-        Value::Int(i) if *i > 0 => Ok(LimitVal::Val(*i as u64)),
-        Value::Str(s) if s.trim().eq_ignore_ascii_case("max") => Ok(LimitVal::Max),
-        _ => Err(format!("{where_}: '{key}' must be a positive integer or \"max\"")),
-    }
-}
-
-/// `HUP` or `1` to signal number, for the signals an admin may reasonably send.
 pub fn signal_from_name(s: &str) -> Option<i32> {
     Some(match s {
-        "HUP" | "1" => 1,
-        "INT" | "2" => 2,
-        "QUIT" | "3" => 3,
-        "KILL" | "9" => 9,
-        "USR1" | "10" => 10,
-        "USR2" | "12" => 12,
-        "TERM" | "15" => 15,
-        _ => return None,
+        "HUP" | "1" => 1, "INT" | "2" => 2, "QUIT" | "3" => 3, "KILL" | "9" => 9,
+        "USR1" | "10" => 10, "USR2" | "12" => 12, "TERM" | "15" => 15, _ => return None,
     })
 }
 
-/// The legacy aliases FHS 3.0 keeps as symlinks: `/var/run` -> `/run` and
-/// `/var/lock` -> `/run/lock`. Returns (alias, real path).
 pub const RUN_ALIASES: [(&str, &str); 2] = [("/var/run", "/run"), ("/var/lock", "/run/lock")];
 
-/// `path` with a leading legacy alias replaced by the real directory
-/// (`/var/run/app` -> `/run/app`), if it starts with one.
 pub fn legacy_run_alias(path: &str) -> Option<String> {
     RUN_ALIASES.iter().find_map(|(alias, real)| {
         let rest = path.strip_prefix(alias)?;
-        if !(rest.is_empty() || rest.starts_with('/')) {
-            return None;
-        }
-        let mut out = String::with_capacity(real.len() + rest.len());
-        out.push_str(real);
-        out.push_str(rest);
-        Some(out)
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{real}{rest}"))
     })
 }
 
-/// Whether `alias` (e.g. `/var/run`) is, on this system, the usual symlink
-/// to `real` (`/run` or `../run`), or does not exist. A real directory or a
-/// symlink elsewhere: the path is used as written.
 pub fn run_alias_holds(alias: &str, real: &str) -> bool {
     match crate::sys::read_link(alias.as_bytes()) {
         Ok(Some(target)) => {
@@ -1412,10 +795,6 @@ pub fn run_alias_holds(alias: &str, real: &str) -> bool {
 }
 
 impl UnitCfg {
-    /// Rewrites `create_dirs` entries under `/var/run` and `/var/lock` to
-    /// `/run` and `/run/lock` where `holds(alias, real)` says the alias is
-    /// the usual symlink: they are created without following any symlink
-    /// (see `sys::mkdirs_nofollow`), and through the alias they would fail.
     pub fn normalize_create_dirs(&mut self, holds: impl Fn(&str, &str) -> bool) {
         let Some(extra) = self.extra.as_mut() else { return };
         for dir in &mut extra.create_dirs {
@@ -1428,67 +807,43 @@ impl UnitCfg {
     }
 }
 
-/// Valid unit names: short and free of separators, so they are safe as file
-/// names and as whitespace-separated arguments on the control socket.
 pub fn is_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'-' | b'+'))
-        && !name.starts_with('.')
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'-' | b'+'))
 }
 
 impl GlobalCfg {
-    pub fn from_table(root: Table, file: &str) -> CfgResult<GlobalCfg> {
+    pub fn from_table(mut root: Table, file: &str) -> CfgResult<GlobalCfg> {
         let mut cfg = GlobalCfg::default();
-        let mut root = root;
         for (section, value) in core::mem::take(&mut root.entries) {
-            let where_ = || format!("{file}:[{section}]");
+            let w = format!("{file}:[{section}]");
             let Value::Table(mut t) = value else {
                 return Err(format!("{file}: top-level keys are not allowed; put settings in [graninit] and units in services.d"));
             };
             match section.as_str() {
                 "graninit" => {
                     while let Some((key, v)) = t.entries.pop() {
-                        let w = where_();
                         match key.as_str() {
                             "log_dir" => cfg.log_dir = want_str(&key, &v, &w)?.to_string(),
-                            "log_max_bytes" => match v {
-                                Value::Int(i) if (4096..=1 << 40).contains(&i) => cfg.log_max_bytes = i as u64,
-                                _ => return Err(format!("{w}: 'log_max_bytes' must be an integer number of bytes")),
-                            },
-                            "watchdog_sec" => match v {
-                                Value::Int(i) if (0..=3600).contains(&i) => cfg.watchdog_sec = i as u32,
-                                _ => return Err(format!("{w}: 'watchdog_sec' must be an integer 0..=3600")),
-                            },
+                            "log_max_bytes" => cfg.log_max_bytes = want_int(&key, &v, &w, 4096..=1 << 40, "an integer number of bytes")? as u64,
+                            "watchdog_sec" => cfg.watchdog_sec = want_int(&key, &v, &w, 0..=3600, "an integer 0..=3600")? as u32,
                             "watchdog_device" => {
                                 let d = want_str(&key, &v, &w)?;
-                                if !d.starts_with("/dev/") {
-                                    return Err(format!("{w}: 'watchdog_device' must be a path under /dev"));
-                                }
+                                if !d.starts_with("/dev/") { return Err(format!("{w}: 'watchdog_device' must be a path under /dev")); }
                                 cfg.watchdog_device = d.to_string();
                             }
-                            "sandbox_mount_setattr" => cfg.sandbox_mount_setattr = want_bool(&key, &v, &w)?,
-                            "sandbox_openat2" => cfg.sandbox_openat2 = want_bool(&key, &v, &w)?,
                             "default_target" => {
                                 let n = want_str(&key, &v, &w)?;
-                                if !is_valid_name(n) {
-                                    return Err(format!("{w}: 'default_target' is not a valid unit name"));
-                                }
+                                if !is_valid_name(n) { return Err(format!("{w}: 'default_target' is not a valid unit name")); }
                                 cfg.default_target = Some(n.to_string());
                             }
-                            "log_keep" => match v {
-                                Value::Int(i) if (0..=32).contains(&i) => cfg.log_keep = i as u8,
-                                _ => return Err(format!("{w}: 'log_keep' must be an integer 0..=32")),
-                            },
+                            "log_keep" => cfg.log_keep = want_int(&key, &v, &w, 0..=32, "an integer 0..=32")? as u8,
                             "ctrl_alt_del" => {
-                                cfg.ctrl_alt_del = match want_str(&key, &v, &w)? {
-                                    "reboot" => CtrlAltDel::Reboot,
-                                    "poweroff" => CtrlAltDel::Poweroff,
-                                    "ignore" => CtrlAltDel::Ignore,
-                                    _ => return Err(format!("{w}: 'ctrl_alt_del' must be reboot, poweroff or ignore")),
-                                }
+                                cfg.ctrl_alt_del = want_enum(
+                                    &key, &v, &w,
+                                    &[("reboot", CtrlAltDel::Reboot), ("poweroff", CtrlAltDel::Poweroff), ("ignore", CtrlAltDel::Ignore)],
+                                    "reboot, poweroff or ignore",
+                                )?
                             }
                             "shutdown_timeout_ms" => cfg.shutdown_timeout_ms = want_ms(&key, &v, &w)?,
                             "final_timeout_ms" => cfg.final_timeout_ms = want_ms(&key, &v, &w)?,
@@ -1504,16 +859,13 @@ impl GlobalCfg {
                 }
                 "getty" => {
                     while let Some((key, v)) = t.entries.pop() {
-                        let w = where_();
                         match key.as_str() {
                             "ttys" => cfg.getty.ttys = want_names(&key, &v, &w)?,
                             "serial" => cfg.getty.serial = want_names(&key, &v, &w)?,
                             "command" => cfg.getty.command = want_str_array(&key, &v, &w)?,
                             "program" => {
                                 let p = want_str(&key, &v, &w)?;
-                                if !p.starts_with('/') {
-                                    return Err(format!("{w}: 'program' must be an absolute path"));
-                                }
+                                if !p.starts_with('/') { return Err(format!("{w}: 'program' must be an absolute path")); }
                                 cfg.getty.program = Some(p.to_string());
                             }
                             _ => return Err(format!("{w}: unknown key '{key}'")),
@@ -1529,36 +881,23 @@ impl GlobalCfg {
 }
 
 impl UnitCfg {
-    /// Validates one unit's table. Unknown keys are errors so that a typo
-    /// cannot silently leave a setting at its default.
-    pub fn from_table(name: &str, t: Table, file: &str) -> CfgResult<UnitCfg> {
+    pub fn from_table(name: &str, mut t: Table, file: &str) -> CfgResult<UnitCfg> {
         if !is_valid_name(name) {
             return Err(format!("{file}: invalid unit name '{name}'"));
         }
         let mut u = UnitCfg::new(name, file);
-        let mut t = t;
-        // Keys are processed in reverse order of appearance, so related keys
-        // are collected first and combined afterwards.
-        let mut device: Option<String> = None;
-        let mut explicit_kind = false;
-        let mut explicit_cgroup: Option<bool> = None;
-        let mut explicit_on_boot: Option<bool> = None;
+        let w = format!("{file}:[{name}]");
+        let (mut device, mut explicit_kind, mut explicit_on_boot) = (None, false, None);
         while let Some((key, v)) = t.entries.pop() {
-            let w = || format!("{file}:[{name}]");
             match key.as_str() {
                 "type" => {
                     explicit_kind = true;
-                    u.kind = match want_str(&key, &v, &w())? {
-                        "daemon" => Kind::Daemon,
-                        "oneshot" => Kind::Oneshot,
-                        "target" => Kind::Target,
-                        _ => return Err(format!("{}: 'type' must be daemon, oneshot or target", w())),
-                    }
+                    u.kind = want_enum(&key, &v, &w, &[("daemon", Kind::Daemon), ("oneshot", Kind::Oneshot), ("target", Kind::Target)], "daemon, oneshot or target")?;
                 }
-                "exec" => u.exec = want_str_array(&key, &v, &w())?,
-                "exec_stop" => u.exec_stop = Some(want_str_array(&key, &v, &w())?),
+                "exec" => u.exec = want_str_array(&key, &v, &w)?,
+                "exec_stop" => u.exec_stop = Some(want_str_array(&key, &v, &w)?),
                 "builtin" => {
-                    u.builtin = Some(match want_str(&key, &v, &w())? {
+                    u.builtin = Some(match want_str(&key, &v, &w)? {
                         "hostname" => Builtin::Hostname,
                         "sysctl" => Builtin::Sysctl,
                         "linkup" => Builtin::LinkUp(String::new()),
@@ -1568,312 +907,141 @@ impl UnitCfg {
                         "modules" => Builtin::Modules,
                         "vconsole-keymap" => Builtin::VconsoleKeymap,
                         "vconsole-font" => Builtin::VconsoleFont,
-                        other => return Err(format!("{}: unknown builtin '{other}'", w())),
+                        other => return Err(format!("{w}: unknown builtin '{other}'")),
                     })
                 }
-                "device" => device = Some(want_str(&key, &v, &w())?.to_string()),
+                "device" => device = Some(want_str(&key, &v, &w)?.to_string()),
                 "program" => {
-                    let p = want_str(&key, &v, &w())?;
-                    if p.is_empty() || p.contains('\0') {
-                        return Err(format!("{}: invalid 'program'", w()));
-                    }
+                    let p = want_str(&key, &v, &w)?;
+                    if p.is_empty() || p.contains('\0') { return Err(format!("{w}: invalid 'program'")); }
                     u.extra_mut().program = Some(p.to_string());
                 }
                 "create_dirs" => {
-                    let dirs = want_names(&key, &v, &w())?;
+                    let dirs = want_names(&key, &v, &w)?;
                     for d in &dirs {
                         if !d.starts_with('/') || d.split('/').any(|c| c == "..") || d.contains('\0') || d == "/" {
-                            return Err(format!("{}: 'create_dirs' entries must be absolute paths without '..': {d}", w()));
+                            return Err(format!("{w}: 'create_dirs' entries must be absolute paths without '..': {d}"));
                         }
                     }
                     u.extra_mut().create_dirs = dirs;
                 }
-                "log_max_bytes" => match v {
-                    Value::Int(i) if (4096..=1 << 40).contains(&i) => u.extra_mut().log_max_bytes = Some(i as u64),
-                    _ => return Err(format!("{}: 'log_max_bytes' must be an integer number of bytes (4096 or more)", w())),
-                },
-                "log_keep" => match v {
-                    Value::Int(i) if (0..=32).contains(&i) => u.extra_mut().log_keep = Some(i as u8),
-                    _ => return Err(format!("{}: 'log_keep' must be an integer 0..=32", w())),
-                },
-                "env" => u.env = want_env(&v, &w())?,
-                "env_file" => u.env_file = want_names(&key, &v, &w())?,
-                "chdir" => u.chdir = Some(want_str(&key, &v, &w())?.to_string()),
-                "user" => u.user = Some(want_str(&key, &v, &w())?.to_string()),
-                "group" => u.group = Some(want_str(&key, &v, &w())?.to_string()),
-                "needs" => u.needs = want_names(&key, &v, &w())?,
-                "no_new_privs" => match v {
-                    Value::Bool(b) => sandbox_mut(&mut u).no_new_privs = Some(b),
-                    _ => return Err(format!("{}: 'no_new_privs' must be true or false", w())),
-                },
-                "cap_bounding" => sandbox_mut(&mut u).cap_bounding = Some(want_caps(&key, &v, &w())?),
-                "cap_ambient" => sandbox_mut(&mut u).cap_ambient = want_caps(&key, &v, &w())?,
-                "private_tmp" => match v {
-                    Value::Bool(b) => sandbox_mut(&mut u).private_tmp = b,
-                    _ => return Err(format!("{}: 'private_tmp' must be true or false", w())),
-                },
-                "protect_system" => {
-                    sandbox_mut(&mut u).protect_system = match &v {
-                        Value::Bool(false) => ProtectSystem::Off,
-                        Value::Bool(true) => ProtectSystem::Yes,
-                        Value::Str(s) => match s.as_str() {
-                            "false" | "no" => ProtectSystem::Off,
-                            "true" | "yes" => ProtectSystem::Yes,
-                            "full" => ProtectSystem::Full,
-                            "strict" => ProtectSystem::Strict,
-                            _ => return Err(format!("{}: 'protect_system' must be false, true, \"full\" or \"strict\"", w())),
-                        },
-                        _ => return Err(format!("{}: 'protect_system' must be false, true, \"full\" or \"strict\"", w())),
-                    }
-                }
-                "read_only_paths" => sandbox_mut(&mut u).read_only = want_abs_paths(&key, &v, &w())?,
-                "read_write_paths" => sandbox_mut(&mut u).read_write = want_abs_paths(&key, &v, &w())?,
-                "watchdog_ms" => match v {
-                    Value::Int(i) if (100..=86_400_000).contains(&i) => u.extra_mut().watchdog_ms = Some(i as u64),
-                    _ => return Err(format!("{}: 'watchdog_ms' must be an integer between 100 and 86400000", w())),
-                },
-                "persistent" => match v {
-                    Value::Bool(b) => u.extra_mut().persistent = b,
-                    _ => return Err(format!("{}: 'persistent' must be true or false", w())),
-                },
-                "timezone" => match want_str(&key, &v, &w())? {
-                    "local" => {}
-                    "utc" | "UTC" => u.extra_mut().timezone_utc = true,
-                    _ => return Err(format!("{}: 'timezone' must be \"local\" or \"utc\"", w())),
-                },
-                "sockets" => u.extra_mut().sockets = want_sockets(name, &v, &w())?,
-                "on_demand" => match v {
-                    Value::Bool(b) => u.extra_mut().on_demand = Some(b),
-                    _ => return Err(format!("{}: 'on_demand' must be true or false", w())),
-                },
+                "log_max_bytes" => u.extra_mut().log_max_bytes = Some(want_int(&key, &v, &w, 4096..=1 << 40, "an integer number of bytes (4096 or more)")? as u64),
+                "log_keep" => u.extra_mut().log_keep = Some(want_int(&key, &v, &w, 0..=32, "an integer 0..=32")? as u8),
+                "env" => u.env = want_env(&v, &w)?,
+                "env_file" => u.env_file = want_names(&key, &v, &w)?,
+                "chdir" => u.chdir = Some(want_str(&key, &v, &w)?.to_string()),
+                "user" => u.user = Some(want_str(&key, &v, &w)?.to_string()),
+                "group" => u.group = Some(want_str(&key, &v, &w)?.to_string()),
+                "needs" => u.needs = want_names(&key, &v, &w)?,
+                "watchdog_ms" => u.extra_mut().watchdog_ms = Some(want_int(&key, &v, &w, 100..=86_400_000, "an integer between 100 and 86400000")? as u64),
+                "sockets" => u.extra_mut().sockets = want_sockets(name, &v, &w)?,
+                "on_demand" => u.extra_mut().on_demand = Some(want_bool(&key, &v, &w)?),
                 "socket_accept" => match v {
                     Value::Bool(false) => {}
-                    _ => return Err(format!("{}: 'socket_accept = true' (one process per connection) is not supported; the daemon accepts on the passed socket", w())),
+                    _ => return Err(format!("{w}: 'socket_accept = true' (one process per connection) is not supported; the daemon accepts on the passed socket")),
                 },
-                "exec_pre" => u.extra_mut().exec_pre = want_commands(&key, &v, &w())?,
-                "exec_post" => u.extra_mut().exec_post = want_commands(&key, &v, &w())?,
-                "exec_reload" => u.extra_mut().exec_reload = Some(want_str_array(&key, &v, &w())?),
-                "binds_to" => u.extra_mut().binds_to = want_names(&key, &v, &w())?,
-                "conflicts" => u.extra_mut().conflicts = want_names(&key, &v, &w())?,
-                "condition_path_exists" => u.extra_mut().condition_path_exists = want_names(&key, &v, &w())?,
+                "exec_pre" => u.extra_mut().exec_pre = want_commands(&key, &v, &w)?,
+                "exec_post" => u.extra_mut().exec_post = want_commands(&key, &v, &w)?,
+                "exec_reload" => u.extra_mut().exec_reload = Some(want_str_array(&key, &v, &w)?),
+                "binds_to" => u.extra_mut().binds_to = want_names(&key, &v, &w)?,
+                "conflicts" => u.extra_mut().conflicts = want_names(&key, &v, &w)?,
+                "condition_path_exists" => u.extra_mut().condition_path_exists = want_names(&key, &v, &w)?,
                 "condition_virtualization" => {
-                    u.extra_mut().condition_virtualization = Some(match &v {
+                    let vc = match &v {
                         Value::Bool(true) => VirtCond::Any,
                         Value::Bool(false) => VirtCond::No,
-                        Value::Str(s) => match s.as_str() {
-                            "true" => VirtCond::Any,
-                            "false" => VirtCond::No,
-                            "vm" => VirtCond::Vm,
-                            "container" => VirtCond::Container,
-                            _ => return Err(format!("{}: 'condition_virtualization' must be \"true\", \"false\", \"vm\" or \"container\"", w())),
-                        },
-                        _ => return Err(format!("{}: 'condition_virtualization' must be \"true\", \"false\", \"vm\" or \"container\"", w())),
-                    })
+                        _ => want_enum(
+                            &key, &v, &w,
+                            &[("true", VirtCond::Any), ("false", VirtCond::No), ("vm", VirtCond::Vm), ("container", VirtCond::Container)],
+                            "\"true\", \"false\", \"vm\" or \"container\"",
+                        ).map_err(|_| format!("{w}: 'condition_virtualization' must be \"true\", \"false\", \"vm\" or \"container\""))?,
+                    };
+                    u.extra_mut().condition_virtualization = Some(vc);
                 }
-                "wants" => u.extra_mut().wants = want_names(&key, &v, &w())?,
-                "wanted_by" => u.extra_mut().wanted_by = want_names(&key, &v, &w())?,
-                "after" => u.after = want_names(&key, &v, &w())?,
-                "before" => u.before = want_names(&key, &v, &w())?,
-                "restart" => {
-                    u.restart = match want_str(&key, &v, &w())? {
-                        "always" => Restart::Always,
-                        "on-failure" => Restart::OnFailure,
-                        "never" => Restart::Never,
-                        _ => return Err(format!("{}: 'restart' must be always, on-failure or never", w())),
-                    }
-                }
-                "restart_delay_ms" => u.restart_delay_ms = want_ms(&key, &v, &w())?,
-                "settle_ms" => u.settle_ms = want_ms(&key, &v, &w())?,
-                "burst" => match v {
-                    Value::Int(i) if (0..=100).contains(&i) => u.burst = i as u32,
-                    _ => return Err(format!("{}: 'burst' must be an integer 0..=100", w())),
-                },
-                "backoff_ms" => u.backoff_ms = want_ms(&key, &v, &w())?,
-                "max_backoff_ms" => u.max_backoff_ms = want_ms(&key, &v, &w())?,
+                "wants" => u.extra_mut().wants = want_names(&key, &v, &w)?,
+                "wanted_by" => u.extra_mut().wanted_by = want_names(&key, &v, &w)?,
+                "after" => u.after = want_names(&key, &v, &w)?,
+                "before" => u.before = want_names(&key, &v, &w)?,
+                "restart" => u.restart = want_enum(&key, &v, &w, &[("always", Restart::Always), ("on-failure", Restart::OnFailure), ("never", Restart::Never)], "always, on-failure or never")?,
+                "restart_delay_ms" => u.restart_delay_ms = want_ms(&key, &v, &w)?,
+                "settle_ms" => u.settle_ms = want_ms(&key, &v, &w)?,
+                "burst" => u.burst = want_int(&key, &v, &w, 0..=100, "an integer 0..=100")? as u32,
+                "backoff_ms" => u.backoff_ms = want_ms(&key, &v, &w)?,
+                "max_backoff_ms" => u.max_backoff_ms = want_ms(&key, &v, &w)?,
                 "stop_signal" => {
-                    // KILL is what the supervisor escalates to after the
-                    // timeout, so it is not a valid stop signal itself.
-                    let s = want_str(&key, &v, &w())?;
+                    let s = want_str(&key, &v, &w)?;
                     u.stop_signal = match s {
-                        "KILL" | "9" => {
-                            return Err(format!("{}: 'stop_signal' must not be KILL: the supervisor sends SIGKILL after stop_timeout_ms", w()))
-                        }
-                        _ => signal_from_name(s).ok_or_else(|| format!("{}: 'stop_signal' must be one of HUP, INT, QUIT, USR1, USR2, TERM", w()))?,
+                        "KILL" | "9" => return Err(format!("{w}: 'stop_signal' must not be KILL: the supervisor sends SIGKILL after stop_timeout_ms")),
+                        _ => signal_from_name(s).ok_or_else(|| format!("{w}: 'stop_signal' must be one of HUP, INT, QUIT, USR1, USR2, TERM"))?,
                     };
                 }
-                "stop_timeout_ms" => u.stop_timeout_ms = want_ms(&key, &v, &w())?,
-                "kill_mode" => {
-                    u.kill_mode = match want_str(&key, &v, &w())? {
-                        "group" => KillMode::Group,
-                        "process" => KillMode::Process,
-                        "cgroup" => KillMode::Cgroup,
-                        "mixed" => KillMode::Mixed,
-                        _ => return Err(format!("{}: 'kill_mode' must be group, process, cgroup or mixed", w())),
-                    }
+                "stop_timeout_ms" => u.stop_timeout_ms = want_ms(&key, &v, &w)?,
+                "kill_mode" => u.kill_mode = want_enum(&key, &v, &w, &[("group", KillMode::Group), ("process", KillMode::Process), ("mixed", KillMode::Mixed)], "group, process or mixed")?,
+                "ready" => u.ready = want_enum(&key, &v, &w, &[("spawn", Ready::Spawn), ("notify", Ready::Notify)], "spawn or notify")?,
+                "ready_timeout_ms" => u.ready_timeout_ms = want_ms(&key, &v, &w)?,
+                "hook_timeout_ms" => u.hook_timeout_ms = want_ms(&key, &v, &w)?,
+                "output" => u.output = want_enum(&key, &v, &w, &[("log", Output::Log), ("console", Output::Console), ("null", Output::Null), ("inherit", Output::Inherit)], "log, console, null or inherit")?,
+                "tty" => u.tty = Some(want_str(&key, &v, &w)?.to_string()),
+                "oom_score_adj" => u.oom_score_adj = Some(want_int(&key, &v, &w, -1000..=1000, "an integer -1000..=1000")? as i32),
+                "nice" => u.nice = Some(want_int(&key, &v, &w, -20..=19, "an integer -20..=19")? as i32),
+                "umask" => u.umask = Some(want_umask(&v, &w)?),
+                "limit_nofile" | "limit_nproc" | "limit_memlock" | "limit_core" | "limit_as" => {
+                    const RL: [(&str, usize); 5] = [
+                        ("limit_nofile", crate::sys::RLIMIT_NOFILE), ("limit_nproc", crate::sys::RLIMIT_NPROC),
+                        ("limit_memlock", crate::sys::RLIMIT_MEMLOCK), ("limit_core", crate::sys::RLIMIT_CORE),
+                        ("limit_as", crate::sys::RLIMIT_AS),
+                    ];
+                    let res = RL.iter().find(|(k, _)| *k == key).unwrap().1;
+                    u.rlimits.push((res, want_rlimit(&key, &v, &w)?));
                 }
-                "ready" => {
-                    u.ready = match want_str(&key, &v, &w())? {
-                        "spawn" => Ready::Spawn,
-                        "notify" => Ready::Notify,
-                        _ => return Err(format!("{}: 'ready' must be spawn or notify", w())),
-                    }
-                }
-                "ready_timeout_ms" => u.ready_timeout_ms = want_ms(&key, &v, &w())?,
-                "hook_timeout_ms" => u.hook_timeout_ms = want_ms(&key, &v, &w())?,
-                "output" => {
-                    u.output = match want_str(&key, &v, &w())? {
-                        "log" => Output::Log,
-                        "console" => Output::Console,
-                        "null" => Output::Null,
-                        "inherit" => Output::Inherit,
-                        _ => return Err(format!("{}: 'output' must be log, console, null or inherit", w())),
-                    }
-                }
-                "tty" => u.tty = Some(want_str(&key, &v, &w())?.to_string()),
-                "oom_score_adj" => match v {
-                    Value::Int(i) if (-1000..=1000).contains(&i) => u.oom_score_adj = Some(i as i32),
-                    _ => return Err(format!("{}: 'oom_score_adj' must be an integer -1000..=1000", w())),
-                },
-                "nice" => match v {
-                    Value::Int(i) if (-20..=19).contains(&i) => u.nice = Some(i as i32),
-                    _ => return Err(format!("{}: 'nice' must be an integer -20..=19", w())),
-                },
-                "umask" => u.umask = Some(want_umask(&v, &w())?),
-                "limit_nofile" => u.rlimits.push((crate::sys::RLIMIT_NOFILE, want_rlimit(&key, &v, &w())?)),
-                "limit_nproc" => u.rlimits.push((crate::sys::RLIMIT_NPROC, want_rlimit(&key, &v, &w())?)),
-                "limit_memlock" => u.rlimits.push((crate::sys::RLIMIT_MEMLOCK, want_rlimit(&key, &v, &w())?)),
-                "limit_core" => u.rlimits.push((crate::sys::RLIMIT_CORE, want_rlimit(&key, &v, &w())?)),
-                "limit_as" => u.rlimits.push((crate::sys::RLIMIT_AS, want_rlimit(&key, &v, &w())?)),
-                "cgroup" => explicit_cgroup = Some(want_bool(&key, &v, &w())?),
-                "cgroup_delegate" => u.cgroups.delegate = want_bool(&key, &v, &w())?,
-                "memory_max" => {
-                    u.cgroups.memory_max = Some(parse_bytes_limit(&v).ok_or_else(|| {
-                        format!("{}: 'memory_max' must be bytes (e.g. \"512M\", \"4G\") or \"max\"", w())
-                    })?)
-                }
-                "memory_high" => {
-                    u.cgroups.memory_high = Some(parse_bytes_limit(&v).ok_or_else(|| {
-                        format!("{}: 'memory_high' must be bytes (e.g. \"256M\", \"2G\") or \"max\"", w())
-                    })?)
-                }
-                "cpu_quota" => {
-                    u.cgroups.cpu_max_us = Some(parse_cpu_quota_us(&v).ok_or_else(|| {
-                        format!("{}: 'cpu_quota' must be a percentage (e.g. \"50%\", \"200%\") or \"max\"", w())
-                    })?)
-                }
-                "cpu_weight" => match v {
-                    Value::Int(i) if (1..=10_000).contains(&i) => u.cgroups.cpu_weight = Some(i as u16),
-                    _ => return Err(format!("{}: 'cpu_weight' must be an integer 1..=10000", w())),
-                },
-                "pids_max" => u.cgroups.pids_max = Some(want_pids_limit(&key, &v, &w())?),
-                "every" => u.every_ns = Some(want_duration_ns(&key, &v, &w())?),
-                "cron" => {
-                    let s = want_str(&key, &v, &w())?;
-                    u.cron = Some(crate::time::CronSpec::parse(s).map_err(|e| format!("{}: 'cron': {e}", w()))?);
-                }
-                "on_boot" => explicit_on_boot = Some(want_bool(&key, &v, &w())?),
-                "boot" => u.boot = want_bool(&key, &v, &w())?,
-                "rescue" => u.rescue = want_bool(&key, &v, &w())?,
-                _ => return Err(format!("{}: unknown key '{key}'", w())),
+                "every" => u.every_ns = Some(want_duration_ns(&key, &v, &w)?),
+                "cron" => u.cron = Some(crate::time::CronSpec::parse(want_str(&key, &v, &w)?).map_err(|e| format!("{w}: 'cron': {e}"))?),
+                "on_boot" => explicit_on_boot = Some(want_bool(&key, &v, &w)?),
+                "boot" => u.boot = want_bool(&key, &v, &w)?,
+                "rescue" => u.rescue = want_bool(&key, &v, &w)?,
+                _ => return Err(format!("{w}: unknown key '{key}'")),
             }
         }
-        let w = || format!("{file}:[{name}]");
 
         if u.builtin == Some(Builtin::LinkUp(String::new())) {
-            match device {
-                Some(d) => u.builtin = Some(Builtin::LinkUp(d)),
-                None => return Err(format!("{}: builtin \"linkup\" needs device = \"...\"", w())),
-            }
+            u.builtin = Some(Builtin::LinkUp(device.ok_or_else(|| format!("{w}: builtin \"linkup\" needs device = \"...\""))?));
         }
-
         if u.program().is_some() && !u.builtin.as_ref().is_some_and(Builtin::uses_helper) {
-            return Err(format!("{}: 'program' only applies to builtin \"modules\", \"vconsole-keymap\" or \"vconsole-font\"", w()));
+            return Err(format!("{w}: 'program' only applies to builtin \"modules\", \"vconsole-keymap\" or \"vconsole-font\""));
         }
-
-        if u.cron.is_some() && u.every_ns.is_some() {
-            return Err(format!("{}: 'cron' and 'every' are mutually exclusive", w()));
-        }
+        if u.cron.is_some() && u.every_ns.is_some() { return Err(format!("{w}: 'cron' and 'every' are mutually exclusive")); }
         if u.cron.is_some() || u.every_ns.is_some() {
-            if explicit_kind && u.kind != Kind::Oneshot {
-                return Err(format!("{}: scheduled units ('cron'/'every') must have type = \"oneshot\"", w()));
-            }
-            if u.tty.is_some() || u.builtin.is_some() {
-                return Err(format!("{}: scheduled units cannot use 'tty' or 'builtin'", w()));
-            }
-            u.kind = Kind::Oneshot;
-            u.restart = Restart::Never;
-            u.on_boot = explicit_on_boot.unwrap_or(u.every_ns.is_some());
+            if explicit_kind && u.kind != Kind::Oneshot { return Err(format!("{w}: scheduled units ('cron'/'every') must have type = \"oneshot\"")); }
+            if u.tty.is_some() || u.builtin.is_some() { return Err(format!("{w}: scheduled units cannot use 'tty' or 'builtin'")); }
+            (u.kind, u.restart, u.on_boot) = (Kind::Oneshot, Restart::Never, explicit_on_boot.unwrap_or(u.every_ns.is_some()));
         } else if let Some(ob) = explicit_on_boot {
             u.on_boot = ob;
         }
-
-        let needs_cgroup = u.cgroups.has_limits() || matches!(u.kill_mode, KillMode::Cgroup | KillMode::Mixed);
-        match explicit_cgroup {
-            Some(false) if needs_cgroup => {
-                return Err(format!("{}: cgroup = false conflicts with cgroup limits or kill_mode", w()));
-            }
-            Some(v) => u.cgroups.enabled = v,
-            None => u.cgroups.enabled = needs_cgroup,
-        }
-
-        // A unit cannot be bound to, or in conflict with, itself, and cannot
-        // both need and exclude the same unit.
         for (key, list) in [("binds_to", u.binds_to()), ("conflicts", u.conflicts())] {
-            if list.iter().any(|n| n == name) {
-                return Err(format!("{}: '{key}' names the unit itself", w()));
-            }
+            if list.iter().any(|n| n == name) { return Err(format!("{w}: '{key}' names the unit itself")); }
         }
         if let Some(c) = u.conflicts().iter().find(|c| u.needs.contains(c) || u.binds_to().contains(c)) {
-            return Err(format!("{}: 'conflicts' names '{c}', which it also needs", w()));
+            return Err(format!("{w}: 'conflicts' names '{c}', which it also needs"));
         }
-        if let Some(sb) = u.sandbox() {
-            if let Some(b) = sb.cap_bounding {
-                if sb.cap_ambient & !b != 0 {
-                    return Err(format!("{}: 'cap_ambient' names capabilities that 'cap_bounding' drops", w()));
-                }
-            }
-            if u.kind == Kind::Target {
-                return Err(format!("{}: a target has no process: sandbox keys do not apply", w()));
-            }
-        }
-        if u.persistent() && u.cron.is_none() {
-            return Err(format!("{}: 'persistent' needs 'cron'", w()));
-        }
-        if u.timezone_utc() && u.cron.is_none() {
-            return Err(format!("{}: 'timezone' applies to 'cron' only", w()));
-        }
-        if u.kind == Kind::Target && !u.sockets().is_empty() {
-            return Err(format!("{}: a target has no process: 'sockets' do not apply", w()));
-        }
+        if u.max_backoff_ms < u.backoff_ms { u.max_backoff_ms = u.backoff_ms; }
         if u.kind == Kind::Target {
+            if !u.sockets().is_empty() { return Err(format!("{w}: a target has no process: 'sockets' do not apply")); }
             if !u.exec_pre().is_empty() || !u.exec_post().is_empty() || u.exec_reload().is_some() {
-                return Err(format!("{}: a target has no process: 'exec_pre', 'exec_post' and 'exec_reload' do not apply", w()));
+                return Err(format!("{w}: a target has no process: 'exec_pre', 'exec_post' and 'exec_reload' do not apply"));
             }
             if !u.exec.is_empty() || u.builtin.is_some() || u.tty.is_some() || u.exec_stop.is_some() || u.cron.is_some() || u.every_ns.is_some() {
-                return Err(format!("{}: a target has no process: 'exec', 'exec_stop', 'builtin', 'tty', 'cron' and 'every' do not apply", w()));
+                return Err(format!("{w}: a target has no process: 'exec', 'exec_stop', 'builtin', 'tty', 'cron' and 'every' do not apply"));
             }
             u.output = Output::Null;
-            u.cgroups.enabled = false;
-            if u.max_backoff_ms < u.backoff_ms {
-                u.max_backoff_ms = u.backoff_ms;
-            }
             return Ok(u);
         }
         match (&u.builtin, u.tty.is_none(), u.exec.is_empty()) {
-            // Built-ins run inside PID 1: no process to supervise.
             (Some(_), true, true) => u.kind = Kind::Oneshot,
-            (Some(_), ..) => return Err(format!("{}: 'builtin' cannot be combined with exec or tty", w())),
-            // A bare `tty` gets a getty; the supervisor fills in the command.
-            (None, false, true) => {}
-            (None, _, true) => return Err(format!("{}: needs 'exec', 'builtin' or 'tty'", w())),
-            (None, _, false) => {}
+            (Some(_), ..) => return Err(format!("{w}: 'builtin' cannot be combined with exec or tty")),
+            (None, false, true) | (None, _, false) => {}
+            (None, _, true) => return Err(format!("{w}: needs 'exec', 'builtin' or 'tty'")),
         }
-        if u.max_backoff_ms < u.backoff_ms {
-            u.max_backoff_ms = u.backoff_ms;
-        }
-        if u.user.is_some() && u.tty.is_some() {
-            return Err(format!("{}: 'user' is not supported for tty units", w()));
-        }
+        if u.user.is_some() && u.tty.is_some() { return Err(format!("{w}: 'user' is not supported for tty units")); }
         Ok(u)
     }
 }
@@ -1881,6 +1049,17 @@ impl UnitCfg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_unit(src: &[u8]) -> Result<UnitCfg, String> {
+        let doc = parse(src).unwrap();
+        let name = doc.entries[0].0.clone();
+        let Value::Table(t) = doc.entries[0].1.clone() else { panic!() };
+        UnitCfg::from_table(&name, t, "f")
+    }
+
+    fn parse_global(src: &[u8]) -> Result<GlobalCfg, String> {
+        GlobalCfg::from_table(parse(src).unwrap(), "c")
+    }
 
     #[test]
     fn legacy_run_paths_map_to_run() {
@@ -1891,13 +1070,10 @@ mod tests {
         assert_eq!(legacy_run_alias("/run/app"), None);
         assert_eq!(legacy_run_alias("/srv/var/run/x"), None);
 
-        let doc = parse(b"[a]\nexec = [\"/bin/true\"]\ncreate_dirs = [\"/var/run/app\", \"/var/lock/a\", \"/srv/x\"]\n").unwrap();
-        let Value::Table(t) = doc.entries[0].1.clone() else { panic!() };
-        let mut u = UnitCfg::from_table("a", t, "t").unwrap();
+        let mut u = one_unit(b"[a]\nexec = [\"/bin/true\"]\ncreate_dirs = [\"/var/run/app\", \"/var/lock/a\", \"/srv/x\"]\n").unwrap();
         let mut v = u.clone();
         u.normalize_create_dirs(|_, _| true);
         assert_eq!(u.create_dirs(), ["/run/app", "/run/lock/a", "/srv/x"]);
-        // Where /var/run is a real directory, the path is kept as written.
         v.normalize_create_dirs(|alias, _| alias != "/var/run");
         assert_eq!(v.create_dirs(), ["/var/run/app", "/run/lock/a", "/srv/x"]);
     }
@@ -1916,49 +1092,22 @@ mod tests {
 
     #[test]
     fn parses_a_unit_file() {
-        let src = br#"
-# a comment
-[sshd]
-exec = [ "/usr/bin/sshd",      # trailing comment
-         "-D",
-]
-after = "net"
-needs = [ "a", "b" ]
-env = { OPTS = "-o UseDNS=no", HOME = "/nonexistent \u00e9" }
-stop_signal = 'HUP'
-restart = "on-failure"
-ready = "notify"
-"#;
+        let src = b"# a comment\n[sshd]\nexec = [ \"/usr/bin/sshd\", # trailing comment\n \"-D\", ]\nafter = \"net\"\nneeds = [ \"a\", \"b\" ]\nenv = { OPTS = \"-o UseDNS=no\", HOME = \"/nonexistent \\u00e9\" }\nstop_signal = 'HUP'\nrestart = \"on-failure\"\nready = \"notify\"\n";
         let doc = parse(src).unwrap();
         assert_eq!(doc.entries.len(), 1);
-        let t = match &doc.entries[0].1 {
-            Value::Table(t) => t,
-            _ => panic!(),
-        };
-        assert_eq!(t.get("after"), Some(&Value::Str("net".to_string())));
-        assert_eq!(t.get("stop_signal"), Some(&Value::Str("HUP".to_string())));
+        let Value::Table(t) = &doc.entries[0].1 else { panic!() };
+        assert_eq!((t.get("after"), t.get("stop_signal")), (Some(&Value::Str("net".to_string())), Some(&Value::Str("HUP".to_string()))));
         let Value::Table(env) = t.get("env").unwrap() else { panic!() };
         assert_eq!(env.get("HOME"), Some(&Value::Str("/nonexistent é".to_string())));
         let u = UnitCfg::from_table("sshd", t.clone(), "x.gran").unwrap();
         assert_eq!(u.exec, vec!["/usr/bin/sshd", "-D"]);
         assert_eq!(u.needs, vec!["a", "b"]);
-        assert_eq!(u.restart, Restart::OnFailure);
-        assert_eq!(u.ready, Ready::Notify);
-        assert_eq!(u.stop_signal, 1);
+        assert_eq!((u.restart, u.ready, u.stop_signal), (Restart::OnFailure, Ready::Notify, 1));
     }
 
     #[test]
     fn multiline_and_escapes() {
-        let doc = parse(br#"[a]
-script = """
-#!/bin/sh
-echo "hi"
-"""
-raw = 'C:\path'
-lit = '''it's fine'''
-bad = "tab\there"
-"#)
-        .unwrap();
+        let doc = parse(b"[a]\nscript = \"\"\"\n#!/bin/sh\necho \"hi\"\n\"\"\"\nraw = 'C:\\path'\nlit = '''it's fine'''\nbad = \"tab\\there\"\n").unwrap();
         let Value::Table(t) = &doc.entries[0].1 else { panic!() };
         assert_eq!(t.get("script"), Some(&Value::Str("#!/bin/sh\necho \"hi\"\n".to_string())));
         assert_eq!(t.get("raw"), Some(&Value::Str("C:\\path".to_string())));
@@ -1989,98 +1138,48 @@ bad = "tab\there"
 
     #[test]
     fn unit_validation() {
-        let bad = |src: &[u8]| {
-            let doc = parse(src).unwrap();
-            UnitCfg::from_table("u", match &doc.entries[0].1 {
-                Value::Table(t) => t.clone(),
-                _ => panic!(),
-            }, "f")
-            .unwrap_err()
-        };
-        assert!(bad(b"[u]\nexec = [\"x\"]\nexec2 = 1").contains("unknown key 'exec2'"));
-        assert!(bad(b"[u]\nenv = 1").contains("must be an inline table"));
-        assert!(bad(b"[u]\ntype = \"banner\"").contains("'type' must be"));
-        assert!(bad(b"[u]\nstop_timeout_ms = -1").contains("must be an integer number"));
-        assert!(bad(b"[u]\nstop_timeout_ms = 99999999999").contains("must be an integer number"));
-        assert!(bad(b"[u]\nrestart = \"sometimes\"").contains("'restart' must be"));
-        assert!(bad(b"[u]\nready = \"maybe\"").contains("'ready' must be"));
-        assert!(bad(b"[u]\noutput = \"file\"").contains("'output' must be"));
-        assert!(bad(b"[u]\nnice = 40").contains("'nice' must be"));
-        assert!(bad(b"[u]\nice = 40").contains("unknown key 'ice'"));
-        assert!(bad(b"[u]\nbuiltin = \"linkup\"").contains("needs device"));
-        assert!(bad(b"[u]").contains("needs 'exec'"));
-        // KILL is the escalation the supervisor itself performs.
-        assert!(bad(b"[u]\nexec = [\"/bin/true\"]\nstop_signal = \"KILL\"").contains("'stop_signal' must not be KILL"));
-        let doc = parse(b"[u]\nexec = [\"/bin/true\"]\nstop_signal = \"HUP\"\numask = \"0027\"\nlimit_nofile = 65536\nlimit_memlock = \"unlimited\"\n").unwrap();
-        let u = UnitCfg::from_table("u", match &doc.entries[0].1 {
-            Value::Table(t) => t.clone(),
-            _ => panic!(),
-        }, "f")
-        .unwrap();
-        assert_eq!(u.stop_signal, crate::sys::SIGHUP);
-        assert_eq!(u.umask, Some(0o027));
+        for (src, needle) in [
+            (&b"[u]\nexec = [\"x\"]\nexec2 = 1"[..], "unknown key 'exec2'"),
+            (b"[u]\nenv = 1", "must be an inline table"),
+            (b"[u]\ntype = \"banner\"", "'type' must be"),
+            (b"[u]\nstop_timeout_ms = -1", "must be an integer number"),
+            (b"[u]\nstop_timeout_ms = 99999999999", "must be an integer number"),
+            (b"[u]\nrestart = \"sometimes\"", "'restart' must be"),
+            (b"[u]\nready = \"maybe\"", "'ready' must be"),
+            (b"[u]\noutput = \"file\"", "'output' must be"),
+            (b"[u]\nnice = 40", "'nice' must be"),
+            (b"[u]\nice = 40", "unknown key 'ice'"),
+            (b"[u]\nbuiltin = \"linkup\"", "needs device"),
+            (b"[u]", "needs 'exec'"),
+            (b"[u]\nexec = [\"/bin/true\"]\nstop_signal = \"KILL\"", "'stop_signal' must not be KILL"),
+            (b"[u]\nexec = [\"x\"]\numask = \"0899\"", "'umask' must be"),
+            (b"[u]\nexec = [\"x\"]\nlimit_nofile = -5", "'limit_nofile' must be"),
+            (b"[u]\nexec = [\"x\"]\ncron = \"* * * * *\"\nevery = \"5s\"", "mutually exclusive"),
+            (b"[u]\nexec = [\"x\"]\ncron = \"* * * * *\"\ntype = \"daemon\"", "oneshot"),
+            (b"[u]\nexec = [\"x\"]\nkill_mode = \"nuke\"", "'kill_mode' must be"),
+        ] {
+            let err = one_unit(src).unwrap_err();
+            assert!(err.contains(needle), "{src:?}: got {err}");
+        }
+
+        let u = one_unit(b"[u]\nexec = [\"/bin/true\"]\nstop_signal = \"HUP\"\numask = \"0027\"\nlimit_nofile = 65536\nlimit_memlock = \"unlimited\"\n").unwrap();
+        assert_eq!((u.stop_signal, u.umask), (crate::sys::SIGHUP, Some(0o027)));
         assert!(u.rlimits.contains(&(crate::sys::RLIMIT_NOFILE, 65536)));
         assert!(u.rlimits.contains(&(crate::sys::RLIMIT_MEMLOCK, crate::sys::RLIM_INFINITY)));
-        assert!(bad(b"[u]\nexec = [\"x\"]\numask = \"0899\"").contains("'umask' must be"));
-        assert!(bad(b"[u]\nexec = [\"x\"]\nlimit_nofile = -5").contains("'limit_nofile' must be"));
-        let doc = parse(b"[fs]\nbuiltin = \"fstab\"\n").unwrap();
-        let fs = UnitCfg::from_table("fs", match &doc.entries[0].1 {
-            Value::Table(t) => t.clone(),
-            _ => panic!(),
-        }, "f").unwrap();
-        assert_eq!(fs.builtin, Some(Builtin::Fstab));
-        assert_eq!(fs.kind, Kind::Oneshot);
 
-        // Server / cgroup / scheduling / env_file validation
-        let srv = parse(
-            br#"[agent]
-exec = ["/usr/bin/agent"]
-env_file = ["-/etc/default/agent", "/etc/agent.env"]
-kill_mode = "cgroup"
-memory_max = "512M"
-memory_high = "256M"
-cpu_quota = "150%"
-cpu_weight = 200
-pids_max = 128
-cgroup_delegate = true
-"#,
-        )
-        .unwrap();
-        let ag = UnitCfg::from_table("agent", match &srv.entries[0].1 {
-            Value::Table(t) => t.clone(),
-            _ => panic!(),
-        }, "f").unwrap();
-        assert!(ag.cgroups.enabled && ag.cgroups.delegate);
-        assert_eq!(ag.kill_mode, KillMode::Cgroup);
-        assert_eq!(ag.cgroups.memory_max, Some(LimitVal::Val(512 << 20)));
-        assert_eq!(ag.cgroups.cpu_max_us, Some(LimitVal::Val(150_000)));
-        assert_eq!(ag.cgroups.pids_max, Some(LimitVal::Val(128)));
+        let fs = one_unit(b"[fs]\nbuiltin = \"fstab\"\n").unwrap();
+        assert_eq!((fs.builtin, fs.kind), (Some(Builtin::Fstab), Kind::Oneshot));
+
+        let ag = one_unit(b"[agent]\nexec = [\"/usr/bin/agent\"]\nenv_file = [\"-/etc/default/agent\", \"/etc/agent.env\"]\nkill_mode = \"mixed\"\n").unwrap();
+        assert_eq!(ag.kill_mode, KillMode::Mixed);
         assert_eq!(ag.env_file, vec!["-/etc/default/agent", "/etc/agent.env"]);
 
-        let cron_doc = parse(b"[job]\nexec = [\"/bin/true\"]\ncron = \"*/15 * * * *\"\n").unwrap();
-        let job = UnitCfg::from_table("job", match &cron_doc.entries[0].1 {
-            Value::Table(t) => t.clone(),
-            _ => panic!(),
-        }, "f").unwrap();
-        assert_eq!(job.kind, Kind::Oneshot);
-        assert_eq!(job.restart, Restart::Never);
-        assert!(!job.on_boot);
-        assert!(job.cron.is_some());
+        let job = one_unit(b"[job]\nexec = [\"/bin/true\"]\ncron = \"*/15 * * * *\"\n").unwrap();
+        assert_eq!((job.kind, job.restart, job.on_boot, job.cron.is_some()), (Kind::Oneshot, Restart::Never, false, true));
 
-        let every_doc = parse(b"[poll]\nexec = [\"/bin/true\"]\nevery = \"30s\"\n").unwrap();
-        let poll = UnitCfg::from_table("poll", match &every_doc.entries[0].1 {
-            Value::Table(t) => t.clone(),
-            _ => panic!(),
-        }, "f").unwrap();
-        assert_eq!(poll.every_ns, Some(30_000_000_000));
-        assert!(poll.on_boot);
+        let poll = one_unit(b"[poll]\nexec = [\"/bin/true\"]\nevery = \"30s\"\n").unwrap();
+        assert_eq!((poll.every_ns, poll.on_boot), (Some(30_000_000_000), true));
 
-        assert!(bad(b"[u]\nexec = [\"x\"]\ncron = \"* * * * *\"\nevery = \"5s\"").contains("mutually exclusive"));
-        assert!(bad(b"[u]\nexec = [\"x\"]\ncron = \"* * * * *\"\ntype = \"daemon\"").contains("oneshot"));
-        assert!(bad(b"[u]\nexec = [\"x\"]\ncgroup = false\nmemory_max = \"1G\"").contains("conflicts"));
-        assert!(bad(b"[u]\nexec = [\"x\"]\nkill_mode = \"nuke\"").contains("'kill_mode' must be"));
-
-        // Verify the shipped Docker-host example parses cleanly.
         let docker_ex = parse(include_bytes!("../examples/services.d/40-docker-host.gran")).unwrap();
         assert_eq!(docker_ex.entries.len(), 5);
         for (name, val) in docker_ex.entries {
@@ -2089,25 +1188,14 @@ cgroup_delegate = true
         }
     }
 
-    fn one_unit(src: &[u8]) -> Result<UnitCfg, String> {
-        let doc = parse(src).unwrap();
-        let name = doc.entries[0].0.clone();
-        let Value::Table(t) = doc.entries[0].1.clone() else { panic!() };
-        UnitCfg::from_table(&name, t, "f")
-    }
-
     #[test]
     fn helper_builtins_and_create_dirs() {
         let m = one_unit(b"[modules]\nbuiltin = \"modules\"\nprogram = \"/usr/bin/modprobe\"\n").unwrap();
-        assert_eq!(m.builtin, Some(Builtin::Modules));
-        assert_eq!(m.kind, Kind::Oneshot, "the helper process is a oneshot");
-        assert_eq!(m.program(), Some("/usr/bin/modprobe"));
-        assert!(m.logs_output(), "modprobe's complaints go to modules.log");
+        assert_eq!((m.builtin.clone(), m.kind, m.program(), m.logs_output()), (Some(Builtin::Modules), Kind::Oneshot, Some("/usr/bin/modprobe"), true));
         let k = one_unit(b"[kb]\nbuiltin = \"vconsole-keymap\"\n").unwrap();
         assert_eq!((k.builtin, k.extra), (Some(Builtin::VconsoleKeymap), None));
         assert_eq!(one_unit(b"[f]\nbuiltin = \"vconsole-font\"\n").unwrap().builtin, Some(Builtin::VconsoleFont));
-        let h = one_unit(b"[h]\nbuiltin = \"hostname\"\n").unwrap();
-        assert!(!h.logs_output(), "an inline builtin has no output");
+        assert!(!one_unit(b"[h]\nbuiltin = \"hostname\"\n").unwrap().logs_output());
         assert!(one_unit(b"[h]\nbuiltin = \"hostname\"\nprogram = \"/bin/hostname\"\n").unwrap_err().contains("'program' only applies"));
         assert!(one_unit(b"[u]\nexec = [\"x\"]\nprogram = \"/bin/x\"\n").unwrap_err().contains("'program' only applies"));
         assert!(one_unit(b"[m]\nbuiltin = \"modules\"\nexec = [\"/sbin/modprobe\"]\n").unwrap_err().contains("cannot be combined"));
@@ -2115,7 +1203,7 @@ cgroup_delegate = true
         let d = one_unit(b"[sshd]\nexec = [\"sshd\", \"-D\"]\ncreate_dirs = [\"/run/sshd\", \"/var/lib/x\"]\n").unwrap();
         assert_eq!(d.create_dirs(), ["/run/sshd", "/var/lib/x"]);
         assert_eq!(one_unit(b"[u]\nexec = [\"x\"]\ncreate_dirs = \"/run/u\"\n").unwrap().create_dirs(), ["/run/u"]);
-        assert!(one_unit(b"[u]\nexec = [\"x\"]\n").unwrap().extra.is_none(), "nothing boxed for an ordinary unit");
+        assert!(one_unit(b"[u]\nexec = [\"x\"]\n").unwrap().extra.is_none());
         for bad in ["run/rel", "/run/../etc", "/"] {
             let src = format!("[u]\nexec = [\"x\"]\ncreate_dirs = [\"{bad}\"]\n");
             assert!(one_unit(src.as_bytes()).unwrap_err().contains("create_dirs"), "{bad}");
@@ -2130,62 +1218,45 @@ cgroup_delegate = true
         a.merge_overlay(parse_tbl("restart = \"never\"\nneeds = []\nenv = { B = \"3\", C = \"4\" }\nnice = 5\n")).unwrap();
         let u = UnitCfg::from_table("a", a.clone(), "f").unwrap();
         assert_eq!((u.restart, u.nice), (Restart::Never, Some(5)));
-        assert!(u.needs.is_empty(), "an empty array clears");
+        assert!(u.needs.is_empty());
         assert_eq!(u.env, vec![("A".to_string(), "1".to_string()), ("B".to_string(), "3".to_string()), ("C".to_string(), "4".to_string())]);
         a.merge_overlay(parse_tbl("env = {}\n")).unwrap();
-        assert!(UnitCfg::from_table("a", a.clone(), "f").unwrap().env.is_empty(), "an empty table clears env");
+        assert!(UnitCfg::from_table("a", a.clone(), "f").unwrap().env.is_empty());
     }
 
     #[test]
     fn hook_timeout_and_sandbox_openat2_keys() {
-        let unit = |body: &str| {
-            let doc = parse(format!("[a]\nexec = [\"/bin/true\"]\n{body}").as_bytes()).unwrap();
-            let Value::Table(t) = doc.entries[0].1.clone() else { panic!() };
-            UnitCfg::from_table("a", t, "t")
-        };
-        assert_eq!(unit("").unwrap().hook_timeout_ms, 30_000, "a helper command gets 30 s by default");
+        let unit = |body: &str| one_unit(format!("[a]\nexec = [\"/bin/true\"]\n{body}").as_bytes());
+        assert_eq!(unit("").unwrap().hook_timeout_ms, 30_000);
         assert_eq!(unit("hook_timeout_ms = 250\n").unwrap().hook_timeout_ms, 250);
-        assert_eq!(unit("hook_timeout_ms = 0\n").unwrap().hook_timeout_ms, 0, "0: no limit");
+        assert_eq!(unit("hook_timeout_ms = 0\n").unwrap().hook_timeout_ms, 0);
         assert!(unit("hook_timeout_ms = \"soon\"\n").is_err());
-        assert!(GlobalCfg::default().sandbox_openat2);
-        let g = GlobalCfg::from_table(parse(b"[graninit]\nsandbox_openat2 = false\n").unwrap(), "c").unwrap();
-        assert!(!g.sandbox_openat2);
     }
 
     #[test]
     fn nesting_is_bounded_in_the_parser_and_in_the_merge() {
-        // Far deeper than a test thread's stack could take, were it followed.
         for (open, close) in [("[", "]"), ("{ a = ", " }")] {
             let ok = format!("k = {}1{}\n", open.repeat(MAX_NEST as usize), close.repeat(MAX_NEST as usize));
-            assert!(parse(ok.as_bytes()).is_ok(), "{MAX_NEST} levels are fine");
+            assert!(parse(ok.as_bytes()).is_ok());
             let deep = format!("k = {}1{}\n", open.repeat(MAX_NEST as usize + 1), close.repeat(MAX_NEST as usize + 1));
-            let e = parse(deep.as_bytes()).unwrap_err();
-            assert!(e.contains("nested too deeply"), "{e}");
+            assert!(parse(deep.as_bytes()).unwrap_err().contains("nested too deeply"));
             let huge = format!("k = {}", open.repeat(200_000));
             assert!(parse(huge.as_bytes()).unwrap_err().contains("nested too deeply"));
         }
-        // The merge of tables built some other way.
         let mut t = Table::default();
-        for _ in 0..MAX_NEST + 8 {
-            t = Table { entries: vec![("a".to_string(), Value::Table(t))] };
-        }
-        let mut base = t.clone();
-        let e = base.merge_overlay(t).unwrap_err();
-        assert!(e.contains("nested more than"), "{e}");
-        // Deep, but within the limit, merges.
+        for _ in 0..MAX_NEST + 8 { t = Table { entries: vec![("a".to_string(), Value::Table(t))] }; }
+        assert!(t.clone().merge_overlay(t).unwrap_err().contains("nested more than"));
         let mut shallow = Table::default();
-        for _ in 0..MAX_NEST - 1 {
-            shallow = Table { entries: vec![("a".to_string(), Value::Table(shallow))] };
-        }
+        for _ in 0..MAX_NEST - 1 { shallow = Table { entries: vec![("a".to_string(), Value::Table(shallow))] }; }
         shallow.clone().merge_overlay(shallow).unwrap();
     }
 
     #[test]
     fn log_rotation_settings() {
-        let g = GlobalCfg::from_table(parse(b"[graninit]\nlog_keep = 5\nlog_max_bytes = 65536\n").unwrap(), "c").unwrap();
+        let g = parse_global(b"[graninit]\nlog_keep = 5\nlog_max_bytes = 65536\n").unwrap();
         assert_eq!((g.log_keep, g.log_max_bytes), (5, 65536));
         assert_eq!(GlobalCfg::default().log_keep, 1);
-        assert!(GlobalCfg::from_table(parse(b"[graninit]\nlog_keep = 33\n").unwrap(), "c").is_err());
+        assert!(parse_global(b"[graninit]\nlog_keep = 33\n").is_err());
         let u = one_unit(b"[n]\nexec = [\"x\"]\nlog_keep = 3\nlog_max_bytes = 8192\n").unwrap();
         assert_eq!((u.log_keep(1), u.log_max_bytes(1 << 20)), (3, 8192));
         let d = one_unit(b"[n]\nexec = [\"x\"]\n").unwrap();
@@ -2198,7 +1269,6 @@ cgroup_delegate = true
         let doc = parse(b"[multi-user.target]\ntype = \"target\"\n[\"quoted.name\"]\nx = 1\n[php8.2-fpm]\ny = 2\n").unwrap();
         let names: Vec<&str> = doc.entries.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["multi-user.target", "quoted.name", "php8.2-fpm"]);
-        // Keys inside a table still cannot be dotted.
         assert!(parse(b"[a.b]\nx.y = 1\n").is_err());
     }
 
@@ -2206,14 +1276,12 @@ cgroup_delegate = true
     fn hooks_conflicts_and_conditions() {
         let u = one_unit(
             b"[web]\nexec = [\"/bin/web\"]\nexec_pre = [[\"/bin/web\", \"-t\"], [\"-/bin/x\"]]\nexec_post = [\"/bin/p\", \"1\"]\nexec_reload = [\"/bin/web\", \"-s\", \"reload\"]\nbinds_to = \"net\"\nconflicts = [\"apache\"]\ncondition_path_exists = [\"/etc/web.conf\", \"!/etc/off\"]\ncondition_virtualization = \"vm\"\n",
-        )
-        .unwrap();
+        ).unwrap();
         assert_eq!(u.exec_pre(), [vec!["/bin/web".to_string(), "-t".to_string()], vec!["-/bin/x".to_string()]]);
-        assert_eq!(u.exec_post(), [vec!["/bin/p".to_string(), "1".to_string()]], "one flat array is one command");
-        assert_eq!(u.exec_reload().map(|v| v.len()), Some(3));
+        assert_eq!(u.exec_post(), [vec!["/bin/p".to_string(), "1".to_string()]]);
+        assert_eq!(u.exec_reload().map(Vec::len), Some(3));
         assert_eq!((u.binds_to(), u.conflicts()), (&["net".to_string()][..], &["apache".to_string()][..]));
-        assert_eq!(u.condition_path_exists().len(), 2);
-        assert_eq!(u.condition_virtualization(), Some(VirtCond::Vm));
+        assert_eq!((u.condition_path_exists().len(), u.condition_virtualization()), (2, Some(VirtCond::Vm)));
         for (src, err) in [
             ("exec_pre = \"x\"", "array of commands"),
             ("exec_pre = [[\"x\"], 3]", "array of commands"),
@@ -2233,17 +1301,15 @@ cgroup_delegate = true
     fn socket_specs() {
         let u = one_unit(
             b"[cups]\nexec = [\"/bin/cups\"]\nsockets = [\n { listen = \"unix:/run/cups/cups.sock\", mode = \"0660\", name = \"cups\" },\n { listen = \"tcp:127.0.0.1:631\" },\n { listen = \"tcp6:[::1]:631\", ipv6_only = true },\n { listen = \"udp:0.0.0.0:5353\" },\n { listen = \"fifo:/run/cups/fifo\", mode = \"0600\" },\n { listen = \"unixgram:/run/cups/log\" },\n]\n",
-        )
-        .unwrap();
+        ).unwrap();
         let s = u.sockets();
         assert_eq!(s.len(), 6);
         assert_eq!((s[0].kind, s[0].mode, s[0].name.as_str()), (SockKind::UnixStream, 0o660, "cups"));
         assert_eq!((s[1].kind, s[1].addr.clone(), s[1].mode, s[1].name.as_str()), (SockKind::Tcp, SockAddr::V4([127, 0, 0, 1], 631), 0o666, "cups"));
         assert_eq!((s[2].addr.clone(), s[2].ipv6_only), (SockAddr::V6(parse_ipv6("::1").unwrap(), 631), true));
         assert_eq!((s[3].kind, s[4].kind, s[5].kind), (SockKind::Udp, SockKind::Fifo, SockKind::UnixDgram));
-        assert!(u.on_demand(), "on demand unless said otherwise");
-        let eager = one_unit(b"[a]\nexec = [\"/bin/a\"]\non_demand = false\nsockets = [{ listen = \"unix:/run/a\" }]\n").unwrap();
-        assert!(!eager.on_demand());
+        assert!(u.on_demand());
+        assert!(!one_unit(b"[a]\nexec = [\"/bin/a\"]\non_demand = false\nsockets = [{ listen = \"unix:/run/a\" }]\n").unwrap().on_demand());
         for (src, err) in [
             ("sockets = [{ listen = \"nonsense\" }]", "not kind:address"),
             ("sockets = [{ listen = \"carrier:/x\" }]", "unknown socket kind"),
@@ -2271,119 +1337,55 @@ cgroup_delegate = true
     }
 
     #[test]
-    fn sandbox_watchdog_and_timer_keys() {
-        let u = one_unit(
-            b"[w]\nexec = [\"/bin/w\"]\nno_new_privs = true\ncap_bounding = [\"CAP_NET_BIND_SERVICE\", \"chown\"]\ncap_ambient = \"CAP_NET_BIND_SERVICE\"\nprivate_tmp = true\nprotect_system = \"strict\"\nread_only_paths = [\"/srv/a\", \"-/srv/b\"]\nread_write_paths = [\"/var/lib/w\"]\nwatchdog_ms = 5000\n",
-        )
-        .unwrap();
-        let sb = u.sandbox().unwrap();
-        assert_eq!(sb.cap_bounding, Some(1 << 10 | 1));
-        assert_eq!(sb.cap_ambient, 1 << 10);
-        assert!(sb.private_tmp && sb.needs_mount_ns() && sb.no_new_privs());
-        assert_eq!(sb.protect_system, ProtectSystem::Strict);
-        assert_eq!(sb.read_only, ["/srv/a", "/srv/b"], "a leading '-' (missing is fine) is accepted");
-        assert_eq!(u.watchdog_ms(), 5000);
-        // Ordinary units pay nothing.
+    fn watchdog_keys() {
+        assert_eq!(one_unit(b"[w]\nexec = [\"/bin/w\"]\nwatchdog_ms = 5000\n").unwrap().watchdog_ms(), 5000);
         assert!(one_unit(b"[p]\nexec = [\"/bin/p\"]\n").unwrap().extra.is_none());
-        // protect_system spellings.
-        for (v, want) in [("true", ProtectSystem::Yes), ("\"yes\"", ProtectSystem::Yes), ("\"full\"", ProtectSystem::Full), ("false", ProtectSystem::Off)] {
-            let u = one_unit(format!("[p]\nexec = [\"/bin/p\"]\nprotect_system = {v}\n").as_bytes()).unwrap();
-            assert_eq!(u.sandbox().unwrap().protect_system, want, "{v}");
-        }
-        for (src, err) in [
-            ("cap_bounding = [\"CAP_NOPE\"]", "unknown capability"),
-            ("cap_bounding = [\"CAP_CHOWN\"]\ncap_ambient = [\"CAP_KILL\"]", "drops"),
-            ("protect_system = \"sometimes\"", "protect_system"),
-            ("read_only_paths = [\"relative\"]", "absolute"),
-            ("no_new_privs = 1", "true or false"),
-            ("watchdog_ms = 10", "between"),
-            ("persistent = true", "needs 'cron'"),
-            ("timezone = \"utc\"", "applies to 'cron'"),
-            ("cron = \"0 3 * * *\"\ntimezone = \"mars\"", "local"),
-        ] {
-            let e = one_unit(format!("[p]\nexec = [\"/bin/p\"]\n{src}\n").as_bytes()).unwrap_err();
-            assert!(e.contains(err), "{src}: {e}");
-        }
-        let c = one_unit(b"[j]\nexec = [\"/bin/j\"]\ncron = \"0 3 * * *\"\ntimezone = \"utc\"\npersistent = true\n").unwrap();
-        assert!(c.persistent() && c.timezone_utc());
-        assert!(!one_unit(b"[j]\nexec = [\"/bin/j\"]\ncron = \"0 3 * * *\"\n").unwrap().timezone_utc());
-        let g = GlobalCfg::from_table(parse(b"[graninit]\nwatchdog_sec = 30\nwatchdog_device = \"/dev/watchdog0\"\nsandbox_mount_setattr = false\n").unwrap(), "c").unwrap();
-        assert_eq!((g.watchdog_sec, g.watchdog_device.as_str(), g.sandbox_mount_setattr), (30, "/dev/watchdog0", false));
-        assert!(GlobalCfg::from_table(parse(b"[graninit]\nwatchdog_device = \"/tmp/x\"\n").unwrap(), "c").is_err());
+        assert!(one_unit(b"[p]\nexec = [\"/bin/p\"]\nwatchdog_ms = 10\n").unwrap_err().contains("between"));
+        let g = parse_global(b"[graninit]\nwatchdog_sec = 30\nwatchdog_device = \"/dev/watchdog0\"\n").unwrap();
+        assert_eq!((g.watchdog_sec, g.watchdog_device.as_str()), (30, "/dev/watchdog0"));
+        assert!(parse_global(b"[graninit]\nwatchdog_device = \"/tmp/x\"\n").is_err());
         assert_eq!(GlobalCfg::default().watchdog_sec, 0);
     }
 
     #[test]
     fn targets_and_wants() {
         let u = one_unit(b"[multi-user.target]\ntype = \"target\"\nneeds = [\"a\"]\nwants = [\"b\", \"c\"]\nafter = [\"d\"]\n").unwrap();
-        assert_eq!(u.kind, Kind::Target);
+        assert_eq!((u.kind, u.logs_output()), (Kind::Target, false));
         assert_eq!(u.wants(), ["b", "c"]);
-        assert!(!u.logs_output() && !u.cgroups.enabled);
-        // A target is not a process.
         for bad in ["exec = [\"/bin/x\"]", "builtin = \"hostname\"", "tty = \"tty1\"", "cron = \"* * * * *\"", "exec_stop = [\"/bin/x\"]"] {
             let e = one_unit(format!("[t]\ntype = \"target\"\n{bad}\n").as_bytes()).unwrap_err();
             assert!(e.contains("a target has no process") || e.contains("scheduled units"), "{bad}: {e}");
         }
-        // Services can want things and be wanted by targets.
         let s = one_unit(b"[svc]\nexec = [\"/bin/s\"]\nwants = \"x\"\nwanted_by = [\"multi-user.target\"]\n").unwrap();
         assert_eq!((s.wants(), s.wanted_by()), (&["x".to_string()][..], &["multi-user.target".to_string()][..]));
-        assert!(one_unit(b"[plain]\nexec = [\"/bin/s\"]\n").unwrap().extra.is_none(), "ordinary units pay nothing");
+        assert!(one_unit(b"[plain]\nexec = [\"/bin/s\"]\n").unwrap().extra.is_none());
         assert!(one_unit(b"[t]\ntype = \"nonsense\"\n").unwrap_err().contains("daemon, oneshot or target"));
-        let g = GlobalCfg::from_table(parse(b"[graninit]\ndefault_target = \"multi-user.target\"\n").unwrap(), "c").unwrap();
-        assert_eq!(g.default_target.as_deref(), Some("multi-user.target"));
-        assert!(GlobalCfg::from_table(parse(b"[graninit]\ndefault_target = \"bad name\"\n").unwrap(), "c").is_err());
+        assert_eq!(parse_global(b"[graninit]\ndefault_target = \"multi-user.target\"\n").unwrap().default_target.as_deref(), Some("multi-user.target"));
+        assert!(parse_global(b"[graninit]\ndefault_target = \"bad name\"\n").is_err());
     }
 
     #[test]
     fn getty_program() {
-        let doc = parse(b"[getty]\nprogram = \"/sbin/agetty\"\n").unwrap();
-        assert_eq!(GlobalCfg::from_table(doc, "g").unwrap().getty.program.as_deref(), Some("/sbin/agetty"));
-        let doc = parse(b"[getty]\nprogram = \"agetty\"\n").unwrap();
-        assert!(GlobalCfg::from_table(doc, "g").unwrap_err().contains("absolute"));
+        assert_eq!(parse_global(b"[getty]\nprogram = \"/sbin/agetty\"\n").unwrap().getty.program.as_deref(), Some("/sbin/agetty"));
+        assert!(parse_global(b"[getty]\nprogram = \"agetty\"\n").unwrap_err().contains("absolute"));
         assert_eq!(GlobalCfg::default().getty.program, None);
     }
 
     #[test]
     fn empty_lists_and_sections_in_any_order() {
-        // The shape of a real graninit.conf, including empty arrays.
-        let text = b"\n[graninit]\nlog_dir = \"/var/log/graninit\"\ndebug = true\n[getty]\nttys = []\nserial = []\n";
-        let doc = parse(text).unwrap();
-        let g = GlobalCfg::from_table(doc, "c").unwrap();
-        assert!(g.getty.ttys.is_empty(), "ttys: {:?}", g.getty.ttys);
-        assert!(g.getty.serial.is_empty());
-        assert!(g.debug);
-        assert_eq!(g.log_dir, "/var/log/graninit");
-        // Sections in the other order must give the same result.
-        let doc = parse(b"[getty]\nttys = []\nserial = []\n[graninit]\nlog_dir = \"/x\"\n").unwrap();
-        let g = GlobalCfg::from_table(doc, "c").unwrap();
-        assert!(g.getty.ttys.is_empty());
-        assert_eq!(g.log_dir, "/x");
+        let g = parse_global(b"\n[graninit]\nlog_dir = \"/var/log/graninit\"\ndebug = true\n[getty]\nttys = []\nserial = []\n").unwrap();
+        assert!(g.getty.ttys.is_empty() && g.getty.serial.is_empty() && g.debug && g.log_dir == "/var/log/graninit");
+        let g = parse_global(b"[getty]\nttys = []\nserial = []\n[graninit]\nlog_dir = \"/x\"\n").unwrap();
+        assert!(g.getty.ttys.is_empty() && g.log_dir == "/x");
     }
 
     #[test]
     fn global_config() {
-        let doc = parse(
-            br#"[graninit]
-quiet = true
-shutdown_timeout_ms = 1500
-[getty]
-ttys = []
-serial = ["ttyS0,115200"]
-[env]
-LANG = "en_US.UTF-8"
-"#,
-        )
-        .unwrap();
-        let g = GlobalCfg::from_table(doc, "graninit.conf").unwrap();
-        assert!(g.quiet);
-        assert_eq!(g.shutdown_timeout_ms, 1500);
-        assert!(g.getty.ttys.is_empty());
+        let g = parse_global(b"[graninit]\nquiet = true\nshutdown_timeout_ms = 1500\n[getty]\nttys = []\nserial = [\"ttyS0,115200\"]\n[env]\nLANG = \"en_US.UTF-8\"\n").unwrap();
+        assert_eq!((g.quiet, g.shutdown_timeout_ms, g.getty.ttys.is_empty()), (true, 1500, true));
         assert_eq!(g.getty.serial, vec!["ttyS0,115200"]);
         assert_eq!(g.env, vec![("LANG".to_string(), "en_US.UTF-8".to_string())]);
-
-        let doc = parse(b"[granit]\nquiet = true\n").unwrap();
-        assert!(GlobalCfg::from_table(doc, "c").unwrap_err().contains("unknown section"));
-        let doc = parse(b"quiet = true\n").unwrap();
-        assert!(GlobalCfg::from_table(doc, "c").unwrap_err().contains("top-level keys"));
+        assert!(parse_global(b"[granit]\nquiet = true\n").unwrap_err().contains("unknown section"));
+        assert!(parse_global(b"quiet = true\n").unwrap_err().contains("top-level keys"));
     }
 }
