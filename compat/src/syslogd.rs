@@ -135,6 +135,7 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
                 return 0; // SIGTERM / SIGINT
             }
             let fd = ev.data as RawFd;
+            let mut wrote_any = false;
             while let Ok(len) = sys::recv(fd, &mut buf) {
                 if len == 0 { break; }
                 if let Some(rec) = parse_datagram(&buf[..len]) {
@@ -148,7 +149,13 @@ pub fn run(_args: &[&str], envp: &[(String, String)]) -> i32 {
                     if let Some(f) = log_fd {
                         let _ = sys::write_all(f, line.as_bytes());
                         written += line.len() as u64;
+                        wrote_any = true;
                     }
+                }
+            }
+            if wrote_any {
+                if let Some(f) = log_fd {
+                    let _ = sys::fdatasync(f);
                 }
             }
         }

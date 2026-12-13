@@ -325,7 +325,7 @@ pub fn run(args: &[&str], envp: &[(String, String)]) -> i32 {
                         if !pairs.is_empty() { let _ = conn.update_activation_env(&pairs); }
                         reply_ok(&mut conn, &msg, "", Vec::new());
                     }
-                    "Subscribe" | "Unsubscribe" | "Reload" => {
+                    "Subscribe" | "Unsubscribe" | "Reload" | "ResetFailed" | "ResetFailedUnit" => {
                         if member == "Reload" {
                             let _ = client::ask("daemon-reload", &ctl_path);
                             bus_map = load_bus_map(svcs_dir);

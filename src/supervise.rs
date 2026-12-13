@@ -652,6 +652,9 @@ impl Manager {
             self.stats.log_write_errors += 1;
         } else {
             self.log_flushed += out.len() as u64;
+            if self.cfg.debug && !self.rt.user {
+                let _ = sys::fdatasync(fd);
+            }
         }
         out.clear();
     }

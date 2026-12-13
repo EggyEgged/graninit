@@ -126,8 +126,9 @@ fn switch_vt(vtnr: u32) {
     if current_active_vt() == Some(vtnr) {
         return;
     }
-    if let Ok(tty0) = sys::open(b"/dev/tty0", sys::o::RDWR | sys::o::CLOEXEC, 0) {
-        let _ = sys::ioctl_us(tty0, VT_ACTIVATE, vtnr as usize);
+    if let Ok(tty0) = sys::open(b"/dev/tty0", sys::o::RDWR | sys::o::CLOEXEC | sys::o::NOCTTY, 0) {
+        let rc = sys::ioctl_us(tty0, VT_ACTIVATE, vtnr as usize);
+        let _ = sys::write_all(2, format!("logind: switch_vt tty{vtnr} ok={}\n", rc.is_ok()).as_bytes());
         sys::close_quiet(tty0);
     }
 }
@@ -300,16 +301,26 @@ fn spawn_user_manager(uid: u32, pw: &PasswdEntry, runtime_dir: &str) -> i32 {
     setup.set_user((uid, pw.gid, groups));
     let null = sys::open(b"/dev/null", sys::o::RDWR | sys::o::CLOEXEC, 0).unwrap_or(0);
     let fds = [(null, 0), (null, 1), (null, 2)];
-    let pid = setup.spawn(&fds, None, true).unwrap_or(0);
+    let pid = match setup.spawn(&fds, None, true) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = sys::write_all(2, format!("logind: spawn_user_manager uid={uid} FAILED: {e:?}\n").as_bytes());
+            if null > 2 { sys::close_quiet(null); }
+            return 0;
+        }
+    };
     if null > 2 { sys::close_quiet(null); }
     // Wait up to 500ms for $XDG_RUNTIME_DIR/bus so pam_systemd.so exports DBUS_SESSION_BUS_ADDRESS.
     let bus = format!("{runtime_dir}/bus");
+    let mut bus_ready = false;
     for _ in 0..50 {
         if sys::stat(bus.as_bytes()).is_ok() {
+            bus_ready = true;
             break;
         }
         sys::clock_nanosleep(sys::CLOCK_MONOTONIC, 10_000_000);
     }
+    let _ = sys::write_all(2, format!("logind: spawn_user_manager uid={uid} pid={pid} bus_ready={bus_ready}\n").as_bytes());
     pid
 }
 
@@ -716,6 +727,7 @@ fn sync_active_vt(conn: &mut BusConn, sessions: &mut [Session], vtnr: u32) {
 
 fn teardown_session(conn: &mut BusConn, ep: RawFd, sessions: &mut Vec<Session>, idx: usize) {
     let mut sess = sessions.remove(idx);
+    let _ = sys::write_all(2, format!("logind: teardown session {} (was_active={})\n", sess.id, sess.active).as_bytes());
     let was_active = sess.active;
     sess.release_all_devices();
     let _ = sys::epoll_ctl(ep, sys::EPOLL_CTL_DEL, sess.fifo_read, EpollEvent { events: 0, data: 0 });
@@ -1327,9 +1339,26 @@ fn encode_property(path: &str, iface: &str, prop: &str, sessions: &[Session], en
         }
         return true;
     }
-    if iface == IFACE_USER {
+    if iface == IFACE_USER || path.starts_with("/org/freedesktop/login1/user/") {
+        let uid: u32 = path
+            .strip_prefix("/org/freedesktop/login1/user/_")
+            .and_then(|s| s.parse().ok())
+            .or_else(|| sessions.iter().rev().find(|s| s.active).map(|s| s.uid))
+            .unwrap_or(1000);
+        let pw = lookup_uid(uid);
         match prop {
+            "UID" => enc.push_variant_u32(uid),
+            "GID" => enc.push_variant_u32(pw.gid),
+            "Name" => enc.push_variant_str(&pw.name),
+            "RuntimePath" => enc.push_variant_str(&format!("/run/user/{uid}")),
             "State" => enc.push_variant_str("active"),
+            "Display" => {
+                if let Some(s) = sessions.iter().rev().find(|s| s.uid == uid) {
+                    enc.push_variant_struct_so(&s.id, &s.obj_path());
+                } else {
+                    enc.push_variant_struct_so("", "/");
+                }
+            }
             _ => return false,
         }
         return true;

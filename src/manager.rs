@@ -509,7 +509,12 @@ impl Manager {
 
     pub(crate) fn selflog_write(&mut self, text: &[u8]) {
         let Some(fd) = self.selflog else { return };
-        if sys::write_all(fd, text).is_ok() { self.selflog_written += text.len() as u64; }
+        if sys::write_all(fd, text).is_ok() {
+            self.selflog_written += text.len() as u64;
+            if self.cfg.debug && !self.rt.user {
+                let _ = sys::fdatasync(fd);
+            }
+        }
         if self.selflog_written > self.cfg.log_max_bytes {
             let mut path = [0u8; 512];
             let n = self.log_path("graninit", &mut path);

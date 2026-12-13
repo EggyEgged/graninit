@@ -40,6 +40,7 @@ pub mod nr {
     pub const WAIT4: usize = 61;
     pub const KILL: usize = 62;
     pub const FCNTL: usize = 72;
+    pub const FDATASYNC: usize = 75;
     pub const CHDIR: usize = 80;
     pub const FCHMOD: usize = 91;
     pub const FCHOWN: usize = 93;
@@ -1009,6 +1010,7 @@ pub fn mount(src: Option<&[u8]>, target: &[u8], fstype: Option<&[u8]>, flags: us
 }
 
 pub fn sync() { unsafe { sc0(nr::SYNC) }; }
+pub fn fdatasync(fd: RawFd) -> Res<()> { unsafe { ck(sc1(nr::FDATASYNC, fd as usize)) }.map(|_| ()) }
 
 // ------------------------------------------------ capabilities, pidfd, SCM_RIGHTS
 
