@@ -376,10 +376,17 @@ fn bump_count(count: &mut u32, was: bool, now: bool) {
 
 fn apply_unit_exec_attrs(s: &mut ExecSetup, cfg: &UnitCfg, user: Option<&(u32, u32, Vec<u32>)>) -> Result<(), String> {
     if let Some(ids) = user { s.set_user(ids.clone()); }
+    s.ambient_caps = cfg.ambient_caps();
     s.nice = cfg.nice;
     s.oom_score_adj = cfg.oom_score_adj.unwrap_or(crate::exec::DEFAULT_OOM_SCORE_ADJ);
     s.umask = cfg.umask;
     s.rlimits = cfg.rlimits.clone();
+    if cfg.kind != Kind::Target {
+        let cg_dir = format!("/sys/fs/cgroup/system.slice/{}.service", cfg.name);
+        if sys::mkdir(cg_dir.as_bytes(), 0o755).is_ok() || sys::stat(cg_dir.as_bytes()).is_ok() {
+            s.set_cgroup_procs(&format!("{cg_dir}/cgroup.procs"));
+        }
+    }
     s.set_chdir(cfg.chdir.as_deref())
 }
 
@@ -1087,7 +1094,7 @@ impl Manager {
             self.run_builtin(idx);
         } else {
             let u = &self.units[idx as usize];
-            let can_pool = u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || u.cfg.ready == Ready::Notify;
+            let can_pool = u.dependents.is_empty() || u.cfg.kind == Kind::Oneshot || matches!(u.cfg.ready, Ready::Notify | Ready::Dbus);
             self.spawn_unit(idx, pool, can_pool);
         }
     }
@@ -1148,6 +1155,15 @@ impl Manager {
             }
             match failed {
                 None => {
+                    for spec in &specs {
+                        if let crate::config::SockAddr::Path(target) = &spec.addr {
+                            for link in &spec.symlinks {
+                                let _ = ensure_parent_dir(link.as_bytes());
+                                let _ = sys::unlink(link.as_bytes());
+                                let _ = sys::symlink(target.as_bytes(), link.as_bytes());
+                            }
+                        }
+                    }
                     self.units[idx].socks = fds;
                     if matches!(self.units[idx].last, Last::Socket(_)) {
                         self.units[idx].state = State::Dead;
@@ -1370,9 +1386,9 @@ impl Manager {
                     }
                 }
                 let (kind, ready, ready_timeout) = { let u = &self.units[idx as usize]; (u.cfg.kind, u.cfg.ready, u.cfg.ready_timeout_ms) };
-                if kind == Kind::Oneshot || ready == Ready::Notify {
+                if kind == Kind::Oneshot || matches!(ready, Ready::Notify | Ready::Dbus) {
                     self.set_state(idx, State::Starting);
-                    if ready == Ready::Notify { self.set_timer(idx, Some((Timer::Ready, now + ms(ready_timeout)))); }
+                    if matches!(ready, Ready::Notify | Ready::Dbus) { self.set_timer(idx, Some((Timer::Ready, now + ms(ready_timeout)))); }
                 } else {
                     if self.units[idx as usize].ready_at == 0 { self.units[idx as usize].ready_at = now; }
                     self.become_ready(idx);
@@ -1606,7 +1622,7 @@ mod bind_tests {
     use crate::config::{SockAddr, SockKind, SocketSpec};
 
     fn spec(kind: SockKind, addr: SockAddr, mode: u32) -> SocketSpec {
-        SocketSpec { kind, addr, mode, name: "t".into(), ipv6_only: false }
+        SocketSpec { kind, addr, mode, name: "t".into(), ipv6_only: false, symlinks: Vec::new() }
     }
 
     fn dir(name: &str) -> String {

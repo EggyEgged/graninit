@@ -366,7 +366,7 @@ pub enum Kind { #[default] Daemon, Oneshot, Target }
 pub enum Restart { #[default] Always, OnFailure, Never }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub enum Ready { #[default] Spawn, Notify }
+pub enum Ready { #[default] Spawn, Notify, Dbus }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Output { #[default] Log, Console, Null, Inherit }
@@ -447,6 +447,7 @@ pub struct SocketSpec {
     pub mode: u32,
     pub name: String,
     pub ipv6_only: bool,
+    pub symlinks: Vec<String>,
 }
 
 pub const MAX_SOCKETS: usize = 13;
@@ -530,7 +531,7 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
     let mut out: Vec<SocketSpec> = Vec::with_capacity(items.len());
     for item in items {
         let Value::Table(t) = item else { return Err(shape()) };
-        let (mut listen, mut mode, mut name, mut v6only) = (None, None, None, false);
+        let (mut listen, mut mode, mut name, mut v6only, mut symlinks) = (None, None, None, false, Vec::new());
         for (k, val) in &t.entries {
             match (k.as_str(), val) {
                 ("listen", Value::Str(s)) => listen = Some(parse_listen(s).map_err(|e| format!("{where_}: sockets: {e}"))?),
@@ -544,7 +545,15 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
                     name = Some(n.clone());
                 }
                 ("ipv6_only", Value::Bool(b)) => v6only = *b,
-                (other, _) => return Err(format!("{where_}: sockets: unknown or mistyped key '{other}' (listen, mode, name, ipv6_only)")),
+                ("symlinks", v) => {
+                    for s in want_names("symlinks", v, where_)? {
+                        if !s.starts_with('/') || s.contains('\0') || s.split('/').any(|c| c == "..") {
+                            return Err(format!("{where_}: sockets: bad symlink path '{s}'"));
+                        }
+                        symlinks.push(s);
+                    }
+                }
+                (other, _) => return Err(format!("{where_}: sockets: unknown or mistyped key '{other}' (listen, mode, name, ipv6_only, symlinks)")),
             }
         }
         let Some((kind, addr)) = listen else { return Err(format!("{where_}: every socket needs listen = \"kind:address\"")); };
@@ -554,7 +563,7 @@ fn want_sockets(unit: &str, v: &Value, where_: &str) -> CfgResult<Vec<SocketSpec
         if out.iter().any(|o| o.kind == kind && o.addr == addr) {
             return Err(format!("{where_}: sockets: the same address twice"));
         }
-        out.push(SocketSpec { kind, addr, mode: mode.unwrap_or(0o666), name: name.unwrap_or_else(|| unit.to_string()), ipv6_only: v6only });
+        out.push(SocketSpec { kind, addr, mode: mode.unwrap_or(0o666), name: name.unwrap_or_else(|| unit.to_string()), ipv6_only: v6only, symlinks });
     }
     Ok(out)
 }
@@ -581,6 +590,8 @@ pub struct UnitExtra {
     pub sockets: Vec<SocketSpec>,
     pub on_demand: Option<bool>,
     pub watchdog_ms: Option<u64>,
+    pub ambient_caps: u64,
+    pub bus_name: Option<String>,
 }
 
 macro_rules! extra_accessors {
@@ -603,6 +614,8 @@ impl UnitCfg {
     pub fn condition_virtualization(&self) -> Option<VirtCond> { self.extra.as_ref().and_then(|e| e.condition_virtualization) }
     pub fn on_demand(&self) -> bool { self.extra.as_ref().and_then(|e| e.on_demand).unwrap_or(true) }
     pub fn watchdog_ms(&self) -> u64 { self.extra.as_ref().and_then(|e| e.watchdog_ms).unwrap_or(0) }
+    pub fn ambient_caps(&self) -> u64 { self.extra.as_ref().map_or(0, |e| e.ambient_caps) }
+    pub fn bus_name(&self) -> Option<&str> { self.extra.as_ref().and_then(|e| e.bus_name.as_deref()) }
     pub fn has_conditions(&self) -> bool { !self.condition_path_exists().is_empty() || self.condition_virtualization().is_some() }
 
     fn extra_mut(&mut self) -> &mut UnitExtra { self.extra.get_or_insert_with(Default::default) }
@@ -765,6 +778,24 @@ fn want_duration_ns(key: &str, v: &Value, where_: &str) -> CfgResult<u64> {
     };
     ns.filter(|&n| n >= 50_000_000)
         .ok_or_else(|| format!("{where_}: '{key}' must be >= 50ms (e.g. \"30s\", \"5m\", \"1h\")"))
+}
+
+pub fn cap_from_name(name: &str) -> Option<u32> {
+    let n = name.strip_prefix("CAP_").unwrap_or(name);
+    Some(match n {
+        "CHOWN" => 0, "DAC_OVERRIDE" => 1, "DAC_READ_SEARCH" => 2, "FOWNER" => 3,
+        "FSETID" => 4, "KILL" => 5, "SETGID" => 6, "SETUID" => 7, "SETPCAP" => 8,
+        "LINUX_IMMUTABLE" => 9, "NET_BIND_SERVICE" => 10, "NET_BROADCAST" => 11,
+        "NET_ADMIN" => 12, "NET_RAW" => 13, "IPC_LOCK" => 14, "IPC_OWNER" => 15,
+        "SYS_MODULE" => 16, "SYS_RAWIO" => 17, "SYS_CHROOT" => 18, "SYS_PTRACE" => 19,
+        "SYS_PACCT" => 20, "SYS_ADMIN" => 21, "SYS_BOOT" => 22, "SYS_NICE" => 23,
+        "SYS_RESOURCE" => 24, "SYS_TIME" => 25, "SYS_TTY_CONFIG" => 26, "MKNOD" => 27,
+        "LEASE" => 28, "AUDIT_WRITE" => 29, "AUDIT_CONTROL" => 30, "SETFCAP" => 31,
+        "MAC_OVERRIDE" => 32, "MAC_ADMIN" => 33, "SYSLOG" => 34, "WAKE_ALARM" => 35,
+        "BLOCK_SUSPEND" => 36, "AUDIT_READ" => 37, "PERFMON" => 38, "BPF" => 39,
+        "CHECKPOINT_RESTORE" => 40,
+        _ => return None,
+    })
 }
 
 pub fn signal_from_name(s: &str) -> Option<i32> {
@@ -977,7 +1008,20 @@ impl UnitCfg {
                 }
                 "stop_timeout_ms" => u.stop_timeout_ms = want_ms(&key, &v, &w)?,
                 "kill_mode" => u.kill_mode = want_enum(&key, &v, &w, &[("group", KillMode::Group), ("process", KillMode::Process), ("mixed", KillMode::Mixed)], "group, process or mixed")?,
-                "ready" => u.ready = want_enum(&key, &v, &w, &[("spawn", Ready::Spawn), ("notify", Ready::Notify)], "spawn or notify")?,
+                "ready" => u.ready = want_enum(&key, &v, &w, &[("spawn", Ready::Spawn), ("notify", Ready::Notify), ("dbus", Ready::Dbus)], "spawn, notify or dbus")?,
+                "bus_name" => {
+                    let b = want_str(&key, &v, &w)?;
+                    if b.is_empty() || b.len() > 255 || !b.contains('.') { return Err(format!("{w}: invalid 'bus_name' '{b}'")); }
+                    u.extra_mut().bus_name = Some(b.to_string());
+                }
+                "ambient_caps" => {
+                    let mut mask = 0u64;
+                    for cap in want_names(&key, &v, &w)? {
+                        let bit = cap_from_name(&cap).ok_or_else(|| format!("{w}: unknown capability '{cap}'"))?;
+                        mask |= 1u64 << bit;
+                    }
+                    u.extra_mut().ambient_caps = mask;
+                }
                 "ready_timeout_ms" => u.ready_timeout_ms = want_ms(&key, &v, &w)?,
                 "hook_timeout_ms" => u.hook_timeout_ms = want_ms(&key, &v, &w)?,
                 "output" => u.output = want_enum(&key, &v, &w, &[("log", Output::Log), ("console", Output::Console), ("null", Output::Null), ("inherit", Output::Inherit)], "log, console, null or inherit")?,

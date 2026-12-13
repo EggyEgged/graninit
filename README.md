@@ -1,8 +1,8 @@
 # graninit
 
-An **experimental** single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) engineered for **maximum speed and minimum memory footprint**. It is built for minimal systems: early boot is done natively in PID 1, and services are configured with compact TOML `.gran` files. It is **not a drop-in replacement for systemd on a desktop**: there is no logind and no journal.
+An ultra-fast single-process Linux init system and service supervisor written in **pure Rust** (`#![no_std]`, no libc, zero external crates) paired with a freestanding `graninit-compat` companion binary for full drop-in dual-boot compatibility on `systemd` desktop and server distributions (Fedora, Arch Linux, Solus, Debian/Ubuntu).
 
-- **302 KiB** static freestanding `x86_64` ELF binary (PID 1 + CLI client + `poweroff`/`reboot`/`halt`/`shutdown` in one binary); the ~11 KiB of client-only code sits in a segment of its own ([link/cold.ld](link/cold.ld))
+- **310 KiB** static freestanding `x86_64` PID 1 binary (`graninit`) + **155 KiB** companion (`graninit-compat`: `logind`, `dbus-bridge`, `syslogd`, `import`, `mount-local`, `boot-sync`, and dual-boot `systemctl`/`journalctl`/`loginctl` wrappers)
 - **372–464 KiB** PID 1 RSS (even supervising 50 services with per-service timestamped log pipes enabled)
 - **0.94 ms** boot to 10 running services; **1.89 ms** boot to 50 running services (64-way zero-COW multi-core `CLONE_VM` parallel spawning)
 - **0.000 ms/s** idle CPU and **0 runtime heap allocations** in steady-state supervision

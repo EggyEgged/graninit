@@ -7,6 +7,6 @@ fn main() {
     println!("cargo:rerun-if-changed=link/cold.ld");
     if std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-none") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-        println!("cargo:rustc-link-arg-bins=-T{dir}/link/cold.ld");
+        println!("cargo:rustc-link-arg-bin=graninit=-T{dir}/link/cold.ld");
     }
 }

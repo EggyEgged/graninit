@@ -53,6 +53,7 @@ SECTIONS
        catch-all wildcards and sit in their own PT_LOAD segment. */
     .text.rare : {
         *(.text*_RNv*8graninit8shutdown* .text*_RNCNv*8graninit8shutdown*)
+        *(.text*_RNv*8graninit7selinux* .text*_RNCNv*8graninit7selinux*)
         *(.text*_RNv*8graninit8builtins* .text*_RNCNv*8graninit8builtins*)
         *(.text*_RNv*8graninit7manager*reload_config* .text*_RNCNv*8graninit7manager*reload_config*)
         *(.text*_RNv*8graninit12report_panic* .text*_RNv*8graninit4limp*)

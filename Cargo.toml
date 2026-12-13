@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "compat"]
+default-members = [".", "compat"]
+
 [package]
 name = "graninit"
 version = "0.1.0"

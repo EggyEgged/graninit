@@ -280,6 +280,8 @@ pub struct ExecSetup {
     oom_error: AtomicU32,
     pub umask: Option<u32>,
     pub rlimits: Vec<(usize, u64)>,
+    pub ambient_caps: u64,
+    pub cgroup_procs: Option<Box<[u8]>>,
     #[cfg(test)]
     pub test_stall_fifo: Option<Box<[u8]>>,
 }
@@ -317,9 +319,17 @@ impl ExecSetup {
             chdir: None, user: None, nice: None,
             oom_score_adj: DEFAULT_OOM_SCORE_ADJ, oom_error: AtomicU32::new(0),
             umask: None, rlimits: Vec::new(),
+            ambient_caps: 0, cgroup_procs: None,
             #[cfg(test)]
             test_stall_fifo: None,
         })
+    }
+
+    pub fn set_cgroup_procs(&mut self, path: &str) {
+        let mut b = Vec::with_capacity(path.len() + 1);
+        b.extend_from_slice(path.as_bytes());
+        b.push(0);
+        self.cgroup_procs = Some(b.into_boxed_slice());
     }
 
     /// `uid 0` keeps the parent's credentials.
@@ -821,10 +831,22 @@ unsafe fn child_exec(slot: &PoolSlot) -> Result<(), (Stage, Errno)> {
     if let Some(dir) = &setup.chdir {
         sys::chdir(dir).map_err(at(Stage::Chdir))?;
     }
+    if let Some(cg) = setup.cgroup_procs.as_deref() {
+        if let Ok(fd) = sys::openat_c(sys::AT_FDCWD, cg.as_ptr(), sys::o::WRONLY | sys::o::CLOEXEC) {
+            let _ = sys::write(fd, b"0\n");
+            sys::close_quiet(fd);
+        }
+    }
+    if setup.ambient_caps != 0 && setup.user.is_some() {
+        let _ = sys::prctl(sys::PR_SET_KEEPCAPS, 1);
+    }
     if let Some((uid, gid, groups)) = &setup.user {
         sys::setgroups(groups).map_err(at(Stage::SetGroups))?;
         sys::setgid(*gid).map_err(at(Stage::SetGid))?;
         sys::setuid(*uid).map_err(at(Stage::SetUid))?;
+    }
+    if setup.ambient_caps != 0 {
+        let _ = sys::apply_ambient_caps(setup.ambient_caps);
     }
     if let Some(nice) = setup.nice {
         let _ = sys::setpriority(nice);

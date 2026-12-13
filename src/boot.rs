@@ -158,6 +158,8 @@ pub struct Cmdline {
     pub quiet: bool,
     /// `graninit.debug[=1]`: log every spawn, exit, timer and shutdown step.
     pub debug: bool,
+    /// `graninit.selinux=permissive`: override SELinux enforcing mode.
+    pub selinux_permissive: bool,
     unit: InlineStr<CMDLINE_NAME>,
     masks: [InlineStr<CMDLINE_NAME>; CMDLINE_MASKS],
     nmasks: u8,
@@ -195,6 +197,7 @@ impl Cmdline {
         self.rescue |= other.rescue;
         self.quiet |= other.quiet;
         self.debug |= other.debug;
+        self.selinux_permissive |= other.selinux_permissive;
         if self.unit.len == 0 && other.unit.len != 0 {
             self.unit = other.unit;
         }
@@ -212,6 +215,7 @@ pub fn parse_cmdline(s: &str) -> Cmdline {
             "single" | "rescue" | "graninit.rescue" | "graninit-rescue" => c.rescue = true,
             "quiet" | "graninit.quiet" | "graninit-quiet" => c.quiet = true,
             "graninit.debug" | "graninit-debug" => c.debug = !matches!(val, Some("0" | "false" | "no" | "off")),
+            "graninit.selinux" => c.selinux_permissive = matches!(val, Some("permissive" | "0")),
             "graninit.unit" | "graninit-unit" => if let Some(v) = val {
                 c.rescue |= matches!(v, "rescue" | "rescue.target" | "single");
                 c.unit.set(v);
@@ -307,6 +311,14 @@ pub fn mount_pseudo(mounts: bool, cgroup2: bool) -> MountReport {
         {
             report.suppressed.push(format!("cannot mount cgroup2 on /sys/fs/cgroup: {}", sys::Errno::PERM));
         }
+    }
+    // Move PID 1 into /sys/fs/cgroup/init.scope so root cgroup stays free of
+    // processes (cgroup v2 "no internal processes" rule) and create slices.
+    if cgroup2 && sys_ok && present(b"/sys/fs/cgroup", &[sys::CGROUP2_SUPER_MAGIC]) {
+        let _ = sys::mkdir(b"/sys/fs/cgroup/init.scope", 0o755);
+        let _ = sys::write_attr(b"/sys/fs/cgroup/init.scope/cgroup.procs", b"1\n");
+        let _ = sys::mkdir(b"/sys/fs/cgroup/system.slice", 0o755);
+        let _ = sys::mkdir(b"/sys/fs/cgroup/user.slice", 0o755);
     }
     report
 }

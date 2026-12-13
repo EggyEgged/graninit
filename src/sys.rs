@@ -28,6 +28,8 @@ pub mod nr {
     pub const CONNECT: usize = 42;
     pub const SENDTO: usize = 44;
     pub const RECVFROM: usize = 45;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
     pub const BIND: usize = 49;
     pub const LISTEN: usize = 50;
     pub const SOCKETPAIR: usize = 53;
@@ -50,6 +52,8 @@ pub mod nr {
     pub const GETGROUPS: usize = 115;
     pub const SETGROUPS: usize = 116;
     pub const GETPGID: usize = 121;
+    pub const CAPGET: usize = 125;
+    pub const CAPSET: usize = 126;
     pub const STATFS: usize = 137;
     pub const SETPRIORITY: usize = 141;
     pub const PRCTL: usize = 157;
@@ -86,6 +90,7 @@ pub mod nr {
     pub const INOTIFY_INIT1: usize = 294;
     pub const PRLIMIT64: usize = 302;
     pub const KCMP: usize = 312;
+    pub const PIDFD_OPEN: usize = 434;
 }
 
 // Raw `syscall` wrappers; -4095..=-1 is negative errno (`ck` converts to `Res`).
@@ -442,6 +447,7 @@ pub struct Stat {
     pub size: u64,
     pub ino: u64,
     pub dev: u64,
+    pub rdev: u64,
 }
 
 impl Stat {
@@ -607,6 +613,7 @@ fn stat_from_buf(b: &[u64; SIZEOF_STAT / 8]) -> Stat {
         size: b[STAT_OFF_SIZE / 8],
         ino: b[1],
         dev: b[0],
+        rdev: b[5],
     }
 }
 
@@ -996,6 +1003,156 @@ pub fn mount(src: Option<&[u8]>, target: &[u8], fstype: Option<&[u8]>, flags: us
 }
 
 pub fn sync() { unsafe { sc0(nr::SYNC) }; }
+
+// ------------------------------------------------ capabilities, pidfd, SCM_RIGHTS
+
+pub const PR_SET_KEEPCAPS: i32 = 8;
+pub const PR_CAP_AMBIENT: usize = 47;
+pub const PR_CAP_AMBIENT_RAISE: usize = 2;
+pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+pub const SCM_RIGHTS: i32 = 1;
+pub const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CapHeader {
+    pub version: u32,
+    pub pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CapData {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
+}
+
+/// Raises the requested capability bitmask into inheritable + ambient sets.
+/// Call after `setuid` (with `PR_SET_KEEPCAPS=1` set before `setuid`).
+pub fn apply_ambient_caps(mask: u64) -> Res<()> {
+    let mut hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let mut data = [CapData::default(); 2];
+    unsafe { ck(sc2(nr::CAPGET, &mut hdr as *mut CapHeader as usize, data.as_mut_ptr() as usize)) }?;
+    let lo = mask as u32;
+    let hi = (mask >> 32) as u32;
+    data[0].inheritable |= lo & data[0].permitted;
+    data[1].inheritable |= hi & data[1].permitted;
+    unsafe { ck(sc2(nr::CAPSET, &hdr as *const CapHeader as usize, data.as_ptr() as usize)) }?;
+    for bit in 0..64u32 {
+        if (mask & (1u64 << bit)) != 0 {
+            let _ = unsafe { ck(sc5(nr::PRCTL, PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, bit as usize, 0, 0)) };
+        }
+    }
+    Ok(())
+}
+
+pub fn pidfd_open(pid: i32, flags: u32) -> Res<RawFd> {
+    unsafe { ck(sc2(nr::PIDFD_OPEN, pid as usize, flags as usize)) }.map(|r| r as RawFd)
+}
+
+pub fn chown_path(path: &[u8], uid: u32, gid: u32) -> Res<()> {
+    with_path(path, |p| unsafe { ck(sc5(nr::FCHOWNAT, AT_FDCWD as usize, p as usize, uid as usize, gid as usize, 0)) }).map(|_| ())
+}
+
+#[repr(C)]
+pub struct IoVec {
+    pub base: *mut u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+pub struct MsgHdr {
+    pub name: *mut u8,
+    pub namelen: u32,
+    pub _pad0: u32,
+    pub iov: *mut IoVec,
+    pub iovlen: usize,
+    pub control: *mut u8,
+    pub controllen: usize,
+    pub flags: i32,
+    pub _pad1: i32,
+}
+
+#[repr(C)]
+pub struct CMsgHdr {
+    pub len: usize,
+    pub level: i32,
+    pub ty: i32,
+}
+
+const fn cmsg_align(len: usize) -> usize {
+    (len + 7) & !7
+}
+
+pub fn sendmsg_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> Res<usize> {
+    let mut iov = IoVec { base: data.as_ptr() as *mut u8, len: data.len() };
+    let mut cbuf = [0u8; 256];
+    let mut msg = MsgHdr {
+        name: core::ptr::null_mut(),
+        namelen: 0,
+        _pad0: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: core::ptr::null_mut(),
+        controllen: 0,
+        flags: 0,
+        _pad1: 0,
+    };
+    if !fds.is_empty() {
+        let data_len = fds.len() * 4;
+        let hdr_len = cmsg_align(core::mem::size_of::<CMsgHdr>());
+        if hdr_len + data_len > cbuf.len() {
+            return Err(Errno::INVAL);
+        }
+        let chdr = CMsgHdr { len: hdr_len + data_len, level: SOL_SOCKET, ty: SCM_RIGHTS };
+        unsafe {
+            core::ptr::write_unaligned(cbuf.as_mut_ptr() as *mut CMsgHdr, chdr);
+            for (i, &f) in fds.iter().enumerate() {
+                core::ptr::write_unaligned(cbuf.as_mut_ptr().add(hdr_len + i * 4) as *mut RawFd, f);
+            }
+        }
+        msg.control = cbuf.as_mut_ptr();
+        msg.controllen = cmsg_align(hdr_len + data_len);
+    }
+    unsafe { ck(sc3(nr::SENDMSG, fd as usize, &msg as *const MsgHdr as usize, MSG_NOSIGNAL)) }
+}
+
+pub fn recvmsg_fds(fd: RawFd, buf: &mut [u8], out_fds: &mut Vec<RawFd>) -> Res<usize> {
+    let mut iov = IoVec { base: buf.as_mut_ptr(), len: buf.len() };
+    let mut cbuf = [0u8; 256];
+    let mut msg = MsgHdr {
+        name: core::ptr::null_mut(),
+        namelen: 0,
+        _pad0: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: cbuf.as_mut_ptr(),
+        controllen: cbuf.len(),
+        flags: 0,
+        _pad1: 0,
+    };
+    let n = unsafe { ck(sc3(nr::RECVMSG, fd as usize, &mut msg as *mut MsgHdr as usize, MSG_CMSG_CLOEXEC)) }?;
+    let hdr_len = cmsg_align(core::mem::size_of::<CMsgHdr>());
+    let mut off = 0usize;
+    while off + hdr_len <= msg.controllen {
+        let chdr = unsafe { core::ptr::read_unaligned(cbuf.as_ptr().add(off) as *const CMsgHdr) };
+        if chdr.len < hdr_len || off + chdr.len > msg.controllen {
+            break;
+        }
+        if chdr.level == SOL_SOCKET && chdr.ty == SCM_RIGHTS {
+            let count = (chdr.len - hdr_len) / 4;
+            for i in 0..count {
+                let f = unsafe { core::ptr::read_unaligned(cbuf.as_ptr().add(off + hdr_len + i * 4) as *const RawFd) };
+                out_fds.push(f);
+            }
+        }
+        let step = cmsg_align(chdr.len);
+        if step == 0 { break; }
+        off += step;
+    }
+    Ok(n)
+}
 
 #[cfg(test)]
 pub(crate) fn still_open(fd: RawFd, was: &Stat) -> bool {

@@ -1,0 +1,19 @@
+[package]
+name = "graninit-compat"
+version = "0.1.0"
+edition = "2021"
+description = "Companion systemd-compatibility multi-call binary for graninit (logind, dbus-bridge, syslogd, import, mount-local, boot-sync, shims)"
+license = "MIT"
+
+[lib]
+name = "graninit_compat"
+path = "src/lib.rs"
+
+[[bin]]
+name = "graninit-compat"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+graninit = { path = ".." }

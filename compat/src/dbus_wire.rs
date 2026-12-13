@@ -1,0 +1,454 @@
+//! Pure-Rust D-Bus binary wire protocol (`EXTERNAL` SASL + `UNIX_FDS` SCM_RIGHTS).
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use graninit::sys::{self, Errno, RawFd, SockAddrUn};
+
+pub const MSG_METHOD_CALL: u8 = 1;
+pub const MSG_METHOD_RETURN: u8 = 2;
+pub const MSG_ERROR: u8 = 3;
+pub const MSG_SIGNAL: u8 = 4;
+
+pub const HDR_PATH: u8 = 1;
+pub const HDR_INTERFACE: u8 = 2;
+pub const HDR_MEMBER: u8 = 3;
+pub const HDR_ERROR_NAME: u8 = 4;
+pub const HDR_REPLY_SERIAL: u8 = 5;
+pub const HDR_DESTINATION: u8 = 6;
+pub const HDR_SENDER: u8 = 7;
+pub const HDR_SIGNATURE: u8 = 8;
+pub const HDR_UNIX_FDS: u8 = 9;
+
+pub const NAME_FLAG_REPLACE_EXISTING: u32 = 0x2;
+
+#[derive(Clone, Debug, Default)]
+pub struct Message {
+    pub msg_type: u8,
+    pub flags: u8,
+    pub serial: u32,
+    pub path: Option<String>,
+    pub interface: Option<String>,
+    pub member: Option<String>,
+    pub error_name: Option<String>,
+    pub reply_serial: Option<u32>,
+    pub destination: Option<String>,
+    pub sender: Option<String>,
+    pub signature: String,
+    pub body: Vec<u8>,
+    pub fds: Vec<RawFd>,
+}
+
+pub struct Encoder {
+    pub buf: Vec<u8>,
+}
+
+impl Encoder {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn align(&mut self, n: usize) {
+        let rem = self.buf.len() % n;
+        if rem != 0 {
+            self.buf.resize(self.buf.len() + (n - rem), 0);
+        }
+    }
+
+    pub fn push_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub fn push_bool(&mut self, v: bool) {
+        self.push_u32(if v { 1 } else { 0 });
+    }
+
+    pub fn push_u32(&mut self, v: u32) {
+        self.align(4);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn push_u64(&mut self, v: u64) {
+        self.align(8);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        self.push_u32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+        self.buf.push(0);
+    }
+
+    pub fn push_sig(&mut self, s: &str) {
+        self.buf.push(s.len() as u8);
+        self.buf.extend_from_slice(s.as_bytes());
+        self.buf.push(0);
+    }
+
+    pub fn push_variant_str(&mut self, s: &str) {
+        self.push_sig("s");
+        self.push_str(s);
+    }
+
+    pub fn push_variant_u32(&mut self, v: u32) {
+        self.push_sig("u");
+        self.push_u32(v);
+    }
+
+    pub fn push_variant_bool(&mut self, v: bool) {
+        self.push_sig("b");
+        self.push_bool(v);
+    }
+
+    pub fn push_str_array(&mut self, items: &[&str]) {
+        self.align(4);
+        let len_pos = self.buf.len();
+        self.push_u32(0);
+        let start = self.buf.len();
+        for s in items {
+            self.push_str(s);
+        }
+        let bytes = (self.buf.len() - start) as u32;
+        self.buf[len_pos..len_pos + 4].copy_from_slice(&bytes.to_le_bytes());
+    }
+}
+
+pub struct Decoder<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    le: bool,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(buf: &'a [u8], le: bool) -> Self {
+        Self { buf, pos: 0, le }
+    }
+
+    pub fn align(&mut self, n: usize) -> Option<()> {
+        let rem = self.pos % n;
+        if rem != 0 {
+            self.pos = self.pos.checked_add(n - rem)?;
+        }
+        (self.pos <= self.buf.len()).then_some(())
+    }
+
+    pub fn u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    pub fn u32(&mut self) -> Option<u32> {
+        self.align(4)?;
+        let s: [u8; 4] = self.buf.get(self.pos..self.pos + 4)?.try_into().ok()?;
+        self.pos += 4;
+        Some(if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+    }
+
+    pub fn str(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        let end = self.pos.checked_add(len)?;
+        let s = core::str::from_utf8(self.buf.get(self.pos..end)?).ok()?.to_string();
+        if *self.buf.get(end)? != 0 {
+            return None;
+        }
+        self.pos = end + 1;
+        Some(s)
+    }
+
+    pub fn sig(&mut self) -> Option<String> {
+        let len = self.u8()? as usize;
+        let end = self.pos.checked_add(len)?;
+        let s = core::str::from_utf8(self.buf.get(self.pos..end)?).ok()?.to_string();
+        if *self.buf.get(end)? != 0 {
+            return None;
+        }
+        self.pos = end + 1;
+        Some(s)
+    }
+
+    pub fn str_array(&mut self) -> Option<Vec<String>> {
+        let byte_len = self.u32()? as usize;
+        let end = self.pos.checked_add(byte_len)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        while self.pos < end {
+            out.push(self.str()?);
+        }
+        Some(out)
+    }
+}
+
+pub fn encode_message(msg: &Message) -> Vec<u8> {
+    let mut hdrs = Encoder::new();
+    let push_hdr_str = |e: &mut Encoder, code: u8, sig: &str, val: &str| {
+        e.align(8);
+        e.push_u8(code);
+        e.push_sig(sig);
+        e.push_str(val);
+    };
+    if let Some(p) = &msg.path { push_hdr_str(&mut hdrs, HDR_PATH, "o", p); }
+    if let Some(i) = &msg.interface { push_hdr_str(&mut hdrs, HDR_INTERFACE, "s", i); }
+    if let Some(m) = &msg.member { push_hdr_str(&mut hdrs, HDR_MEMBER, "s", m); }
+    if let Some(e) = &msg.error_name { push_hdr_str(&mut hdrs, HDR_ERROR_NAME, "s", e); }
+    if let Some(r) = msg.reply_serial {
+        hdrs.align(8);
+        hdrs.push_u8(HDR_REPLY_SERIAL);
+        hdrs.push_sig("u");
+        hdrs.push_u32(r);
+    }
+    if let Some(d) = &msg.destination { push_hdr_str(&mut hdrs, HDR_DESTINATION, "s", d); }
+    if !msg.signature.is_empty() {
+        hdrs.align(8);
+        hdrs.push_u8(HDR_SIGNATURE);
+        hdrs.push_sig("g");
+        hdrs.push_sig(&msg.signature);
+    }
+    if !msg.fds.is_empty() {
+        hdrs.align(8);
+        hdrs.push_u8(HDR_UNIX_FDS);
+        hdrs.push_sig("u");
+        hdrs.push_u32(msg.fds.len() as u32);
+    }
+
+    let mut out = Encoder::new();
+    out.push_u8(b'l');
+    out.push_u8(msg.msg_type);
+    out.push_u8(msg.flags);
+    out.push_u8(1); // protocol version
+    out.push_u32(msg.body.len() as u32);
+    out.push_u32(msg.serial);
+    out.push_u32(hdrs.buf.len() as u32);
+    out.buf.extend_from_slice(&hdrs.buf);
+    out.align(8);
+    out.buf.extend_from_slice(&msg.body);
+    out.buf
+}
+
+pub fn decode_message(buf: &[u8], fds: &mut Vec<RawFd>) -> Option<(Message, usize)> {
+    if buf.len() < 16 {
+        return None;
+    }
+    let le = match buf[0] {
+        b'l' => true,
+        b'B' => false,
+        _ => return None,
+    };
+    let mut d = Decoder::new(buf, le);
+    let _endian = d.u8()?;
+    let msg_type = d.u8()?;
+    let flags = d.u8()?;
+    let _ver = d.u8()?;
+    let body_len = d.u32()? as usize;
+    let serial = d.u32()?;
+    let hdr_len = d.u32()? as usize;
+    if body_len > 4 * 1024 * 1024 || hdr_len > 256 * 1024 {
+        return None;
+    }
+    let hdr_end = 16usize.checked_add(hdr_len)?;
+    let body_start = (hdr_end + 7) & !7;
+    let total = body_start.checked_add(body_len)?;
+    if buf.len() < total {
+        return None;
+    }
+
+    let mut msg = Message { msg_type, flags, serial, ..Default::default() };
+    let mut unix_fds = 0usize;
+    while d.pos < hdr_end {
+        d.align(8)?;
+        if d.pos >= hdr_end { break; }
+        let code = d.u8()?;
+        let sig = d.sig()?;
+        match (code, sig.as_str()) {
+            (HDR_PATH, "o") => msg.path = Some(d.str()?),
+            (HDR_INTERFACE, "s") => msg.interface = Some(d.str()?),
+            (HDR_MEMBER, "s") => msg.member = Some(d.str()?),
+            (HDR_ERROR_NAME, "s") => msg.error_name = Some(d.str()?),
+            (HDR_REPLY_SERIAL, "u") => msg.reply_serial = Some(d.u32()?),
+            (HDR_DESTINATION, "s") => msg.destination = Some(d.str()?),
+            (HDR_SENDER, "s") => msg.sender = Some(d.str()?),
+            (HDR_SIGNATURE, "g") => msg.signature = d.sig()?,
+            (HDR_UNIX_FDS, "u") => unix_fds = d.u32()? as usize,
+            (_, "s" | "o") => { let _ = d.str()?; }
+            (_, "u" | "i" | "b") => { let _ = d.u32()?; }
+            (_, "g") => { let _ = d.sig()?; }
+            _ => return None,
+        }
+    }
+    msg.body = buf[body_start..total].to_vec();
+    let take = unix_fds.min(fds.len());
+    msg.fds = fds.drain(..take).collect();
+    Some((msg, total))
+}
+
+pub struct BusConn {
+    pub fd: RawFd,
+    next_serial: u32,
+    rx: Vec<u8>,
+    rx_fds: Vec<RawFd>,
+}
+
+impl BusConn {
+    pub fn connect(path: &str) -> Result<Self, Errno> {
+        let sock_path = path.strip_prefix("unix:path=").unwrap_or(path);
+        let fd = sys::socket(sys::SOCK_STREAM)?;
+        let sa = SockAddrUn::new(sock_path.as_bytes())?;
+        if let Err(e) = sys::connect(fd, &sa) {
+            sys::close_quiet(fd);
+            return Err(e);
+        }
+        // SASL EXTERNAL auth + UNIX_FD negotiation
+        let uid = sys::geteuid();
+        let uid_str = format!("{uid}");
+        let mut hex = String::with_capacity(uid_str.len() * 2);
+        for b in uid_str.bytes() {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let auth = format!("\0AUTH EXTERNAL {hex}\r\n");
+        sys::write_all(fd, auth.as_bytes())?;
+        let mut line = [0u8; 256];
+        let n = sys::read(fd, &mut line)?;
+        if !line[..n].starts_with(b"OK ") {
+            sys::close_quiet(fd);
+            return Err(Errno::ACCES);
+        }
+        let _ = sys::write_all(fd, b"NEGOTIATE_UNIX_FD\r\n");
+        let _ = sys::read(fd, &mut line);
+        sys::write_all(fd, b"BEGIN\r\n")?;
+
+        let mut conn = Self { fd, next_serial: 1, rx: Vec::new(), rx_fds: Vec::new() };
+        conn.hello()?;
+        Ok(conn)
+    }
+
+    pub fn next_serial(&mut self) -> u32 {
+        let s = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        s
+    }
+
+    pub fn send(&mut self, msg: &mut Message) -> Result<(), Errno> {
+        if msg.serial == 0 {
+            msg.serial = self.next_serial();
+        }
+        let wire = encode_message(msg);
+        let mut off = 0;
+        let mut first = true;
+        while off < wire.len() {
+            let fds = if first { &msg.fds[..] } else { &[] };
+            let n = sys::sendmsg_fds(self.fd, &wire[off..], fds)?;
+            if n == 0 {
+                return Err(Errno::PIPE);
+            }
+            off += n;
+            first = false;
+        }
+        Ok(())
+    }
+
+    pub fn recv_one(&mut self) -> Result<Option<Message>, Errno> {
+        if let Some((msg, consumed)) = decode_message(&self.rx, &mut self.rx_fds) {
+            self.rx.drain(..consumed);
+            return Ok(Some(msg));
+        }
+        let mut tmp = [0u8; 8192];
+        let n = sys::recvmsg_fds(self.fd, &mut tmp, &mut self.rx_fds)?;
+        if n == 0 {
+            return Err(Errno::PIPE);
+        }
+        self.rx.extend_from_slice(&tmp[..n]);
+        if let Some((msg, consumed)) = decode_message(&self.rx, &mut self.rx_fds) {
+            self.rx.drain(..consumed);
+            return Ok(Some(msg));
+        }
+        Ok(None)
+    }
+
+    fn hello(&mut self) -> Result<(), Errno> {
+        let mut msg = Message {
+            msg_type: MSG_METHOD_CALL,
+            path: Some("/org/freedesktop/DBus".into()),
+            interface: Some("org.freedesktop.DBus".into()),
+            member: Some("Hello".into()),
+            destination: Some("org.freedesktop.DBus".into()),
+            ..Default::default()
+        };
+        self.send(&mut msg)
+    }
+
+    pub fn request_name(&mut self, name: &str) -> Result<(), Errno> {
+        let mut enc = Encoder::new();
+        enc.push_str(name);
+        enc.push_u32(NAME_FLAG_REPLACE_EXISTING);
+        let mut msg = Message {
+            msg_type: MSG_METHOD_CALL,
+            path: Some("/org/freedesktop/DBus".into()),
+            interface: Some("org.freedesktop.DBus".into()),
+            member: Some("RequestName".into()),
+            destination: Some("org.freedesktop.DBus".into()),
+            signature: "su".into(),
+            body: enc.buf,
+            ..Default::default()
+        };
+        self.send(&mut msg)
+    }
+
+    pub fn add_match(&mut self, rule: &str) -> Result<(), Errno> {
+        let mut enc = Encoder::new();
+        enc.push_str(rule);
+        let mut msg = Message {
+            msg_type: MSG_METHOD_CALL,
+            path: Some("/org/freedesktop/DBus".into()),
+            interface: Some("org.freedesktop.DBus".into()),
+            member: Some("AddMatch".into()),
+            destination: Some("org.freedesktop.DBus".into()),
+            signature: "s".into(),
+            body: enc.buf,
+            ..Default::default()
+        };
+        self.send(&mut msg)
+    }
+}
+
+impl Drop for BusConn {
+    fn drop(&mut self) {
+        sys::close_quiet(self.fd);
+        for &f in &self.rx_fds {
+            sys::close_quiet(f);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_method_call() {
+        let mut enc = Encoder::new();
+        enc.push_str("dbus.service");
+        enc.push_str("replace");
+        let msg = Message {
+            msg_type: MSG_METHOD_CALL,
+            serial: 7,
+            path: Some("/org/freedesktop/systemd1".into()),
+            interface: Some("org.freedesktop.systemd1.Manager".into()),
+            member: Some("StartUnit".into()),
+            destination: Some("org.freedesktop.systemd1".into()),
+            signature: "ss".into(),
+            body: enc.buf,
+            ..Default::default()
+        };
+        let wire = encode_message(&msg);
+        let mut fds = Vec::new();
+        let (dec, consumed) = decode_message(&wire, &mut fds).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(dec.serial, 7);
+        assert_eq!(dec.member.as_deref(), Some("StartUnit"));
+        let mut bd = Decoder::new(&dec.body, true);
+        assert_eq!(bd.str().as_deref(), Some("dbus.service"));
+        assert_eq!(bd.str().as_deref(), Some("replace"));
+    }
+}

@@ -12,7 +12,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate alloc;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "none"))]
 #[global_allocator]
 static ALLOC: heap::Alloc = heap::Alloc;
 
@@ -28,6 +28,7 @@ pub mod init;
 pub mod loader;
 pub mod manager;
 pub mod paths;
+pub mod selinux;
 pub mod shutdown;
 pub mod supervise;
 pub mod sys;
@@ -83,7 +84,22 @@ pub fn entry(stack: *const usize) -> ! {
             let p = unsafe { *stack.add(1 + i) } as *const u8;
             argv.push(alloc::string::String::from_utf8_lossy(unsafe { c_bytes(p) }).into_owned());
         }
-        client::run_entry(&argv)
+        if argv.get(1).map(alloc::string::String::as_str) == Some("--user") {
+            let mut env = alloc::vec::Vec::new();
+            let mut ep = unsafe { stack.add(1 + argc + 1) };
+            while unsafe { *ep } != 0 {
+                let raw = unsafe { c_bytes(*ep as *const u8) };
+                if let Ok(s) = core::str::from_utf8(raw) {
+                    if let Some((k, v)) = s.split_once('=') {
+                        env.push((alloc::string::String::from(k), alloc::string::String::from(v)));
+                    }
+                }
+                ep = unsafe { ep.add(1) };
+            }
+            init::run_user(time::now_ns(), env)
+        } else {
+            client::run_entry(&argv)
+        }
     };
     sys::exit_group(code)
 }

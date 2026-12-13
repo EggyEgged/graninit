@@ -285,6 +285,7 @@ impl Manager {
             "start" | "stop" | "restart" | "reload" | "signal"
                 | "poweroff" | "reboot" | "halt" | "kexec"
                 | "reopen-logs" | "daemon-reload" | "reload-config"
+                | "bus-ready" | "set-env" | "unset-env"
         );
         if needs_root && uid != 0 && uid != self.owner {
             return refuse(out, EXIT_ERROR, verb, ": permission denied (root required)", "");
@@ -360,6 +361,37 @@ impl Manager {
                     out.byte(b'\n');
                 }
                 (errors.is_empty(), if errors.is_empty() { EXIT_OK } else { EXIT_ERROR })
+            }
+            "bus-ready" => {
+                let Some(&name) = names.first() else { return refuse(out, EXIT_ERROR, "bus-ready: missing unit name", "", ""); };
+                let Some(idx) = self.find(name) else { return refuse(out, EXIT_ERROR, "bus-ready: unknown unit '", name, "'"); };
+                let u = &mut self.units[idx as usize];
+                if u.state == State::Starting && u.cfg.ready == crate::config::Ready::Dbus {
+                    u.state = State::Active;
+                    u.ready_at = time::now_ns();
+                    self.wake_dependents(idx);
+                }
+                (true, EXIT_OK)
+            }
+            "set-env" => {
+                for &kv_str in names {
+                    if let Some((k, v)) = kv_str.split_once('=') {
+                        if !k.is_empty() && v.len() <= crate::manager::MAX_IMPORTED_VALUE {
+                            if let Some(slot) = self.rt.inherited_env.iter_mut().find(|(ek, _)| ek == k) {
+                                slot.1 = alloc::string::String::from(v);
+                            } else if self.rt.inherited_env.len() < crate::manager::MAX_IMPORTED {
+                                self.rt.inherited_env.push((alloc::string::String::from(k), alloc::string::String::from(v)));
+                            }
+                        }
+                    }
+                }
+                (true, EXIT_OK)
+            }
+            "unset-env" => {
+                for &k in names {
+                    self.rt.inherited_env.retain(|(ek, _)| ek != k);
+                }
+                (true, EXIT_OK)
             }
             "analyze" => {
                 self.write_analyze(out);
